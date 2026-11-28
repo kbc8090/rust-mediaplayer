@@ -75,6 +75,9 @@ jobs:
     # (runs even if the ffmpeg job failed: it falls back to a ready-made ffmpeg)
     if: ${{ !cancelled() }}
     runs-on: windows-latest
+    # (to publish the build as the "latest" release, below)
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout Source Code
@@ -362,3 +365,19 @@ jobs:
           name: RustMediaPlayer-windows
           path: target/bundle/*
           retention-days: 15
+
+      # The same package as a release, always at one link:
+      # https://github.com/kbc8090/rust-mediaplayer/releases/download/latest/RustMediaPlayer-windows.zip
+      # (replaced by each build of main; the numbered releases are left alone)
+      - name: Publish as the Latest Release
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd target/bundle && 7z a -tzip ../../RustMediaPlayer-windows.zip . > /dev/null)
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest RustMediaPlayer-windows.zip \
+            --title "Latest build" \
+            --target "$GITHUB_SHA" \
+            --notes "Built from $(git log -1 --format='%h: %s' "$GITHUB_SHA") on $(date -u '+%Y-%m-%d %H:%M UTC')."

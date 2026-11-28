@@ -1,0 +1,77 @@
+# Notes for Claude
+
+Rust Media Player: a Windows video, music and picture player. Rust,
+eframe/egui 0.27 (OpenGL, "glow") for the window and controls, libmpv
+(libmpv2 crate 7.x) for decoding and drawing the video. The owner is Kyle.
+
+## Working with Kyle
+
+- **No programming background assumed.** Explain what a change does and why
+  in plain words, not code. Keep answers short and concrete.
+- **How changes get to him:** Claude commits straight to `main` and pushes.
+  GitHub Actions builds it (about 5 minutes) and publishes the result as the
+  `latest` release:
+  https://github.com/kbc8090/rust-mediaplayer/releases/download/latest/RustMediaPlayer-windows.zip
+  Watch the run (`gh run list`, `gh run view`) and fix a failed build before
+  telling him it's ready. He has no Rust toolchain and little disk space, so
+  he never builds locally.
+- **Check before pushing:** `cargo check` (it runs on Linux too: the Windows
+  calls are declared by hand, so the whole crate checks).
+- **Mockups first** for anything visual (icons, layout, colours): show
+  options and let him pick before building.
+- **He tests on:** Windows 10, AMD Radeon RX 570 (OpenGL driver quirks, see
+  below), 1080p 144 Hz screen, files on an old hard disk.
+- **Don't add:** a log file, a recent-files list or any history (privacy), or
+  extra files beside the .exe unless needed. Video comes first; pictures and
+  music are second.
+- He is tired of chasing bugs: find the real cause (measure, reproduce, read
+  logs) rather than sending guesses one after another.
+
+## Layout
+
+- `src/main.rs`: the app (`FluentMediaPlayer`): opening files, the frame loop,
+  drawing the video and pictures, window state.
+- `src/controls.rs`: top and bottom bars, the picture bar, hand-drawn icons.
+- `src/mpv_link.rs`: the mpv thread (every mpv call except drawing).
+- `src/taskbar.rs`: Win32: taskbar buttons and badges, full screen, window
+  placement, single instance, file-type registration, cursors.
+- `src/files.rs`: which files open, folder listing and sorting, playlists,
+  picture header checks.
+- `src/adjust.rs`: Picture & Sound and equalizer panels, the video filter chain.
+- `src/online.rs`: YouTube and other links (yt-dlp, Deno, ffmpeg.exe).
+- `src/settings.rs`: settings.txt and the window files in
+  `%APPDATA%\rust-mediaplayer`.
+- `menus.rs`, `glass.rs` (frosted backgrounds), `thumbs.rs` (seek thumbnails),
+  `visualizer.rs`, `splash.rs`.
+- `build.rs`: icons (ids 2 = picture, 3 = music) and the libmpv delay-load.
+- `.github/workflows/build.yaml`: builds a small ffmpeg.exe (copy/join only,
+  no decoders), downloads the newest libmpv, builds and bundles everything.
+
+## Decisions already made (don't undo without asking)
+
+- **Pictures:** mpv draws the whole picture once into the player's own
+  texture; zoom and pan are a GPU copy of that. mpv's own video-zoom is never
+  used for pictures (it snaps to whole pixels: jumpy zoom).
+- **JPEGs:** opened with `demuxer-lavf-format=jpeg_pipe,frames=1` (only when
+  the file starts with FF D8). Newer FFmpeg's `jpeg_mpf` reader cuts off the
+  bottom of phone photos (green bar), and phone photos hide a second
+  "gain map" picture that mpv would otherwise switch to after a second.
+- **PNG/WebP with transparency:** flattened onto the grey background by a
+  video filter first. The AMD driver speckled RGBA pictures without it.
+- **Grey background** for pictures: #2B2C30.
+- **Hardware decoding** is off by default: software starts files faster, the
+  RX 570 can't decode AV1, and AMD hardware decoding garbled frames.
+- **Coming out of full screen** shows a one-frame glitch: an OpenGL/Windows
+  limit. Tried and reverted: an erase fill, an extra paint on resize.
+- **Window placement** is remembered separately for videos, pictures and
+  music (`window.txt`, `window-picture.txt`, `window-music.txt`). It switches
+  only when a file is *opened* (Explorer, drop, Open), not when stepping
+  through a folder that mixes kinds.
+- **Not wanted for now:** a second mpv for decoding the next picture ahead;
+  decoding JPEGs ourselves (possible later project for faster browsing).
+
+## Known open item
+
+- "Set as wallpaper" for WebP/AVIF/JXL/HEIC or turned/mirrored pictures uses
+  the bundled ffmpeg.exe, which has no decoders, so it fails. Fix: have mpv
+  save the PNG (screenshot-to-file). Kyle said "not now".

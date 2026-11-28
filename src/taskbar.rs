@@ -471,6 +471,27 @@ pub fn prepare_maximized(hwnd: isize) -> Option<WindowPlacement> {
     }
 }
 
+/// Put the window at `rect` (screen pixels: left, top, right, bottom), or
+/// maximized with `rect` as the size it restores to, in one step
+pub fn place_window(hwnd: isize, rect: [i32; 4], maximized: bool) {
+    unsafe {
+        let mut wp: WindowPlacement = std::mem::zeroed();
+        wp.length = std::mem::size_of::<WindowPlacement>() as u32;
+        let mut mi: MonitorInfo = std::mem::zeroed();
+        mi.size = std::mem::size_of::<MonitorInfo>() as u32;
+        if GetWindowPlacement(hwnd, &mut wp) == 0 || GetMonitorInfoW(MonitorFromWindow(hwnd, 2), &mut mi) == 0 {
+            return;
+        }
+        // (the size it restores to is counted from the work area's corner)
+        let (dx, dy) = (mi.work.left - mi.monitor.left, mi.work.top - mi.monitor.top);
+        let [l, t, r, b] = rect;
+        wp.normal = RectI { left: l - dx, top: t - dy, right: r - dx, bottom: b - dy };
+        wp.flags = 0;
+        wp.show_cmd = if maximized { 3 } else { 1 }; // SW_SHOWMAXIMIZED / SW_SHOWNORMAL
+        SetWindowPlacement(hwnd, &wp);
+    }
+}
+
 /// Once shown: maximize it (nothing moves: it's that size already), and put
 /// back the size it had before, to restore to
 pub fn finish_maximized(hwnd: isize, before: WindowPlacement) {

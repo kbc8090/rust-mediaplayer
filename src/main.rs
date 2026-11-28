@@ -831,7 +831,9 @@ struct FluentMediaPlayer {
     blank_hover_prev: bool,
     /// A link being saved (or just saved): the card in the top right
     save: Option<SaveJob>,
-    /// Current and last-written window geometry
+    /// Current and last-written window geometry, for the kind of file opened
+    /// (videos, pictures and music each remember their own; see `window_for`)
+    win_kind: MediaKind,
     win_state: WinState,
     win_saved: WinState,
     win_changed: std::time::Instant,
@@ -1003,7 +1005,7 @@ impl FluentMediaPlayer {
             taskbar::register_file_types(VIDEO_EXTS, MUSIC_EXTS, IMAGE_EXTS);
         });
         taskbar::set_snap(load_settings().snap);
-        let saved = load_window_state().unwrap_or(WinState::DEFAULT);
+        let saved = load_window_state(start_kind()).unwrap_or(WinState::DEFAULT);
         // Maximized last time: the still-hidden window takes the screen's size
         // now, so it's drawn at that size before it first appears
         let start_place = if saved.maximized {
@@ -1211,6 +1213,7 @@ impl FluentMediaPlayer {
             blank_hover: false,
             blank_hover_prev: false,
             save: None,
+            win_kind: start_kind(),
             win_state: saved,
             win_saved: saved,
             win_changed: std::time::Instant::now(),
@@ -1292,10 +1295,36 @@ impl FluentMediaPlayer {
         app
     }
 
+    /// A file of another kind opened (not just stepped to: a folder can mix
+    /// pictures and videos): the window goes to where it was last left for
+    /// that kind, maximized or not, and from now on that's what's remembered
+    fn window_for(&mut self, kind: Option<MediaKind>) {
+        let Some(kind) = kind else { return };
+        if kind == self.win_kind {
+            return;
+        }
+        if self.win_state != self.win_saved {
+            save_window_state(self.win_kind, &self.win_state);
+        }
+        self.win_kind = kind;
+        // (none saved for it yet: it stays as it is, and is remembered from now)
+        let Some(w) = load_window_state(kind) else { return };
+        if self.is_fullscreen || self.hwnd == 0 {
+            return;
+        }
+        self.win_state = w;
+        self.win_saved = w;
+        let ppp = w.ppp;
+        let (x, y) = ((w.x * ppp).round() as i32, (w.y * ppp).round() as i32);
+        let (cw, ch) = ((w.w.max(480.0) * ppp).round() as i32, (w.h.max(300.0) * ppp).round() as i32);
+        taskbar::place_window(self.hwnd, [x, y, x + cw, y + ch], w.maximized);
+    }
+
     /// Open a file the user picked (drop, Open dialog, command line). For a playlist,
     /// previous / next go through its entries; otherwise through the files of the
     /// same kind (videos / music / pictures) in the file's folder.
     fn open_file(&mut self, path: &str) {
+        self.window_for(if is_url(path) { Some(MediaKind::Video) } else { media_kind(path) });
         self.zip_folder = false;
         if is_url(path) {
             self.open_url(path);
@@ -1419,6 +1448,7 @@ impl FluentMediaPlayer {
     /// The same, from its entry `at`
     fn start_playlist_at(&mut self, name: PathBuf, entries: Vec<PlaylistEntry>, selected: bool, at: usize) {
         let Some(first) = entries.get(at).map(|e| e.path.to_string_lossy().into_owned()) else { return };
+        self.window_for(if is_url(&first) { Some(MediaKind::Video) } else { media_kind(&first) });
         self.playlist = Some(name);
         self.playlist_selected = selected;
         self.playlist_shuffle = false;
@@ -2084,6 +2114,30 @@ impl FluentMediaPlayer {
         }
     }
 
+    /// Double-click on the picture: fitting the window → its own size, with the
+    /// spot clicked staying under the mouse; anything else → fitting the window
+    pub(crate) fn picture_fit_or_actual(&mut self, at: Option<Pos2>) {
+        let Some(fit) = self.fit_scale() else { return };
+        let (zoom, pan) = self.pic_glide.as_ref().map_or((self.pic_zoom, self.pic_pan), |g| (g.to_zoom, g.to_pan));
+        let fitted = zoom.abs() < 1e-6 && pan == (0.0, 0.0);
+        if !fitted || (fit - 1.0).abs() < 0.005 {
+            self.picture_fit();
+            return;
+        }
+        let ppp = self.egui_ctx.pixels_per_point();
+        let mid = self.egui_ctx.screen_rect().center();
+        let about = at.map_or((0.0, 0.0), |p| (((p.x - mid.x) * ppp) as f64, ((p.y - mid.y) * ppp) as f64));
+        self.pic_glide = Some(ZoomGlide {
+            from_zoom: self.pic_zoom,
+            to_zoom: -fit.log2(),
+            from_pan: self.pic_pan,
+            to_pan: self.pic_pan,
+            about: Some(about),
+            start: std::time::Instant::now(),
+        });
+        self.egui_ctx.request_repaint();
+    }
+
     /// Make the picture the desktop wallpaper, at full quality. A JPG, PNG, BMP
     /// or TIFF goes to Windows as it is; anything else (or turned / mirrored
     /// here) is first saved as a PNG next to the settings, by ffmpeg.
@@ -2411,7 +2465,7 @@ impl FluentMediaPlayer {
 
     fn quit(&mut self) -> ! {
         if self.win_state != self.win_saved {
-            save_window_state(&self.win_state);
+            save_window_state(self.win_kind, &self.win_state);
         }
         let cur = self.current_settings();
         if cur != self.settings_saved {
@@ -3314,7 +3368,7 @@ impl eframe::App for FluentMediaPlayer {
         // Write it once the window has stopped moving/resizing for a second
         if self.win_state != self.win_saved {
             if self.win_changed.elapsed() > std::time::Duration::from_secs(1) {
-                save_window_state(&self.win_state);
+                save_window_state(self.win_kind, &self.win_state);
                 self.win_saved = self.win_state;
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_millis(1100));
@@ -3698,12 +3752,13 @@ impl eframe::App for FluentMediaPlayer {
                 let pic_rect = if self.is_picture() { self.picture_rect() } else { None };
                 let on_picture = |p: Option<Pos2>| p.is_some_and(|p| pic_rect.is_some_and(|r| r.contains(p)));
 
-                // Double-click → toggle fullscreen. (A picture: on it, back to fitting
-                // the window; beside it nothing, full screen is its button only.)
+                // Double-click → toggle fullscreen. (A picture: on it, between
+                // fitting the window and its own size; beside it nothing, full
+                // screen is its button only.)
                 if resp.double_clicked() {
                     if self.is_picture() {
                         if on_picture(resp.interact_pointer_pos()) {
-                            self.picture_fit();
+                            self.picture_fit_or_actual(resp.interact_pointer_pos());
                         }
                     } else {
                         self.toggle_fullscreen(ctx);
@@ -4471,7 +4526,7 @@ fn main() -> eframe::Result<()> {
         .with_decorations(false)
         .with_drag_and_drop(true);
     // Reopen where (and how big) the window was last time
-    if let Some(w) = load_window_state() {
+    if let Some(w) = load_window_state(start_kind()) {
         viewport = viewport
             .with_inner_size([w.w.max(480.0), w.h.max(300.0)])
             .with_position([w.x, w.y]);

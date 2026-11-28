@@ -259,12 +259,24 @@ pub(crate) fn parse_old_settings(text: &str) -> Settings {
     }
 }
 
-pub(crate) fn state_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("rust-mediaplayer").join("window.txt"))
+/// Where the window was for videos (window.txt), pictures and music: each kind
+/// opens where it was last left
+pub(crate) fn state_path(kind: MediaKind) -> Option<PathBuf> {
+    let name = match kind {
+        MediaKind::Video => "window.txt",
+        MediaKind::Image => "window-picture.txt",
+        MediaKind::Music => "window-music.txt",
+    };
+    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("rust-mediaplayer").join(name))
 }
 
-pub(crate) fn save_window_state(s: &WinState) {
-    let Some(path) = state_path() else { return };
+/// The kind of the file the player was started with (videos when none)
+pub(crate) fn start_kind() -> MediaKind {
+    std::env::args().skip(1).find_map(|a| if is_url(&a) { Some(MediaKind::Video) } else { media_kind(&a) }).unwrap_or(MediaKind::Video)
+}
+
+pub(crate) fn save_window_state(kind: MediaKind, s: &WinState) {
+    let Some(path) = state_path(kind) else { return };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -275,8 +287,10 @@ pub(crate) fn save_window_state(s: &WinState) {
 }
 
 /// The saved state, if it exists and the window would still be on a connected monitor
-pub(crate) fn load_window_state() -> Option<WinState> {
-    let text = std::fs::read_to_string(state_path()?).ok()?;
+/// (`kind`'s own, or else where the window was for videos)
+pub(crate) fn load_window_state(kind: MediaKind) -> Option<WinState> {
+    let read = |k| state_path(k).and_then(|p| std::fs::read_to_string(p).ok());
+    let text = read(kind).or_else(|| read(MediaKind::Video))?;
     let v: Vec<f32> = text.split_whitespace().filter_map(|t| t.parse().ok()).collect();
     if v.len() < 6 { return None; }
     let s = WinState { x: v[0], y: v[1], w: v[2], h: v[3], ppp: v[4], maximized: v[5] != 0.0 };
