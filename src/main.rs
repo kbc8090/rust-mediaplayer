@@ -1936,11 +1936,12 @@ impl FluentMediaPlayer {
         (r.width() as f64 * ppp, r.height() as f64 * ppp)
     }
 
-    /// How much fitting the window scales the picture (1 = its own size)
+    /// How much fitting the window scales the picture (1 = its own size). A
+    /// picture smaller than the window isn't blown up: it fits at its own size.
     fn fit_scale(&self) -> Option<f64> {
         let (w, h) = self.picture_size()?;
         let (ww, wh) = self.window_px();
-        Some((ww / w).min(wh / h)).filter(|s| *s > 0.0)
+        Some((ww / w).min(wh / h).min(1.0)).filter(|s| *s > 0.0)
     }
 
     /// The zoom in percent of the picture's own size ("62%"), once its size is known
@@ -2114,28 +2115,15 @@ impl FluentMediaPlayer {
         }
     }
 
-    /// Double-click on the picture: fitting the window → its own size, with the
-    /// spot clicked staying under the mouse; anything else → fitting the window
-    pub(crate) fn picture_fit_or_actual(&mut self, at: Option<Pos2>) {
-        let Some(fit) = self.fit_scale() else { return };
+    /// Double-click on the picture: fitting the window → its own size (centred),
+    /// anything else → fitting the window
+    pub(crate) fn picture_fit_or_actual(&mut self) {
         let (zoom, pan) = self.pic_glide.as_ref().map_or((self.pic_zoom, self.pic_pan), |g| (g.to_zoom, g.to_pan));
-        let fitted = zoom.abs() < 1e-6 && pan == (0.0, 0.0);
-        if !fitted || (fit - 1.0).abs() < 0.005 {
+        if zoom.abs() < 1e-6 && pan == (0.0, 0.0) {
+            self.picture_actual();
+        } else {
             self.picture_fit();
-            return;
         }
-        let ppp = self.egui_ctx.pixels_per_point();
-        let mid = self.egui_ctx.screen_rect().center();
-        let about = at.map_or((0.0, 0.0), |p| (((p.x - mid.x) * ppp) as f64, ((p.y - mid.y) * ppp) as f64));
-        self.pic_glide = Some(ZoomGlide {
-            from_zoom: self.pic_zoom,
-            to_zoom: -fit.log2(),
-            from_pan: self.pic_pan,
-            to_pan: self.pic_pan,
-            about: Some(about),
-            start: std::time::Instant::now(),
-        });
-        self.egui_ctx.request_repaint();
     }
 
     /// Make the picture the desktop wallpaper, at full quality. A JPG, PNG, BMP
@@ -3758,7 +3746,7 @@ impl eframe::App for FluentMediaPlayer {
                 if resp.double_clicked() {
                     if self.is_picture() {
                         if on_picture(resp.interact_pointer_pos()) {
-                            self.picture_fit_or_actual(resp.interact_pointer_pos());
+                            self.picture_fit_or_actual();
                         }
                     } else {
                         self.toggle_fullscreen(ctx);
