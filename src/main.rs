@@ -153,6 +153,15 @@ unsafe fn paint_video(gl: &glow::Context, rc: &mut RenderContext<'static>, x: i3
         if (matches!(frame, PicFrame::Keep) || WIN_STALE.with(|s| s.get())) && draw_last_picture(gl, (x, y, w, h)) {
             return drew;
         }
+        if matches!(frame, PicFrame::Blank) {
+            let (r, g, b) = PICTURE_GREY;
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(x, y, w, h);
+            gl.clear_color(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            gl.disable(glow::SCISSOR_TEST);
+            return true;
+        }
         // (the picture's texture is done with: its memory back)
         PIC_TARGET.with(|p| {
             if let Some(old) = p.borrow_mut().take() {
@@ -358,6 +367,9 @@ enum PicFrame {
     Keep,
     /// The picture, from its own texture
     View(PicView),
+    /// Just the grey background: a picture opening whose size isn't known yet
+    /// (mpv would draw it stretched to the window for a moment)
+    Blank,
 }
 
 /// A picture to show: its size (as turned), where it goes (pixels from the
@@ -904,6 +916,12 @@ struct FluentMediaPlayer {
     pic_drag: bool,
     /// Gliding to a new zoom
     pic_glide: Option<ZoomGlide>,
+    /// A picture opens at its own size if that's smaller than fitting the
+    /// window (and at fitting otherwise), and stays that way as the window
+    /// changes size, until it's zoomed or moved (see `opening_view`); the zoom
+    /// last set for it
+    pic_opening: bool,
+    pic_opening_zoom: f64,
     /// Keeping the picture just left on screen (see PicFrame::Keep)
     hold: Option<Holding>,
     /// The next / previous picture opened ahead while its button is held (see step_press)
@@ -1252,6 +1270,8 @@ impl FluentMediaPlayer {
             pic_bytes: None,
             pic_drag: false,
             pic_glide: None,
+            pic_opening: false,
+            pic_opening_zoom: f64::NAN,
             hold: None,
             preload: None,
             window_icon: 1,
@@ -1567,6 +1587,8 @@ impl FluentMediaPlayer {
         self.pic_glide = None;
         self.pic_zoom = 0.0;
         self.pic_pan = (0.0, 0.0);
+        self.pic_opening = true;
+        self.pic_opening_zoom = f64::NAN;
         if self.rotation != 0 || self.mirror {
             self.rotation = 0;
             self.mirror = false;
@@ -1936,12 +1958,11 @@ impl FluentMediaPlayer {
         (r.width() as f64 * ppp, r.height() as f64 * ppp)
     }
 
-    /// How much fitting the window scales the picture (1 = its own size). A
-    /// picture smaller than the window isn't blown up: it fits at its own size.
+    /// How much fitting the window scales the picture (1 = its own size)
     fn fit_scale(&self) -> Option<f64> {
         let (w, h) = self.picture_size()?;
         let (ww, wh) = self.window_px();
-        Some((ww / w).min(wh / h).min(1.0)).filter(|s| *s > 0.0)
+        Some((ww / w).min(wh / h)).filter(|s| *s > 0.0)
     }
 
     /// The zoom in percent of the picture's own size ("62%"), once its size is known
@@ -1985,11 +2006,16 @@ impl FluentMediaPlayer {
         }
         // (mpv says when it's showing a file; and in case it never says, after a moment)
         let showing = self.restarted_here() || self.pic_since.elapsed().as_secs_f32() > 0.5;
-        if !self.is_picture() || !showing {
+        if !self.is_picture() {
             return PicFrame::Off;
         }
+        // (until its size is known, grey; if it never is, as mpv draws it)
+        let waiting = if self.pic_since.elapsed().as_secs_f32() < 1.5 { PicFrame::Blank } else { PicFrame::Off };
+        if !showing {
+            return waiting;
+        }
         let (Some((w, h)), Some(r), Some(fit)) = (self.picture_size(), self.picture_rect(), self.fit_scale()) else {
-            return PicFrame::Off;
+            return waiting;
         };
         let ppp = self.egui_ctx.pixels_per_point();
         let o = area.min;
@@ -2000,6 +2026,25 @@ impl FluentMediaPlayer {
             moving: self.pic_glide.is_some(),
             goal: (fit * self.pic_glide.as_ref().map_or(self.pic_zoom, |g| g.from_zoom.max(g.to_zoom)).exp2()) as f32,
         })
+    }
+
+    /// The view a picture opens at (see `pic_opening`): kept up with the
+    /// window's size, until something else zooms or moves it
+    fn opening_view(&mut self) {
+        if !self.pic_opening {
+            return;
+        }
+        let changed = !self.pic_opening_zoom.is_nan() && (self.pic_zoom - self.pic_opening_zoom).abs() > 1e-9;
+        if self.pic_glide.is_some() || self.pic_pan != (0.0, 0.0) || changed {
+            self.pic_opening = false;
+            return;
+        }
+        if let Some(fit) = self.fit_scale() {
+            // (zoom counts from fitting: a small picture's own size is below it)
+            let zoom = (-fit.log2()).min(0.0);
+            self.pic_zoom = zoom;
+            self.pic_opening_zoom = zoom;
+        }
     }
 
     /// Set the zoom and where the picture sits. It can be moved anywhere, as
@@ -2854,6 +2899,7 @@ impl FluentMediaPlayer {
 
 impl eframe::App for FluentMediaPlayer {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.opening_view();
         // The window's icon follows what's open: a picture's, music's, or the
         // player's own (videos, and nothing open)
         let icon = match self.has_file.then(|| media_kind(&self.current_file)).flatten() {
