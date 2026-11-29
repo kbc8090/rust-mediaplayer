@@ -573,43 +573,29 @@ pub(crate) fn draw_knob(p: &egui::Painter, ppp: f32, centre: Pos2, hot: bool, ac
 const HEAT_H: f32 = 30.0;
 
 /// The "most replayed" hill along the seek bar from `ends.0` to `ends.1`, standing
-/// on `base`. `secs_at`: the video time at a point of the bar. `played_to`: where
-/// the played part ends (up to there the hill and its outline are in the accent
-/// colour).
-#[allow(clippy::too_many_arguments)]
-fn draw_heatmap(
-    p: &egui::Painter,
-    h: &crate::online::Heatmap,
-    ends: (f32, f32),
-    base: f32,
-    secs_at: &dyn Fn(f32) -> f64,
-    played_to: Option<f32>,
-    accent: Color32,
-    alpha: f32,
-) {
+/// on `base`, like YouTube's: white, fading from the peaks down to the bar, with
+/// a 1 px outline that is brighter where the hill is higher. `secs_at`: the video
+/// time at a point of the bar.
+fn draw_heatmap(p: &egui::Painter, h: &crate::online::Heatmap, ends: (f32, f32), base: f32, secs_at: &dyn Fn(f32) -> f64, alpha: f32) {
     let (left, right) = ends;
     // (a point every pixel: smooth curves, and still only a thousand or two)
     let steps = (right - left).ceil().max(2.0) as usize;
-    let pts: Vec<Pos2> = (0..=steps)
-        .map(|i| {
-            let x = left + (right - left) * i as f32 / steps as f32;
-            pos2(x, base - HEAT_H * h.at(secs_at(x)))
-        })
-        .collect();
-    // The hill: white, fading from 40 % at the graph's full height to 12 % at the
-    // bar; under the part already played, the accent colour (50 % to 8 %)
-    let shade = |x: f32, y: f32| {
+    let heights: Vec<f32> = (0..=steps).map(|i| h.at(secs_at(left + (right - left) * i as f32 / steps as f32))).collect();
+    let pts: Vec<Pos2> =
+        heights.iter().enumerate().map(|(i, v)| pos2(left + (right - left) * i as f32 / steps as f32, base - HEAT_H * v)).collect();
+    // The hill: white, 7 % at the bar to 51 % at the graph's full height, rising
+    // faster near the top (so the peaks are the whitest)
+    let fill = |y: f32| {
         let f = ((base - y) / HEAT_H).clamp(0.0, 1.0);
-        if played_to.is_some_and(|px| x <= px) {
-            accent.gamma_multiply((0.08 + 0.42 * f) * alpha)
-        } else {
-            Color32::from_white_alpha(((0.12 + 0.28 * f) * 255.0 * alpha) as u8)
-        }
+        Color32::from_white_alpha(((0.07 + 0.44 * f.powf(1.3)) * 255.0 * alpha) as u8)
     };
-    // (a mesh has no anti-aliasing of its own, which left the hill's top edge
-    // stair-stepped: so it gets its own soft edge, a 1-pixel strip fading out
-    // across the curve, like egui gives its shapes)
-    let feather = 1.0 / p.ctx().pixels_per_point();
+    // Its outline: 38 % white along the bottom, up to solid white at the top
+    let line = |v: f32| Color32::from_white_alpha(((0.38 + 0.62 * v.clamp(0.0, 1.0)) * 255.0 * alpha) as u8);
+    // One mesh, its bands side by side and never laid twice (see ring_shape):
+    // a soft outer edge, the 1 px outline, then the hill down to the bar. (A
+    // mesh has no anti-aliasing of its own: the outer edge fades out across a
+    // pixel, like egui gives its shapes.)
+    let px = 1.0 / p.ctx().pixels_per_point();
     let mut m = egui::Mesh::default();
     for (i, q) in pts.iter().enumerate() {
         // the curve's outward (upward) direction here
@@ -619,37 +605,22 @@ fn draw_heatmap(
         if n.y > 0.0 {
             n = -n;
         }
-        let half = n * (feather / 2.0);
-        m.colored_vertex(*q - half, shade(q.x, q.y)); // inside edge: full
-        m.colored_vertex(pos2(q.x, base), shade(q.x, base));
-        m.colored_vertex(*q + half, Color32::TRANSPARENT); // outside edge: none
+        let lc = line(heights[i]);
+        let low = *q - n * (px / 2.0);
+        m.colored_vertex(*q + n * (px * 1.5), Color32::TRANSPARENT); // outside: none
+        m.colored_vertex(*q + n * (px / 2.0), lc); // outline's top
+        m.colored_vertex(low, lc); // outline's bottom
+        m.colored_vertex(low, fill(low.y)); // the hill's top
+        m.colored_vertex(pos2(q.x, base), fill(base));
         if i > 0 {
-            let (top0, base0, out0) = (3 * i as u32 - 3, 3 * i as u32 - 2, 3 * i as u32 - 1);
-            let (top1, base1, out1) = (3 * i as u32, 3 * i as u32 + 1, 3 * i as u32 + 2);
-            m.add_triangle(top0, base0, top1);
-            m.add_triangle(base0, top1, base1);
-            m.add_triangle(out0, top0, out1);
-            m.add_triangle(top0, out1, top1);
+            let (o, k) = (5 * i as u32 - 5, 5 * i as u32);
+            for (u, v) in [(0, 1), (1, 2), (3, 4)] {
+                m.add_triangle(o + u, o + v, k + u);
+                m.add_triangle(o + v, k + u, k + v);
+            }
         }
     }
     p.add(egui::Shape::mesh(m));
-    // Its outline, 1 px: accent over the played part, faint white after it
-    let rest_col = Color32::from_white_alpha((0.35 * 255.0 * alpha) as u8);
-    let split = played_to.map_or(0, |px| pts.partition_point(|q| q.x < px));
-    let mut played: Vec<Pos2> = pts[..split].to_vec();
-    let mut rest: Vec<Pos2> = pts[split..].to_vec();
-    if let (Some(px), true) = (played_to, split > 0 && split < pts.len()) {
-        let (a, b) = (pts[split - 1], pts[split]);
-        let mid = a + (b - a) * ((px - a.x) / (b.x - a.x).max(1e-3));
-        played.push(mid);
-        rest.insert(0, mid);
-    }
-    if played.len() >= 2 {
-        p.add(egui::Shape::line(played, Stroke::new(1.0_f32, accent.gamma_multiply(alpha))));
-    }
-    if rest.len() >= 2 {
-        p.add(egui::Shape::line(rest, Stroke::new(1.0_f32, rest_col)));
-    }
 }
 
 // ── Title bar (overlaid on the video) ─────────────────────────────────────────
@@ -985,14 +956,12 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
             if app.clip.is_none() {
                 pill(&p, Rect::from_min_max(pos2(sr.left(), y0), pos2(fill_x, y1)), accent);
             }
-            // YouTube's "most replayed" graph: a soft hill over the bar while it's
-            // hovered, outlined by a 1 px line (in the accent colour over the part
-            // already played). Follows the bar when it's zoomed in around a clip.
+            // YouTube's "most replayed" graph: a soft white hill over the bar while
+            // it's hovered. Follows the bar when it's zoomed in around a clip.
             let heat = app.heatmap.clone().filter(|_| duration > 0.0 && !live);
             let heat_a = ctx.animate_bool_with_time(ui.id().with("heat"), hot && heat.is_some(), 0.15);
             if let Some(h) = heat.filter(|_| heat_a > 0.0) {
-                let played_to = app.clip.is_none().then_some(fill_x);
-                draw_heatmap(&p, &h, (sr.left(), sr.right()), y0 - 3.0, &|x| to_secs(frac_at(x)), played_to, accent, heat_a * t);
+                draw_heatmap(&p, &h, (sr.left(), sr.right()), y0 - 3.0, &|x| to_secs(frac_at(x)), heat_a * t);
             }
             // Chapter marks: small gaps in the bar
             if duration > 0.0 && !live {
