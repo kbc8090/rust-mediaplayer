@@ -2020,11 +2020,15 @@ pub(crate) fn draw_picture_arrows(app: &mut FluentMediaPlayer, ctx: &egui::Conte
     }
     let screen = ctx.screen_rect();
     for (delta, left) in [(-1_isize, true), (1, false)] {
-        // (not on the side the playlist is open on)
+        let id = egui::Id::new(("picture_arrow", left));
+        // (not on the side the playlist is open on). Its hover shading is
+        // forgotten while it's away: else, after the first picture was reached
+        // with this arrow, the next picture brought it back still shaded, fading
+        // out, a flash of an arrow not even pointed at.
         if app.step_index(delta).is_none() || (!left && app.adjust_ui.playlist_open) {
+            ctx.animate_bool_with_time(id, false, 0.0);
             continue;
         }
-        let id = egui::Id::new(("picture_arrow", left));
         let mut r = picture_arrow_rect(screen, left);
         // (clear of the playlist's tab on the right edge, should a small window
         // leave no room for the tab above it: below it)
