@@ -12,8 +12,8 @@ eframe/egui 0.27 (OpenGL, "glow") for the window and controls, libmpv
   GitHub Actions builds it (about 5 minutes) and publishes the result as the
   `latest` release:
   https://github.com/kbc8090/rust-mediaplayer/releases/download/latest/RustMediaPlayer-windows.zip
-  Watch the run (`gh run list`, `gh run view`) and fix a failed build before
-  telling him it's ready. He has no Rust toolchain and little disk space, so
+  Don't watch the build (it costs usage): tell him it's pushed. If he reports
+  a failed build, check it then (`gh run list`, `gh run view --log-failed`). He has no Rust toolchain and little disk space, so
   he never builds locally.
 - **Check before pushing:** `cargo check` (it runs on Linux too: the Windows
   calls are declared by hand, so the whole crate checks).

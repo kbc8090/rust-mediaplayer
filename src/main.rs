@@ -3837,6 +3837,9 @@ impl eframe::App for FluentMediaPlayer {
                 } else if self.render_ctx_initialized && self.url_load.is_none() {
                     // (While a link is opening: just black. See VIDEO_STALE for a
                     // new file.)
+                    // (again here: a picture's size can become known during
+                    // this frame, and its first view must already be the right one)
+                    self.opening_view();
                     let frame = self.pic_frame(rect);
                     PIC_FRAME.with(|p| p.set(frame));
                     ui.painter().add(video_callback(rect));
