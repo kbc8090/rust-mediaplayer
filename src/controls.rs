@@ -583,14 +583,14 @@ fn draw_heatmap(p: &egui::Painter, h: &crate::online::Heatmap, ends: (f32, f32),
     let heights: Vec<f32> = (0..=steps).map(|i| h.at(secs_at(left + (right - left) * i as f32 / steps as f32))).collect();
     let pts: Vec<Pos2> =
         heights.iter().enumerate().map(|(i, v)| pos2(left + (right - left) * i as f32 / steps as f32, base - HEAT_H * v)).collect();
-    // The hill: white, 7 % at the bar to 51 % at the graph's full height, rising
+    // The hill: white, 4 % at the bar to 30 % at the graph's full height, rising
     // faster near the top (so the peaks are the whitest)
     let fill = |y: f32| {
         let f = ((base - y) / HEAT_H).clamp(0.0, 1.0);
-        Color32::from_white_alpha(((0.07 + 0.44 * f.powf(1.3)) * 255.0 * alpha) as u8)
+        Color32::from_white_alpha(((0.04 + 0.26 * f.powf(1.3)) * 255.0 * alpha) as u8)
     };
-    // Its outline: 38 % white along the bottom, up to solid white at the top
-    let line = |v: f32| Color32::from_white_alpha(((0.38 + 0.62 * v.clamp(0.0, 1.0)) * 255.0 * alpha) as u8);
+    // Its outline: 32 % white along the bottom, up to 85 % at the top
+    let line = |v: f32| Color32::from_white_alpha(((0.32 + 0.53 * v.clamp(0.0, 1.0)) * 255.0 * alpha) as u8);
     // One mesh, its bands side by side and never laid twice (see ring_shape):
     // a soft outer edge, the 1 px outline, then the hill down to the bar. (A
     // mesh has no anti-aliasing of its own: the outer edge fades out across a
