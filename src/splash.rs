@@ -1,8 +1,8 @@
 //! Idle screen shown while no video is open: the "audio ribbon" artwork.
 //!
 //! Everything is drawn as vertex-coloured meshes (no images), so it is sharp at any
-//! window size, follows the Windows accent colour, and costs next to nothing: it is
-//! only redrawn when something else on screen changes.
+//! window size and follows the Windows accent colour. Drawing it is a lot of
+//! shapes: the player keeps a picture of it once drawn (see draw_splash in main.rs).
 //!
 //! Glows use "additive" colours (premultiplied colour with zero alpha), which brighten
 //! what is underneath like light does, instead of painting over it.
@@ -150,7 +150,10 @@ pub(crate) fn backdrop(m: &mut Mesh, rect: Rect, accent: Color32, cy: f32, grid:
     });
 }
 
-pub fn draw(p: &egui::Painter, rect: Rect, accent: Color32) {
+/// The artwork: the glowing ribbon over its backdrop. It's tens of thousands of
+/// small shapes, so the player keeps a picture of it once it's drawn (see
+/// SPLASH in main.rs) and draws it again only when its size or colour changes.
+pub fn art(p: &egui::Painter, rect: Rect, accent: Color32) {
     let p = p.with_clip_rect(rect);
     let (w, h) = (rect.width(), rect.height());
     if w < 4.0 || h < 4.0 {
@@ -158,7 +161,6 @@ pub fn draw(p: &egui::Painter, rect: Rect, accent: Color32) {
     }
     let acc = rgb(accent);
     let s = (h / 720.0).clamp(0.45, 2.0); // scale relative to the 720 p design
-    let cx = rect.center().x;
     let cy = rect.top() + h * 0.44;
 
     let mut m = Mesh::default();
@@ -193,8 +195,15 @@ pub fn draw(p: &egui::Painter, rect: Rect, accent: Color32) {
     vignette(&mut m, rect);
 
     p.add(egui::Shape::mesh(m));
+}
 
-    // ── hint text in the lower third, clear of the control bar ──────────────
+/// The hint text in the lower third, clear of the control bar
+pub fn text(p: &egui::Painter, rect: Rect) {
+    let p = p.with_clip_rect(rect);
+    let (cx, h) = (rect.center().x, rect.height());
+    if rect.width() < 4.0 || h < 4.0 {
+        return;
+    }
     let ty = (rect.top() + h * 0.80).min(rect.bottom() - 134.0).max(rect.top() + h * 0.55);
     let c = pos2(cx, ty);
     let title = FontId::proportional(20.0);

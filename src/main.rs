@@ -76,6 +76,17 @@ thread_local! {
     static VIDEO_TARGET: RefCell<Option<VideoTarget>> = const { RefCell::new(None) };
 }
 
+/// The home screen's artwork, kept as a picture (see `draw_splash`): its texture,
+/// and what it was drawn for (width, height in pixels, accent colour)
+struct SplashPicture {
+    t: VideoTarget,
+    key: (i32, i32, Color32),
+}
+
+thread_local! {
+    static SPLASH: RefCell<Option<SplashPicture>> = const { RefCell::new(None) };
+}
+
 /// Off-screen texture the video is drawn into. Allocated a little larger than the
 /// window, so it isn't remade on every step of a resize.
 struct VideoTarget {
@@ -849,6 +860,8 @@ struct FluentMediaPlayer {
     win_state: WinState,
     /// When to tell the player again where the mouse is (see toggle_fullscreen)
     mouse_recheck: Vec<std::time::Instant>,
+    /// The home screen's size and colour, and since when (see draw_splash)
+    splash_key: ((i32, i32, Color32), std::time::Instant),
     /// The window's drop shadow has been turned off (see `update`)
     #[cfg_attr(not(windows), allow(dead_code))]
     shadow_off: bool,
@@ -1255,6 +1268,7 @@ impl FluentMediaPlayer {
             win_kind: start_kind(),
             shadow_off: false,
             mouse_recheck: Vec::new(),
+            splash_key: ((0, 0, Color32::TRANSPARENT), std::time::Instant::now()),
             win_state: saved,
             win_saved: saved,
             win_changed: std::time::Instant::now(),
@@ -2904,6 +2918,81 @@ impl FluentMediaPlayer {
         self.volume_osd = None;
     }
 
+    /// The home screen. Its artwork is tens of thousands of small shapes, and each
+    /// frame (every mouse move, for the buttons' hover) rebuilt and drew them all
+    /// again: CPU and graphics card busy just for the mouse moving. Now, once the
+    /// window has kept its size for a moment, the artwork as drawn is copied into
+    /// a texture, and frames after that copy it back instead (one quick copy),
+    /// until the size or the accent colour changes. While the window is being
+    /// resized it's drawn as before, so resizing is as smooth as it was.
+    fn draw_splash(&mut self, ui: &egui::Ui, rect: Rect) {
+        let ppp = ui.ctx().pixels_per_point();
+        let key = ((rect.width() * ppp).round() as i32, (rect.height() * ppp).round() as i32, self.accent);
+        if key != self.splash_key.0 {
+            self.splash_key = (key, std::time::Instant::now());
+        }
+        let kept = SPLASH.with(|s| s.borrow().as_ref().is_some_and(|p| p.key == key));
+        let p = ui.painter().with_clip_rect(rect);
+        if kept {
+            p.add(egui::PaintCallback {
+                rect,
+                callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| unsafe {
+                    let gl = painter.gl();
+                    let v = info.viewport_in_pixels();
+                    SPLASH.with(|s| {
+                        if let Some(sp) = s.borrow().as_ref() {
+                            let (w, h) = (sp.t.w.min(v.width_px), sp.t.h.min(v.height_px));
+                            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(sp.t.fbo));
+                            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+                            let (x, y) = (v.left_px, v.from_bottom_px);
+                            gl.blit_framebuffer(0, 0, w, h, x, y, x + w, y + h, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+                            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                        }
+                    });
+                })),
+            });
+        } else {
+            splash::art(&p, rect, self.accent);
+            // (the same size for a moment: not being resized. Copied as drawn.)
+            if self.splash_key.1.elapsed() > std::time::Duration::from_millis(250) {
+                p.add(egui::PaintCallback {
+                    rect,
+                    callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| unsafe {
+                        let gl = painter.gl();
+                        let v = info.viewport_in_pixels();
+                        let (w, h) = (v.width_px, v.height_px);
+                        if w <= 0 || h <= 0 {
+                            return;
+                        }
+                        SPLASH.with(|s| {
+                            let mut s = s.borrow_mut();
+                            if s.as_ref().is_none_or(|sp| sp.t.w != w || sp.t.h != h) {
+                                if let Some(old) = s.take() {
+                                    gl.delete_framebuffer(old.t.fbo);
+                                    gl.delete_texture(old.t.tex);
+                                }
+                                let Some(t) = make_target(gl, w, h) else { return };
+                                *s = Some(SplashPicture { t, key: (0, 0, Color32::TRANSPARENT) });
+                            }
+                            let Some(sp) = s.as_mut() else { return };
+                            gl.disable(glow::SCISSOR_TEST);
+                            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+                            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(sp.t.fbo));
+                            let (x, y) = (v.left_px, v.from_bottom_px);
+                            gl.blit_framebuffer(x, y, x + w, y + h, 0, 0, w, h, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+                            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                            sp.key = key;
+                        });
+                    })),
+                });
+                ui.ctx().request_repaint();
+            } else {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(260));
+            }
+        }
+        splash::text(&p, rect);
+    }
+
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
         if self.is_fullscreen {
             self.exit_fullscreen(ctx);
@@ -3963,7 +4052,7 @@ impl FluentMediaPlayer {
                 }
                 self.video_shown = false;
                 if !self.has_file {
-                    splash::draw(ui.painter(), rect, self.accent);
+                    self.draw_splash(ui, rect);
                 } else if music {
                     self.draw_music(ui, rect);
                 } else if self.render_ctx_initialized && self.url_load.is_none() {
