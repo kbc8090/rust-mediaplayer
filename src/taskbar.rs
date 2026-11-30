@@ -185,6 +185,10 @@ unsafe extern "system" {
     fn MonitorFromRect(rect: *const RectI, flags: u32) -> isize;
     fn GetDpiForWindow(hwnd: isize) -> u32;
     fn GetCursorPos(point: *mut Point) -> i32;
+    fn ScreenToClient(hwnd: isize, point: *mut Point) -> i32;
+    fn WindowFromPoint(point: Point) -> isize;
+    fn GetAncestor(hwnd: isize, flags: u32) -> isize;
+    fn GetClientRect(hwnd: isize, rect: *mut RectI) -> i32;
     fn EnumDisplaySettingsW(device: *const u16, mode: u32, devmode: *mut u32) -> i32;
     fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
 }
@@ -2517,5 +2521,27 @@ fn make_icon_png(png_base64: &str) -> Option<isize> {
         DeleteObject(color);
         DeleteObject(mask);
         (icon != 0).then_some(icon)
+    }
+}
+
+/// Where the mouse is in the window (pixels from its top left corner), if it's
+/// over it and nothing else is in front there. (Windows says where the mouse is
+/// only when it moves: the window changing size under a still mouse, as going
+/// full screen, leaves the player with where it was before.)
+pub fn cursor_over(hwnd: isize) -> Option<(i32, i32)> {
+    unsafe {
+        let mut p = Point::default();
+        if hwnd == 0 || GetCursorPos(&mut p) == 0 {
+            return None;
+        }
+        let under = WindowFromPoint(p);
+        if under == 0 || GetAncestor(under, 2) != hwnd {
+            return None; // GA_ROOT: (another window in front, or none of ours)
+        }
+        let mut r = RectI::default();
+        if ScreenToClient(hwnd, &mut p) == 0 || GetClientRect(hwnd, &mut r) == 0 {
+            return None;
+        }
+        (p.x >= 0 && p.y >= 0 && p.x < r.right && p.y < r.bottom).then_some((p.x, p.y))
     }
 }

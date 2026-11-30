@@ -2979,6 +2979,23 @@ impl eframe::App for FluentMediaPlayer {
         }
     }
 
+    /// Before each frame's input is used: if the mouse is somewhere else over the
+    /// window than the player last heard (the window grew or moved under a still
+    /// mouse: going full screen with the mouse already flung to a corner), it's
+    /// told, as if the mouse had moved there; so the controls show, and the
+    /// full-screen corner lights up, without moving it again.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let Some((x, y)) = taskbar::cursor_over(self.hwnd) else { return };
+        if raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerGone)) {
+            return;
+        }
+        let ppp = ctx.pixels_per_point();
+        let at = pos2(x as f32 / ppp, y as f32 / ppp);
+        if ctx.input(|i| i.pointer.latest_pos()).is_none_or(|known| known.distance(at) > 0.5) {
+            raw.events.push(egui::Event::PointerMoved(at));
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.update(&ctx, ui, frame);
