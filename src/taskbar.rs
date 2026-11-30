@@ -2524,10 +2524,19 @@ fn make_icon_png(png_base64: &str) -> Option<isize> {
     }
 }
 
+/// Tell the window where the mouse is, as if it had just moved there (a mouse
+/// move message, as Windows sends when it moves), if it's over the window
+pub fn tell_mouse_place(hwnd: isize) {
+    if let Some((x, y)) = cursor_over(hwnd) {
+        let lparam = ((y as u32 & 0xFFFF) << 16 | (x as u32 & 0xFFFF)) as isize;
+        unsafe {
+            PostMessageW(hwnd, 0x0200, 0, lparam); // WM_MOUSEMOVE, no buttons held
+        }
+    }
+}
+
 /// Where the mouse is in the window (pixels from its top left corner), if it's
-/// over it and nothing else is in front there. (Windows says where the mouse is
-/// only when it moves: the window changing size under a still mouse, as going
-/// full screen, leaves the player with where it was before.)
+/// over it and nothing else is in front there
 pub fn cursor_over(hwnd: isize) -> Option<(i32, i32)> {
     unsafe {
         let mut p = Point::default();

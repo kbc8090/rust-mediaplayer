@@ -847,6 +847,8 @@ struct FluentMediaPlayer {
     /// (videos, pictures and music each remember their own; see `window_for`)
     win_kind: MediaKind,
     win_state: WinState,
+    /// When to tell the player again where the mouse is (see toggle_fullscreen)
+    mouse_recheck: Vec<std::time::Instant>,
     /// The window's drop shadow has been turned off (see `update`)
     #[cfg_attr(not(windows), allow(dead_code))]
     shadow_off: bool,
@@ -1252,6 +1254,7 @@ impl FluentMediaPlayer {
             save: None,
             win_kind: start_kind(),
             shadow_off: false,
+            mouse_recheck: Vec::new(),
             win_state: saved,
             win_saved: saved,
             win_changed: std::time::Instant::now(),
@@ -2907,6 +2910,14 @@ impl FluentMediaPlayer {
         } else {
             self.enter_fullscreen(ctx);
         }
+        // Windows says where the mouse is only when it moves over the window. Flung
+        // to a corner while the window was still growing, it came to rest outside
+        // it, and the window then grew under it: the player still had the mouse
+        // where it last saw it, so nothing showed there, and a click there landed
+        // at the old place. Once the window has its new size (a few moments after,
+        // to be sure), Windows is made to tell us where the mouse is.
+        let now = std::time::Instant::now();
+        self.mouse_recheck = [60, 200, 500].map(|ms| now + std::time::Duration::from_millis(ms)).to_vec();
     }
 
     /// Our window has no frame, so "fullscreen" is just: cover the whole monitor in one
@@ -2979,23 +2990,6 @@ impl eframe::App for FluentMediaPlayer {
         }
     }
 
-    /// Before each frame's input is used: if the mouse is somewhere else over the
-    /// window than the player last heard (the window grew or moved under a still
-    /// mouse: going full screen with the mouse already flung to a corner), it's
-    /// told, as if the mouse had moved there; so the controls show, and the
-    /// full-screen corner lights up, without moving it again.
-    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        let Some((x, y)) = taskbar::cursor_over(self.hwnd) else { return };
-        if raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerGone)) {
-            return;
-        }
-        let ppp = ctx.pixels_per_point();
-        let at = pos2(x as f32 / ppp, y as f32 / ppp);
-        if ctx.input(|i| i.pointer.latest_pos()).is_none_or(|known| known.distance(at) > 0.5) {
-            raw.events.push(egui::Event::PointerMoved(at));
-        }
-    }
-
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.update(&ctx, ui, frame);
@@ -3021,6 +3015,16 @@ impl FluentMediaPlayer {
             if let Some(w) = frame.winit_window() {
                 w.set_undecorated_shadow(false);
                 self.shadow_off = true;
+            }
+        }
+        if !self.mouse_recheck.is_empty() {
+            let now = std::time::Instant::now();
+            if self.mouse_recheck.first().is_some_and(|t| now >= *t) {
+                self.mouse_recheck.remove(0);
+                taskbar::tell_mouse_place(self.hwnd);
+            }
+            if let Some(t) = self.mouse_recheck.first() {
+                ctx.request_repaint_after(t.saturating_duration_since(now));
             }
         }
         self.opening_view();
