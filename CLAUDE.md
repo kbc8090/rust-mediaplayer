@@ -39,10 +39,6 @@ eframe/egui 0.37 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   picture header checks.
 - `src/adjust.rs`: Picture & Sound and equalizer panels, the video filter chain.
 - `src/online.rs`: YouTube and other links (yt-dlp, Deno, ffmpeg.exe).
-- `src/songs.rs`: song lists (.txt of "Artist - Title", e.g. a Spotify
-  playlist exported by TuneMyMusic) played from YouTube Music: each song looked
-  up with yt-dlp just before it plays (the next one ahead), sound only.
-  (Spotify's own API needs Premium since Feb 2026; Kyle has none.)
 - `src/settings.rs`: settings.txt and the window files in
   `%APPDATA%\rust-mediaplayer`.
 - `menus.rs`, `glass.rs` (frosted backgrounds), `thumbs.rs` (seek thumbnails),
@@ -73,6 +69,13 @@ eframe/egui 0.37 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   through a folder that mixes kinds.
 - **Not wanted for now:** a second mpv for decoding the next picture ahead;
   decoding JPEGs ourselves (possible later project for faster browsing).
+- **Spotify playlists, tried and removed (Nov 2026; Kyle may come back to it):**
+  a .txt of "Artist - Title" lines (TuneMyMusic export) played from YouTube
+  Music, each song looked up with yt-dlp just before it played (commit
+  0a97133, reverted). Too slow per song: two yt-dlp runs each. If revisited:
+  find *and* download the next song (AAC, format 140: the visualizer's
+  Symphonia can't decode Opus) while one plays, current + next only. Spotify's
+  own API needs Premium since Feb 2026 (Kyle has none); DRM rules out its audio.
 
 ## egui 0.37: kept looking and behaving as under 0.27 (moved Nov 2026)
 

@@ -15,13 +15,11 @@ mod controls;
 mod menus;
 mod online;
 mod visualizer;
-mod songs;
 use settings::*;
 use files::*;
 use controls::*;
 use menus::*;
 use online::*;
-use songs::*;
 
 use mpv_link::{yn, InfoRow, MpvLink, VideoKind};
 
@@ -788,16 +786,6 @@ struct FluentMediaPlayer {
     media_title: String,
     /// A link that couldn't be opened: when, and the message (heading, why)
     link_error: Option<(std::time::Instant, &'static str, String)>,
-    /// Song lists (see songs.rs): songs looked up so far (song → its address, or
-    /// None: nothing fits), lookups running, results not yet picked up, the song
-    /// being waited for to play, and the addresses found (played as sound only)
-    song_cache: std::collections::HashMap<String, Option<String>>,
-    song_asked: std::collections::HashSet<String>,
-    song_found: Arc<Mutex<Vec<Found>>>,
-    pub(crate) song_wait: Option<SongWait>,
-    song_audio: std::collections::HashSet<String>,
-    /// Songs skipped in a row because nothing fit (stops after many)
-    pub(crate) song_misses: usize,
     /// A link that failed, being tried again once yt-dlp has updated
     link_retry: Option<LinkRetry>,
     /// The link yt-dlp has already been updated for (one retry per link)
@@ -1233,12 +1221,6 @@ impl FluentMediaPlayer {
             url_load: None,
             media_title: String::new(),
             link_error: None,
-            song_cache: Default::default(),
-            song_asked: Default::default(),
-            song_found: Default::default(),
-            song_wait: None,
-            song_audio: Default::default(),
-            song_misses: 0,
             link_retry: None,
             retried_url: None,
             link_thumbs: None,
@@ -1382,15 +1364,12 @@ impl FluentMediaPlayer {
     /// previous / next go through its entries; otherwise through the files of the
     /// same kind (videos / music / pictures) in the file's folder.
     fn open_file(&mut self, path: &str) {
-        self.window_for(if is_url(path) { Some(MediaKind::Video) } else if is_song_list(path) { Some(MediaKind::Music) } else { media_kind(path) });
+        self.window_for(if is_url(path) { Some(MediaKind::Video) } else { media_kind(path) });
         self.zip_folder = false;
         if is_url(path) {
             self.open_url(path);
         } else if is_playlist_file(path) {
             let entries = read_playlist(Path::new(path));
-            self.start_playlist(PathBuf::from(path), entries, false);
-        } else if is_song_list(path) {
-            let entries = read_song_list(Path::new(path));
             self.start_playlist(PathBuf::from(path), entries, false);
         } else if is_archive_file(path) {
             self.open_archive(path);
@@ -1532,7 +1511,7 @@ impl FluentMediaPlayer {
     /// The same, from its entry `at`
     fn start_playlist_at(&mut self, name: PathBuf, entries: Vec<PlaylistEntry>, selected: bool, at: usize) {
         let Some(first) = entries.get(at).map(|e| e.path.to_string_lossy().into_owned()) else { return };
-        self.window_for(if is_url(&first) { Some(MediaKind::Video) } else if song_query(&first).is_some() { Some(MediaKind::Music) } else { media_kind(&first) });
+        self.window_for(if is_url(&first) { Some(MediaKind::Video) } else { media_kind(&first) });
         self.playlist = Some(name);
         self.playlist_selected = selected;
         self.playlist_shuffle = false;
@@ -1546,9 +1525,8 @@ impl FluentMediaPlayer {
         self.start_playlist_rows(&entries);
         self.folder_files = entries.into_iter().map(|e| e.path).collect();
         self.folder_index = Some(at);
-        self.song_misses = 0;
         if !playing_it {
-            self.play_path(at, &first);
+            self.load_entry(&first);
         }
         self.scan_gen += 1; // a folder scan still running is no longer wanted
     }
@@ -1578,7 +1556,7 @@ impl FluentMediaPlayer {
                     return; // (another playlist was opened)
                 }
                 // (links, and files inside an archive: mpv reads them, not this)
-                if is_url(p) || is_archive_entry(p) || song_query(p).is_some() {
+                if is_url(p) || is_archive_entry(p) {
                     continue;
                 }
                 let visualizer::SongInfo { title, secs, .. } = visualizer::song_info(p);
@@ -1599,120 +1577,7 @@ impl FluentMediaPlayer {
     fn play_index(&mut self, i: usize) {
         let Some(path) = self.folder_files.get(i).map(|p| p.to_string_lossy().into_owned()) else { return };
         self.folder_index = Some(i);
-        self.play_path(i, &path);
-    }
-
-    /// Play entry `i` (`path`) of the list. A song of a song list: once it's been
-    /// found on YouTube Music (looked up now if it hasn't been), as sound only.
-    fn play_path(&mut self, i: usize, path: &str) {
-        let Some(song) = song_query(path).map(str::to_owned) else {
-            self.song_wait = None;
-            self.load_entry(path);
-            return;
-        };
-        match self.song_cache.get(&song).cloned() {
-            Some(Some(url)) => {
-                self.song_wait = None;
-                self.song_audio.insert(url.clone());
-                self.load_entry(&url);
-                // (a spinner while mpv opens it, and on to the next if it can't)
-                self.url_load = Some(UrlLoad { since: std::time::Instant::now(), seen: false, failed_at: None });
-                self.look_up_next_song(i);
-            }
-            Some(None) => self.song_missing(i, &song),
-            None => {
-                // (what's playing stops while the song is looked up)
-                if self.has_file {
-                    self.link.set("pause", "yes");
-                    self.is_playing = false;
-                }
-                self.song_wait = Some(SongWait { index: i, song: song.clone(), since: std::time::Instant::now() });
-                self.look_up_song(&song);
-            }
-        }
-    }
-
-    /// Look `song` up on another thread (unless it's being looked up already)
-    fn look_up_song(&mut self, song: &str) {
-        if self.song_cache.contains_key(song) || !self.song_asked.insert(song.to_owned()) {
-            return;
-        }
-        let (slot, ctx, song) = (self.song_found.clone(), self.egui_ctx.clone(), song.to_owned());
-        let _ = std::thread::Builder::new().name("song".into()).spawn(move || {
-            let url = find_song(&song);
-            if let Ok(mut s) = slot.lock() {
-                s.push((song, url));
-            }
-            ctx.request_repaint();
-        });
-    }
-
-    /// While a song plays, look up the one after it, so it's ready to play
-    fn look_up_next_song(&mut self, i: usize) {
-        let next = self.step_index_from(i, 1);
-        if let Some(song) = next.and_then(|n| self.folder_files.get(n)).and_then(|p| song_query(&p.to_string_lossy()).map(str::to_owned)) {
-            self.look_up_song(&song);
-        }
-    }
-
-    /// Nothing on YouTube Music (or YouTube) fits song `i`: marked in the list,
-    /// and on to the next (not forever if a whole list fails: no internet)
-    fn song_missing(&mut self, i: usize, song: &str) {
-        self.song_wait = None;
-        if let Some(row) = self.playlist_rows.get_mut(i) {
-            if !row.title.ends_with(" (not found)") {
-                row.title.push_str(" (not found)");
-            }
-        }
-        self.link_error = Some((std::time::Instant::now(), "Song not found on YouTube Music", song.to_owned()));
-        self.song_misses += 1;
-        if self.song_misses < 8 {
-            if let Some(n) = self.step_index_from(i, 1) {
-                self.play_index(n);
-            }
-        }
-    }
-
-    /// The song found for entry folder_index wouldn't play (`why`: yt-dlp's
-    /// reason): marked in the list, said, and on to the next
-    pub(crate) fn song_unplayable(&mut self, why: Option<String>) {
-        let Some(i) = self.folder_index else { return };
-        if let Some(row) = self.playlist_rows.get_mut(i) {
-            if !row.title.ends_with(" (couldn't play)") {
-                row.title.push_str(" (couldn't play)");
-            }
-        }
-        self.link_error = Some((std::time::Instant::now(), "Couldn't play this song", why.unwrap_or_else(|| "YouTube wouldn't give it".to_owned())));
-        self.song_misses += 1;
-        if self.song_misses < 8 {
-            if let Some(n) = self.step_index_from(i, 1) {
-                self.play_index(n);
-            }
-        }
-    }
-
-    /// Playing a song of a song list (found on YouTube Music)
-    pub(crate) fn is_song(&self) -> bool {
-        self.song_audio.contains(&self.current_file)
-    }
-
-    /// Lookups that have finished: noted, and the song waited for plays
-    fn take_found_songs(&mut self) {
-        let found: Vec<Found> = self.song_found.lock().map(|mut s| std::mem::take(&mut *s)).unwrap_or_default();
-        for (song, url) in found {
-            self.song_asked.remove(&song);
-            self.song_cache.insert(song.clone(), url);
-            let waiting = self.song_wait.as_ref().filter(|w| w.song == song).map(|w| w.index);
-            if let Some(i) = waiting {
-                // (still that entry: nothing else chosen meanwhile)
-                if self.folder_index == Some(i) {
-                    let path = self.folder_files.get(i).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-                    self.play_path(i, &path);
-                } else {
-                    self.song_wait = None;
-                }
-            }
-        }
+        self.load_entry(&path);
     }
 
     /// Read and sort the file's folder on another thread; `update` picks up the result
@@ -1817,10 +1682,6 @@ impl FluentMediaPlayer {
         }
         if let Some(f) = self.start_at.take() {
             options.push(format!("start={:.2}%", f * 100.0));
-        }
-        // (a song of a song list: its sound only, the best there is)
-        if self.song_audio.contains(path) {
-            options.push("ytdl-format=bestaudio/best".to_owned());
         }
         if preloaded.is_none() {
             self.link.command("loadfile", &[path, "replace", "-1", &options.join(",")]);
@@ -2907,11 +2768,7 @@ impl FluentMediaPlayer {
     /// The entry `delta` steps from the playing one: in the shuffled order when
     /// shuffle is on, going round when the playlist replays
     pub(crate) fn step_index(&self, delta: isize) -> Option<usize> {
-        self.step_index_from(self.folder_index?, delta)
-    }
-
-    /// The entry `delta` on from entry `i` (see step_index)
-    fn step_index_from(&self, i: usize, delta: isize) -> Option<usize> {
+        let i = self.folder_index?;
         let n = self.folder_files.len() as isize;
         let shuffled = self.play_order.len() == n as usize;
         let pos = if shuffled { self.play_order.iter().position(|&k| k == i)? as isize } else { i as isize };
@@ -3271,7 +3128,6 @@ impl FluentMediaPlayer {
                 self.archive_opened(&path, inside);
             }
         }
-        self.take_found_songs();
         let zip = self.zip_found.lock().ok().and_then(|mut s| s.take());
         if let Some(z) = zip {
             // (still on the file Explorer copied out, and nothing else opened since)
@@ -3899,7 +3755,7 @@ impl FluentMediaPlayer {
             self.start_playlist(PathBuf::from("Dropped files"), entries, true);
         } else {
             for s in &inp.dropped {
-                if is_media_file(s) || is_playlist_file(s) || is_archive_file(s) || is_song_list(s) {
+                if is_media_file(s) || is_playlist_file(s) || is_archive_file(s) {
                     self.open_file(s);
                 } else if media.is_empty() && Path::new(s).is_dir() {
                     self.open_folder(Path::new(s));
