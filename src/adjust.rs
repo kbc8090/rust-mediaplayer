@@ -1482,7 +1482,7 @@ fn accent_button(ui: &mut egui::Ui, p: &egui::Painter, r: Rect, label: &str, id:
         accent
     };
     p.rect_filled(r, 4.0, fill);
-    let text = if enabled { Color32::WHITE } else { Color32::from_white_alpha(110) };
+    let text = if enabled { Color32::WHITE } else { crate::white_alpha(110) };
     p.text(r.center(), Align2::CENTER_CENTER, label, semibold(13.0), text);
     enabled && activated(&resp)
 }

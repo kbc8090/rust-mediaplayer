@@ -4145,6 +4145,29 @@ impl FluentMediaPlayer {
 /// playlist, entry, title, length)
 type PlaylistFound = (u64, usize, Option<String>, Option<f64>);
 
+/// White at alpha `a`, as egui 0.27's `Color32::from_white_alpha` made it: `a` was
+/// taken as a linear amount of white, so the colour came out much brighter than
+/// egui 0.37's (white 6/255 was grey 42; it is 6 now: a far fainter hover). The
+/// player's shades were all tuned to the old one.
+pub(crate) fn white_alpha(a: u8) -> egui::Color32 {
+    let l = egui::ecolor::gamma_u8_from_linear_f32(a as f32 / 255.0);
+    egui::Color32::from_rgba_premultiplied(l, l, l, a)
+}
+
+/// A colour at alpha `a`, as egui 0.27's `Color32::from_rgba_unmultiplied` made it
+/// (blended in linear light: brighter than 0.37's; see `white_alpha`)
+pub(crate) fn rgba_unmultiplied(r: u8, g: u8, b: u8, a: u8) -> egui::Color32 {
+    use egui::ecolor::{gamma_u8_from_linear_f32 as gamma, linear_f32_from_gamma_u8 as linear};
+    match a {
+        255 => egui::Color32::from_rgb(r, g, b),
+        0 => egui::Color32::TRANSPARENT,
+        _ => {
+            let k = a as f32 / 255.0;
+            egui::Color32::from_rgba_premultiplied(gamma(linear(r) * k), gamma(linear(g) * k), gamma(linear(b) * k), a)
+        }
+    }
+}
+
 /// This frame's mouse wheel, as egui 0.27 counted it (its `raw_scroll_delta`):
 /// a notch is 50 points, unsmoothed, and with Ctrl held it's not scrolling but
 /// zooming, so it doesn't count (with Shift it scrolls sideways).

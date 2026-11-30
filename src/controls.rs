@@ -106,7 +106,7 @@ pub(crate) fn hit_area(ui: &mut egui::Ui, centre: Pos2, area: Rect, id: &str, ti
         ui.painter().rect_filled(
             Rect::from_center_size(centre, vec2(BTN_BOX, BTN_BOX)),
             8.0,
-            Color32::from_white_alpha((a * t) as u8),
+            crate::white_alpha((a * t) as u8),
         );
     }
     hover_tooltip(ui.ctx(), &r, Rect::from_center_size(centre, vec2(BTN_BOX, BTN_BOX)), tip, above);
@@ -587,10 +587,10 @@ fn draw_heatmap(p: &egui::Painter, h: &crate::online::Heatmap, ends: (f32, f32),
     // faster near the top (so the peaks are the whitest)
     let fill = |y: f32| {
         let f = ((base - y) / HEAT_H).clamp(0.0, 1.0);
-        Color32::from_white_alpha(((0.04 + 0.26 * f.powf(1.3)) * 255.0 * alpha) as u8)
+        crate::white_alpha(((0.04 + 0.26 * f.powf(1.3)) * 255.0 * alpha) as u8)
     };
     // Its outline: 32 % white along the bottom, up to 85 % at the top
-    let line = |v: f32| Color32::from_white_alpha(((0.32 + 0.53 * v.clamp(0.0, 1.0)) * 255.0 * alpha) as u8);
+    let line = |v: f32| crate::white_alpha(((0.32 + 0.53 * v.clamp(0.0, 1.0)) * 255.0 * alpha) as u8);
     // One mesh, its bands side by side and never laid twice (see ring_shape):
     // a soft outer edge, the 1 px outline, then the hill down to the bar. (A
     // mesh has no anti-aliasing of its own: the outer edge fades out across a
@@ -686,7 +686,7 @@ pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: 
             if app.main_menu && app.menu_at.is_none() {
                 // Its menu open: the button stays lit, as if pressed (the same as the
                 // Playlist button with its panel open; plus the hover's own on top)
-                p.rect_filled(Rect::from_center_size(mc, vec2(BTN_BOX, BTN_BOX)), 8.0, Color32::from_white_alpha((13.0 * t) as u8));
+                p.rect_filled(Rect::from_center_size(mc, vec2(BTN_BOX, BTN_BOX)), 8.0, crate::white_alpha((13.0 * t) as u8));
             }
             for dy in [-4.5, 0.0, 4.5] {
                 p.line_segment([pos2(mc.x - 7.0, mc.y + dy), pos2(mc.x + 7.0, mc.y + dy)], Stroke::new(SW, white));
@@ -791,7 +791,7 @@ pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: 
                             };
                             red.gamma_multiply(if pressed { 0.72 } else { 1.0 } * t)
                         } else {
-                            Color32::from_white_alpha((if pressed { 38.0 } else { 22.0 } * t) as u8)
+                            crate::white_alpha((if pressed { 38.0 } else { 22.0 } * t) as u8)
                         };
                         p.rect_filled(r, 0.0, fill);
                     }
@@ -1132,7 +1132,7 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
                 let x = lay.time_x + time_w + 10.0;
                 let room = lay.mute - BTN_BOX / 2.0 - 14.0 - x;
                 if room > 60.0 {
-                    p.text(pos2(x, row_y - 1.0), Align2::LEFT_CENTER, "|", FontId::proportional(14.0), Color32::from_white_alpha((90.0 * t) as u8));
+                    p.text(pos2(x, row_y - 1.0), Align2::LEFT_CENTER, "|", FontId::proportional(14.0), crate::white_alpha((90.0 * t) as u8));
                     let g = elide(&p, title, FontId::proportional(14.0), white, room - 14.0);
                     p.galley(pos2(x + 12.0, row_y - 1.0 - g.size().y / 2.0), g, white);
                 }
@@ -1203,7 +1203,7 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
                 // Panel open: the button stays lit, its highlight on as if pressed
                 // (plus the hover's own when the mouse is on it)
                 if app.adjust_ui.playlist_open {
-                    p.rect_filled(Rect::from_center_size(c, vec2(BTN_BOX, BTN_BOX)), 8.0, Color32::from_white_alpha((13.0 * t) as u8));
+                    p.rect_filled(Rect::from_center_size(c, vec2(BTN_BOX, BTN_BOX)), 8.0, crate::white_alpha((13.0 * t) as u8));
                 }
                 if r.activated() {
                     app.toggle_playlist_panel();
@@ -1338,7 +1338,7 @@ pub(crate) fn draw_osd(
     // Top left, just below the menu button and lined up with it
     let size = vec2((label_w + 66.0).max(116.0).round(), 42.0);
     let rect = Rect::from_min_size(pos2(screen.left() + OSD_LEFT, screen.top() + OSD_TOP), size);
-    p.rect_filled(rect, 8.0, Color32::from_rgba_unmultiplied(24, 24, 24, (225.0 * alpha) as u8));
+    p.rect_filled(rect, 8.0, crate::rgba_unmultiplied(24, 24, 24, (225.0 * alpha) as u8));
 
     let white = Color32::WHITE.gamma_multiply(alpha);
     icon(&p, pos2(rect.left() + 26.0, rect.center().y - 3.0), white);
@@ -1774,7 +1774,7 @@ pub(crate) fn draw_archive_choice(ctx: &egui::Context, archive: &str, kinds: &[(
             if hot {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            let (fill, edge) = if hot { (accent.gamma_multiply(0.16), accent) } else { (Color32::from_white_alpha(14), crate::glass::BORDER) };
+            let (fill, edge) = if hot { (accent.gamma_multiply(0.16), accent) } else { (crate::white_alpha(14), crate::glass::BORDER) };
             p.rect_filled(b, 12.0, fill);
             p.rect_stroke(b.shrink(0.5), 11.5, Stroke::new(1.0_f32, edge), egui::StrokeKind::Middle);
             let icon_col = if hot { accent } else { Color32::from_rgb(232, 232, 238) };
