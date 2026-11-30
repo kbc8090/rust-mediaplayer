@@ -1960,7 +1960,7 @@ pub(crate) fn draw_picture_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context,
 /// Where a picture's previous (left) / next arrow is: 70 × 160 at the side,
 /// in the middle
 pub(crate) fn picture_arrow_rect(screen: Rect, left: bool) -> Rect {
-    let (w, h) = (82.0, 160.0_f32.min(screen.height() - TOP_H - 90.0).max(60.0));
+    let (w, h) = (94.0, 160.0_f32.min(screen.height() - TOP_H - 90.0).max(60.0));
     let x0 = if left { screen.left() } else { screen.right() - w };
     Rect::from_min_size(pos2(x0, (screen.center().y - h / 2.0).round()), vec2(w, h))
 }
