@@ -3822,9 +3822,17 @@ impl FluentMediaPlayer {
             // Fullscreen: the controls show while the pointer is over the bottom of
             // the screen, the filename / menu only while it's over the top. Right after
             // switching the pointer position is stale, so neither reacts to it until
-            // the mouse has moved (or left the edges).
-            if !settling && (!near_edge || inp.moved) {
-                self.fs_armed = true;
+            // the mouse has moved (or left the edges), or until it's where Windows
+            // says the mouse really is: the mouse flung to a corner while the window
+            // grew, and resting there (the window is told where, see
+            // toggle_fullscreen; before, nothing showed there until it moved again).
+            if !settling && !self.fs_armed {
+                let ppp = ctx.pixels_per_point();
+                let real = taskbar::cursor_over(self.hwnd).map(|(x, y)| pos2(x as f32 / ppp, y as f32 / ppp));
+                let confirmed = matches!((real, inp.pointer), (Some(r), Some(p)) if r.distance(p) < 1.5);
+                if !near_edge || inp.moved || confirmed {
+                    self.fs_armed = true;
+                }
             }
             let armed = !settling && self.fs_armed;
             let over_top = inp.pointer.is_some_and(|p| p.y < TOP_H);
