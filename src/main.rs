@@ -311,7 +311,7 @@ unsafe fn make_target(gl: &glow::Context, tw: i32, th: i32) -> Option<VideoTarge
         return None;
     };
     gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-    gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, tw, th, 0, glow::RGBA, glow::UNSIGNED_BYTE, None);
+    gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, tw, th, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
     gl.bind_texture(glow::TEXTURE_2D, None);
@@ -847,6 +847,9 @@ struct FluentMediaPlayer {
     /// (videos, pictures and music each remember their own; see `window_for`)
     win_kind: MediaKind,
     win_state: WinState,
+    /// The window's drop shadow has been turned off (see `update`)
+    #[cfg_attr(not(windows), allow(dead_code))]
+    shadow_off: bool,
     win_saved: WinState,
     win_changed: std::time::Instant,
     /// Seek pop-up (top left), and when it was last refreshed
@@ -1016,6 +1019,22 @@ fn gl_proc_address(_ctx: &*mut std::ffi::c_void, name: &str) -> *mut std::ffi::c
 impl FluentMediaPlayer {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let caption_font = install_fonts(&cc.egui_ctx);
+        // (as egui 0.27 drew: shapes where they're put. Newer egui moves rectangles
+        // and straight lines onto whole pixels, which would shift the player's
+        // carefully placed 1 px edges by half a pixel and blur them)
+        cc.egui_ctx.tessellation_options_mut(|o| {
+            o.round_rects_to_pixels = false;
+            o.round_line_segments_to_pixels = false;
+        });
+        // Text drawn as egui 0.27 drew it: newer egui "hints" letters (snaps their
+        // strokes to whole pixels: harder, sharper edges), places them at quarter
+        // pixels, and shades their edges differently. Off, off, and 0.27's shading.
+        cc.egui_ctx.all_styles_mut(|s| {
+            let t = &mut s.visuals.text_options;
+            t.font_hinting = false;
+            t.subpixel_binning = false;
+            t.color_transfer_function = egui::epaint::FontColorTransferFunction::Gamma(0.55);
+        });
         // Videos, music and pictures registered with Windows, each kind with its
         // own icon (see register_file_types; a moment after starting, out of its way)
         let _ = std::thread::Builder::new().name("file types".into()).spawn(|| {
@@ -1232,6 +1251,7 @@ impl FluentMediaPlayer {
             blank_hover_prev: false,
             save: None,
             win_kind: start_kind(),
+            shadow_off: false,
             win_state: saved,
             win_saved: saved,
             win_changed: std::time::Instant::now(),
@@ -1964,7 +1984,7 @@ impl FluentMediaPlayer {
 
     /// The window's size in pixels (what mpv draws into)
     fn window_px(&self) -> (f64, f64) {
-        let (r, ppp) = (self.egui_ctx.screen_rect(), self.egui_ctx.pixels_per_point() as f64);
+        let (r, ppp) = (self.egui_ctx.viewport_rect(), self.egui_ctx.pixels_per_point() as f64);
         (r.width() as f64 * ppp, r.height() as f64 * ppp)
     }
 
@@ -1996,7 +2016,7 @@ impl FluentMediaPlayer {
         let s = self.fit_scale()? * self.pic_zoom.exp2();
         let ppp = self.egui_ctx.pixels_per_point() as f64;
         let (sw, sh) = (w * s / ppp, h * s / ppp);
-        let mid = self.egui_ctx.screen_rect().center();
+        let mid = self.egui_ctx.viewport_rect().center();
         let c = pos2(mid.x + (self.pic_pan.0 * sw) as f32, mid.y + (self.pic_pan.1 * sh) as f32);
         Some(Rect::from_center_size(c, vec2(sw as f32, sh as f32)))
     }
@@ -2092,7 +2112,7 @@ impl FluentMediaPlayer {
             return;
         }
         let ppp = self.egui_ctx.pixels_per_point();
-        let mid = self.egui_ctx.screen_rect().center();
+        let mid = self.egui_ctx.viewport_rect().center();
         let about = at.map_or((0.0, 0.0), |p| (((p.x - mid.x) * ppp) as f64, ((p.y - mid.y) * ppp) as f64));
         self.pic_glide = Some(ZoomGlide {
             from_zoom: self.pic_zoom,
@@ -2355,10 +2375,10 @@ impl FluentMediaPlayer {
 
         // (the tab on the right edge: full strength with the controls, faint
         // while they're hidden, so it doesn't sit bright over a video)
-        let controls = ctx.animate_bool_with_time(egui::Id::new("overlay_vis"), self.show_controls, 0.2);
+        let controls = ctx.animate_bool_with_time(egui::Id::unique("overlay_vis"), self.show_controls, 0.2);
         let tab_alpha = 0.45 + 0.55 * controls;
         // (a picture: the tab stays above the right-hand arrow, which keeps the middle)
-        let tab_above = self.is_picture().then(|| picture_arrow_rect(ctx.screen_rect(), false).top());
+        let tab_above = self.is_picture().then(|| picture_arrow_rect(ctx.viewport_rect(), false).top());
         let mut action = adjust::draw_playlist(ctx, &mut self.adjust_ui, &self.playlist_rows, current, mark, progress, &mut replay, &mut summary, self.playlist_selected, &mut shuffle, self.accent, tab_alpha, tab_above);
         if summary && !self.adjust_ui.playlist_open {
             let noun = self.playlist_noun();
@@ -2926,7 +2946,43 @@ impl FluentMediaPlayer {
 }
 
 impl eframe::App for FluentMediaPlayer {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    /// Runs before each frame, and also while the window is minimized (or fully
+    /// covered), when egui runs no frame at all. The player's own work each frame
+    /// (mpv's events, the playlist moving on, the taskbar) is in `update`, so
+    /// frames are asked for then too, as egui 0.27 always ran them.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().visible() == Some(false)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.update(&ctx, ui, frame);
+    }
+
+    /// Reached when the window is closed some way other than our own close button
+    /// (Alt+F4, taskbar). Normal teardown of mpv / GL / audio is slow and crashed
+    /// while a video was open, so save the window position and end the process.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.quit();
+    }
+}
+
+impl FluentMediaPlayer {
+    /// Each frame. `root`: the window's whole area, for the video panel.
+    fn update(&mut self, ctx: &egui::Context, root: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // No drop shadow round the window, as before egui 0.37: newer egui asks
+        // Windows for one, and to get it the window's top pixel row is left to
+        // Windows, a thin dark line across the top (in full screen too)
+        #[cfg(windows)]
+        if !self.shadow_off {
+            use winit::platform::windows::WindowExtWindows as _;
+            if let Some(w) = frame.winit_window() {
+                w.set_undecorated_shadow(false);
+                self.shadow_off = true;
+            }
+        }
         self.opening_view();
         // The window's icon follows what's open: a picture's, music's, or the
         // player's own (videos, and nothing open)
@@ -2951,9 +3007,9 @@ impl eframe::App for FluentMediaPlayer {
         // (The Open URL box's text field, and a clip time being typed, are the
         // exceptions while they're open.)
         let typing = if self.url_box.is_some() {
-            Some(egui::Id::new(URL_FIELD))
+            Some(egui::Id::unique(URL_FIELD))
         } else if self.clip.as_ref().is_some_and(|c| c.editing.is_some()) {
-            Some(egui::Id::new(CLIP_FIELD))
+            Some(egui::Id::unique(CLIP_FIELD))
         } else {
             None
         };
@@ -3508,7 +3564,7 @@ impl eframe::App for FluentMediaPlayer {
 
         // Minimised (the taskbar timer still wakes us): nothing to draw
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        let sc = ctx.screen_rect();
+        let sc = ctx.viewport_rect();
         if minimized || sc.width() < 64.0 || sc.height() < 64.0 {
             return;
         }
@@ -3546,10 +3602,10 @@ impl eframe::App for FluentMediaPlayer {
         }
 
         // ── Read all input first (no viewport commands inside the closure) ────
-        let screen = ctx.screen_rect();
+        let screen = ctx.viewport_rect();
         let mut inp = ctx.input(|i| InputSnapshot {
             dropped: i.raw.dropped_files.iter()
-                .filter_map(|f| f.path.as_ref().map(|p| p.to_string_lossy().into_owned()))
+                .map(|f| f.path().to_string_lossy().into_owned())
                 .collect(),
             space: i.key_pressed(egui::Key::Space),
             right: i.key_pressed(egui::Key::ArrowRight),
@@ -3581,7 +3637,7 @@ impl eframe::App for FluentMediaPlayer {
             rotate: !i.modifiers.ctrl && i.key_pressed(egui::Key::R),
             adjust: !i.modifiers.ctrl && i.key_pressed(egui::Key::E),
             playlist: !i.modifiers.ctrl && i.key_pressed(egui::Key::L),
-            scroll_y: i.raw_scroll_delta.y,
+            scroll_y: raw_scroll(i).y,
             pressed: i.pointer.primary_pressed(),
             moved: i.pointer.delta().length_sq() > 0.5,
             active: i.pointer.any_down()
@@ -3801,8 +3857,8 @@ impl eframe::App for FluentMediaPlayer {
         let (r, g, b) = PICTURE_GREY;
         let backdrop = if self.is_picture() { Color32::from_rgb(r, g, b) } else { Color32::BLACK };
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(backdrop))
-            .show(ctx, |ui| {
+            .frame(egui::Frame::NONE.fill(backdrop))
+            .show(root, |ui| {
                 let rect = ui.max_rect();
                 let resp = ui.allocate_rect(rect, Sense::click_and_drag());
                 if resp.hovered() {
@@ -3878,8 +3934,8 @@ impl eframe::App for FluentMediaPlayer {
         // ── Overlay: title bar + controls (fade in/out) ───────────────────────
         // (0 s fade while switching fullscreen on/off: the bars must not visibly fade out)
         let fade = if self.fs_settle.is_some() { 0.0 } else { 0.2 };
-        let t = ctx.animate_bool_with_time(egui::Id::new("overlay_vis"), self.show_controls, fade);
-        let t_top = ctx.animate_bool_with_time(egui::Id::new("overlay_top"), self.show_top, fade);
+        let t = ctx.animate_bool_with_time(egui::Id::unique("overlay_vis"), self.show_controls, fade);
+        let t_top = ctx.animate_bool_with_time(egui::Id::unique("overlay_top"), self.show_top, fade);
         if self.fs_settle.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
@@ -4083,21 +4139,21 @@ impl eframe::App for FluentMediaPlayer {
             // without a standard frame); grey while another window is active
             let col = if focused { self.border_color } else { Color32::from_rgb(70, 70, 72) };
             let px = 1.0 / ctx.pixels_per_point(); // exactly one screen pixel
-            ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("window_border")))
-                .rect_stroke(screen.shrink(px / 2.0), 0.0, Stroke::new(px, col));
+            ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("window_border")))
+                .rect_stroke(screen.shrink(px / 2.0), 0.0, Stroke::new(px, col), egui::StrokeKind::Middle);
         }
 
         // Technical info overlay (Tab). It appears once mpv's details have arrived
         // (a moment after Tab), so it never shows up half filled, and fades in/out.
         let info_visible = self.show_info && self.has_file && !self.mpv_info.is_empty();
-        let info_t = ctx.animate_bool_with_time(egui::Id::new("info_fade"), info_visible, 0.12);
+        let info_t = ctx.animate_bool_with_time(egui::Id::unique("info_fade"), info_visible, 0.12);
         if info_t > 0.0 {
             draw_info_overlay(ctx, &self.info_rows, info_t);
             if info_visible {
                 ctx.request_repaint_after(std::time::Duration::from_millis(500));
             }
         } else {
-            ctx.data_mut(|d| d.remove::<f32>(egui::Id::new("info_value_w")));
+            ctx.data_mut(|d| d.remove::<f32>(egui::Id::unique("info_value_w")));
         }
 
         // Schedule a time-display refresh every ~250ms while playing.
@@ -4107,18 +4163,55 @@ impl eframe::App for FluentMediaPlayer {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
-
-    /// Reached when the window is closed some way other than our own close button
-    /// (Alt+F4, taskbar). Normal teardown of mpv / GL / audio is slow and crashed
-    /// while a video was open, so save the window position and end the process.
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.quit();
-    }
 }
 
 /// A playlist entry's title tag and length, read on another thread: (which
 /// playlist, entry, title, length)
 type PlaylistFound = (u64, usize, Option<String>, Option<f64>);
+
+/// White at alpha `a`, as egui 0.27's `Color32::from_white_alpha` made it: `a` was
+/// taken as a linear amount of white, so the colour came out much brighter than
+/// egui 0.37's (white 6/255 was grey 42; it is 6 now: a far fainter hover). The
+/// player's shades were all tuned to the old one.
+pub(crate) fn white_alpha(a: u8) -> egui::Color32 {
+    let l = egui::ecolor::gamma_u8_from_linear_f32(a as f32 / 255.0);
+    egui::Color32::from_rgba_premultiplied(l, l, l, a)
+}
+
+/// A colour at alpha `a`, as egui 0.27's `Color32::from_rgba_unmultiplied` made it
+/// (blended in linear light: brighter than 0.37's; see `white_alpha`)
+pub(crate) fn rgba_unmultiplied(r: u8, g: u8, b: u8, a: u8) -> egui::Color32 {
+    use egui::ecolor::{gamma_u8_from_linear_f32 as gamma, linear_f32_from_gamma_u8 as linear};
+    match a {
+        255 => egui::Color32::from_rgb(r, g, b),
+        0 => egui::Color32::TRANSPARENT,
+        _ => {
+            let k = a as f32 / 255.0;
+            egui::Color32::from_rgba_premultiplied(gamma(linear(r) * k), gamma(linear(g) * k), gamma(linear(b) * k), a)
+        }
+    }
+}
+
+/// This frame's mouse wheel, as egui 0.27 counted it (its `raw_scroll_delta`):
+/// a notch is 50 points, unsmoothed, and with Ctrl held it's not scrolling but
+/// zooming, so it doesn't count (with Shift it scrolls sideways).
+pub(crate) fn raw_scroll(i: &egui::InputState) -> egui::Vec2 {
+    let mut sum = egui::Vec2::ZERO;
+    for e in &i.events {
+        if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = e {
+            if modifiers.ctrl || modifiers.command {
+                continue;
+            }
+            let d = match unit {
+                egui::MouseWheelUnit::Point => *delta,
+                egui::MouseWheelUnit::Line => *delta * 50.0,
+                egui::MouseWheelUnit::Page => *delta * i.viewport_rect().height(),
+            };
+            sum += if modifiers.shift { egui::vec2(d.x + d.y, 0.0) } else { d };
+        }
+    }
+    sum
+}
 
 struct InputSnapshot {
     dropped: Vec<String>,
@@ -4201,14 +4294,14 @@ fn install_fonts(ctx: &egui::Context) -> CaptionFont {
     let candidates = fluent.iter().map(|p| (p, CaptionFont::Fluent)).chain(mdl2.iter().map(|p| (p, CaptionFont::Mdl2)));
     for (path, kind) in candidates {
         if let Ok(bytes) = std::fs::read(path) {
-            fonts.font_data.insert("caption".into(), egui::FontData::from_owned(bytes));
+            fonts.font_data.insert("caption".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
             caption = kind;
             break;
         }
     }
 
     if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
-        fonts.font_data.insert("segoe".into(), egui::FontData::from_owned(bytes));
+        fonts.font_data.insert("segoe".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
         if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
             fam.insert(0, "segoe".into());
         }
@@ -4220,7 +4313,7 @@ fn install_fonts(ctx: &egui::Context) -> CaptionFont {
     let mut at = 1;
     for (name, path) in [("segoe_emoji", r"C:\Windows\Fonts\seguiemj.ttf"), ("segoe_symbol", r"C:\Windows\Fonts\seguisym.ttf")] {
         if let Ok(bytes) = std::fs::read(path) {
-            fonts.font_data.insert(name.into(), egui::FontData::from_owned(bytes));
+            fonts.font_data.insert(name.into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
             if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
                 let i = at.min(fam.len());
                 fam.insert(i, name.into());
@@ -4234,11 +4327,11 @@ fn install_fonts(ctx: &egui::Context) -> CaptionFont {
     // Segoe UI stays behind it as a fallback for characters Golos doesn't have.
     fonts.font_data.insert(
         "golos".into(),
-        egui::FontData::from_static(include_bytes!("../assets/fonts/GolosText-Regular.ttf")),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/GolosText-Regular.ttf"))),
     );
     fonts.font_data.insert(
         "golos_sb".into(),
-        egui::FontData::from_static(include_bytes!("../assets/fonts/GolosText-SemiBold.ttf")),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/GolosText-SemiBold.ttf"))),
     );
     if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
         fam.insert(0, "golos".into());
@@ -4248,7 +4341,7 @@ fn install_fonts(ctx: &egui::Context) -> CaptionFont {
     let mut semibold = fonts.families
         .get(&FontFamily::Proportional).cloned().unwrap_or_default();
     if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\seguisb.ttf") {
-        fonts.font_data.insert("segoe_sb".into(), egui::FontData::from_owned(bytes));
+        fonts.font_data.insert("segoe_sb".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
         semibold.insert(0, "segoe_sb".into());
     }
     semibold.insert(0, "golos_sb".into());
@@ -4613,6 +4706,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Rust Media Player",
         options,
-        Box::new(|cc| Box::new(FluentMediaPlayer::new(cc))),
+        Box::new(|cc| Ok(Box::new(FluentMediaPlayer::new(cc)))),
     )
 }

@@ -41,13 +41,17 @@ pub(crate) fn draw_shortcuts(app: &mut FluentMediaPlayer, ctx: &egui::Context) {
     if !app.show_keys {
         return;
     }
-    const W: f32 = 380.0;
+    const COL_W: f32 = 390.0;
     const HEAD_H: f32 = 48.0;
     const ROW_H: f32 = 28.0;
     const PAD: f32 = 10.0;
-    let screen = ctx.screen_rect();
-    let full_h = HEAD_H + SHORTCUTS.len() as f32 * ROW_H + PAD;
-    let size = vec2(W.min(screen.width() - 24.0), full_h.min(screen.height() - 40.0));
+    let screen = ctx.viewport_rect();
+    // Two columns side by side (playback on the left, files and panels on the
+    // right), or one long list if the window is too narrow for both
+    let cols = if screen.width() - 24.0 >= COL_W * 2.0 + 1.0 { 2 } else { 1 };
+    let rows = SHORTCUTS.len().div_ceil(cols);
+    let full_h = HEAD_H + rows as f32 * ROW_H + PAD;
+    let size = vec2((COL_W * cols as f32 + (cols - 1) as f32).min(screen.width() - 24.0), full_h.min(screen.height() - 40.0));
     let ppp = ctx.pixels_per_point();
     let r0 = Rect::from_center_size(screen.center(), size);
     let rect = Rect::from_min_size(pos2((r0.left() * ppp).round() / ppp, (r0.top() * ppp).round() / ppp), size);
@@ -61,9 +65,9 @@ pub(crate) fn draw_shortcuts(app: &mut FluentMediaPlayer, ctx: &egui::Context) {
         return;
     }
 
-    let id = egui::Id::new("shortcuts");
+    let id = egui::Id::unique("shortcuts");
     let mut close = false;
-    egui::Area::new(id)
+    egui::Area::new(id).constrain(false)
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
@@ -73,8 +77,8 @@ pub(crate) fn draw_shortcuts(app: &mut FluentMediaPlayer, ctx: &egui::Context) {
             let r = 8.0;
             glass::shadow(&p, rect, r, 1.0);
             glass::fill(&p, rect, r, glass::MENU_BG, 1.0);
-            p.rect_stroke(rect.shrink(0.5), r, Stroke::new(1.0_f32, glass::edge(glass::BORDER)));
-            ui.interact(rect, ui.id().with("panel"), Sense::click_and_drag());
+            p.rect_stroke(rect.shrink(0.5), r, Stroke::new(1.0_f32, glass::edge(glass::BORDER)), egui::StrokeKind::Middle);
+            ui.interact(rect, ui.scope_id().with("panel"), Sense::click_and_drag());
 
             let text = Color32::from_rgb(240, 240, 240);
             p.text(
@@ -87,7 +91,7 @@ pub(crate) fn draw_shortcuts(app: &mut FluentMediaPlayer, ctx: &egui::Context) {
 
             // Close button (top right)
             let xr = Rect::from_center_size(pos2(rect.right() - 24.0, rect.top() + HEAD_H / 2.0), vec2(30.0, 30.0));
-            let xb = ui.interact(xr, ui.id().with("close"), Sense::click_and_drag());
+            let xb = ui.interact(xr, ui.scope_id().with("close"), Sense::click_and_drag());
             if let Some(c) = adjust::state_fill(&xb) {
                 p.rect_filled(xr, 4.0, c);
             }
@@ -103,32 +107,42 @@ pub(crate) fn draw_shortcuts(app: &mut FluentMediaPlayer, ctx: &egui::Context) {
                 Stroke::new(1.0_f32, glass::BORDER),
             );
 
+            // The line between the columns
+            if cols == 2 {
+                let x = rect.left() + COL_W + 0.5;
+                p.line_segment([pos2(x, rect.top() + HEAD_H + 10.0), pos2(x, rect.bottom() - 10.0)], Stroke::new(1.0_f32, glass::BORDER));
+            }
+
             // The list (scrolls if the window is too short for all of it)
             let list = Rect::from_min_max(pos2(rect.left(), rect.top() + HEAD_H + 4.0), pos2(rect.right(), rect.bottom() - 6.0));
-            let mut child = ui.child_ui(list, egui::Layout::top_down(egui::Align::Min));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list).layout(egui::Layout::top_down(egui::Align::Min)));
             egui::ScrollArea::vertical().max_height(list.height()).show(&mut child, |ui| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                for (keys, what) in SHORTCUTS {
-                    let (row, _) = ui.allocate_exact_size(vec2(list.width() - 8.0, ROW_H), Sense::hover());
+                for r in 0..rows {
+                    let (line, _) = ui.allocate_exact_size(vec2(list.width() - 8.0, ROW_H), Sense::hover());
                     let p = ui.painter();
-                    let mut x = row.left() + 18.0;
-                    for key in keys.iter() {
-                        let g = p.layout_no_wrap(
-                            key.to_string(),
-                            FontId::new(12.5, FontFamily::Name("semibold".into())),
-                            text,
-                        );
-                        let cap = Rect::from_min_size(pos2(x, row.center().y - 10.5), vec2((g.size().x + 14.0).max(24.0), 21.0));
-                        p.rect_filled(cap, 4.0, Color32::from_rgb(64, 64, 66));
-                        p.rect_filled(
-                            Rect::from_min_max(pos2(cap.left() + 1.0, cap.bottom() - 2.0), pos2(cap.right() - 1.0, cap.bottom())),
-                            2.0,
-                            Color32::from_rgb(52, 52, 54),
-                        );
-                        p.galley(cap.center() - g.size() / 2.0 - vec2(0.0, 0.5), g, text);
-                        x = cap.right() + 6.0;
+                    for c in 0..cols {
+                        let Some((keys, what)) = SHORTCUTS.get(c * rows + r) else { continue };
+                        let row = line.translate(vec2(c as f32 * (COL_W + 1.0), 0.0));
+                        let mut x = row.left() + 18.0;
+                        for key in keys.iter() {
+                            let g = p.layout_no_wrap(
+                                key.to_string(),
+                                FontId::new(12.5, FontFamily::Name("semibold".into())),
+                                text,
+                            );
+                            let cap = Rect::from_min_size(pos2(x, row.center().y - 10.5), vec2((g.size().x + 14.0).max(24.0), 21.0));
+                            p.rect_filled(cap, 4.0, Color32::from_rgb(64, 64, 66));
+                            p.rect_filled(
+                                Rect::from_min_max(pos2(cap.left() + 1.0, cap.bottom() - 2.0), pos2(cap.right() - 1.0, cap.bottom())),
+                                2.0,
+                                Color32::from_rgb(52, 52, 54),
+                            );
+                            p.galley(cap.center() - g.size() / 2.0 - vec2(0.0, 0.5), g, text);
+                            x = cap.right() + 6.0;
+                        }
+                        p.text(pos2(row.left() + 150.0, row.center().y), Align2::LEFT_CENTER, *what, FontId::proportional(13.5), text);
                     }
-                    p.text(pos2(row.left() + 150.0, row.center().y), Align2::LEFT_CENTER, *what, FontId::proportional(13.5), text);
                 }
             });
         });
@@ -233,7 +247,7 @@ pub(crate) fn draw_menu_rows(
     let r = 8.0;
     glass::shadow(&p, rect, r, 1.0);
     glass::fill(&p, rect, r, glass::MENU_BG, 1.0);
-    p.rect_stroke(rect.shrink(0.5), r, Stroke::new(1.0_f32, glass::edge(glass::BORDER)));
+    p.rect_stroke(rect.shrink(0.5), r, Stroke::new(1.0_f32, glass::edge(glass::BORDER)), egui::StrokeKind::Middle);
 
     let text = Color32::from_rgb(240, 240, 240);
     let dim = Color32::from_rgb(160, 160, 160);
@@ -266,7 +280,7 @@ pub(crate) fn draw_menu_rows(
                 }
             }
             MenuRow::Item { key, label, hint, mark } => {
-                let resp = ui.interact(ir, ui.id().with(*key), Sense::click_and_drag());
+                let resp = ui.interact(ir, ui.scope_id().with(*key), Sense::click_and_drag());
                 // The current choice (speed menu): tinted with the accent colour
                 if let (Some(sel), Mark::Dot(true)) = (selected, mark) {
                     p.rect_filled(ir, 4.0, sel);
@@ -295,7 +309,7 @@ pub(crate) fn draw_menu_rows(
                 }
             }
             MenuRow::Sub { key, label, hint } => {
-                let resp = ui.interact(ir, ui.id().with(*key), Sense::click_and_drag());
+                let resp = ui.interact(ir, ui.scope_id().with(*key), Sense::click_and_drag());
                 // Highlighted while hovered, or while its submenu is open
                 let fill = adjust::state_fill(&resp).or((sub_open == Some(*key)).then_some(adjust::HOVER));
                 if let Some(c) = fill {
@@ -339,7 +353,7 @@ pub(crate) fn draw_text_menu(ctx: &egui::Context, at: Pos2, selected: bool, can_
         MenuRow::Sep,
         item(has_text, "select_all", "Select all", "Ctrl+A"),
     ];
-    let screen = ctx.screen_rect();
+    let screen = ctx.viewport_rect();
     let size = vec2(200.0, MENU_PAD * 2.0 + rows.iter().map(menu_row_h).sum::<f32>());
     let x = if at.x + size.x <= screen.right() - 4.0 { at.x } else { at.x - size.x };
     let y = if at.y + size.y <= screen.bottom() - 4.0 { at.y } else { at.y - size.y };
@@ -348,9 +362,9 @@ pub(crate) fn draw_text_menu(ctx: &egui::Context, at: Pos2, selected: bool, can_
     if outside {
         return Some("close");
     }
-    let id = egui::Id::new("text_menu");
+    let id = egui::Id::unique("text_menu");
     let mut picked = None;
-    egui::Area::new(id).order(POPUP).fixed_pos(rect.min).show(ctx, |ui| {
+    egui::Area::new(id).constrain(false).order(POPUP).fixed_pos(rect.min).show(ctx, |ui| {
         picked = draw_menu_rows(ui, rect, &rows, None, None, MenuSize::NORMAL).0;
     });
     ctx.move_to_top(egui::LayerId::new(POPUP, id));
@@ -422,7 +436,7 @@ pub(crate) fn draw_main_menu(app: &mut FluentMediaPlayer, ctx: &egui::Context) {
     sub_rows.push(MenuRow::Item { key: "asc", label: asc, hint: None, mark: Mark::Dot(!app.sort_desc) });
     sub_rows.push(MenuRow::Item { key: "desc", label: desc, hint: None, mark: Mark::Dot(app.sort_desc) });
 
-    let screen = ctx.screen_rect();
+    let screen = ctx.viewport_rect();
     let size = vec2(W, MENU_PAD * 2.0 + rows.iter().map(menu_row_h).sum::<f32>());
     let rect = match app.menu_at {
         // Opened by a right-click: at the pointer, kept inside the window (opening
@@ -469,10 +483,10 @@ pub(crate) fn draw_main_menu(app: &mut FluentMediaPlayer, ctx: &egui::Context) {
         return;
     }
 
-    let id = egui::Id::new("main_menu");
+    let id = egui::Id::unique("main_menu");
     let sub_open = app.menu_sub.map(|(k, _)| k);
     let mut out = (None, None, Vec::new());
-    egui::Area::new(id).order(POPUP).fixed_pos(rect.min).show(ctx, |ui| {
+    egui::Area::new(id).constrain(false).order(POPUP).fixed_pos(rect.min).show(ctx, |ui| {
         out = draw_menu_rows(ui, rect, &rows, sub_open, None, MenuSize::NORMAL);
     });
     ctx.move_to_top(egui::LayerId::new(POPUP, id));
@@ -480,8 +494,8 @@ pub(crate) fn draw_main_menu(app: &mut FluentMediaPlayer, ctx: &egui::Context) {
 
     let mut sub_picked = None;
     if let Some(sr) = sub_rect {
-        let sid = egui::Id::new("main_menu_sub");
-        egui::Area::new(sid).order(POPUP).fixed_pos(sr.min).show(ctx, |ui| {
+        let sid = egui::Id::unique("main_menu_sub");
+        egui::Area::new(sid).constrain(false).order(POPUP).fixed_pos(sr.min).show(ctx, |ui| {
             sub_picked = draw_menu_rows(ui, sr, &sub_rows, None, None, MenuSize::NORMAL).0;
         });
         ctx.move_to_top(egui::LayerId::new(POPUP, sid));
@@ -590,7 +604,7 @@ pub(crate) fn draw_speed_menu(app: &mut FluentMediaPlayer, ctx: &egui::Context) 
         rows.push(MenuRow::Item { key: label, label, hint: None, mark: Mark::Dot((app.speed - s).abs() < 1e-6) });
     }
     let h = MENU_PAD * 2.0 + rows.iter().map(|r| MenuSize::COMPACT.row_h(r)).sum::<f32>();
-    let screen = ctx.screen_rect();
+    let screen = ctx.viewport_rect();
     let anchor = app.speed_anchor;
     let x = (anchor.center().x + BTN_BOX / 2.0 - W).clamp(screen.left() + 4.0, screen.right() - 4.0 - W);
     let y = (anchor.top() - 4.0 - h).max(screen.top() + 4.0);
@@ -605,10 +619,10 @@ pub(crate) fn draw_speed_menu(app: &mut FluentMediaPlayer, ctx: &egui::Context) 
         app.speed_menu = false;
         return;
     }
-    let id = egui::Id::new("speed_menu");
+    let id = egui::Id::unique("speed_menu");
     let mut picked = None;
     let selected = app.accent.gamma_multiply(0.42);
-    egui::Area::new(id).order(POPUP).fixed_pos(rect.min).show(ctx, |ui| {
+    egui::Area::new(id).constrain(false).order(POPUP).fixed_pos(rect.min).show(ctx, |ui| {
         picked = draw_menu_rows(ui, rect, &rows, None, Some(selected), MenuSize::COMPACT).0;
     });
     ctx.move_to_top(egui::LayerId::new(POPUP, id));
@@ -633,7 +647,7 @@ pub(crate) fn draw_info_overlay(ctx: &egui::Context, rows: &[InfoRow], alpha: f3
     const HEAD_H: f32 = 26.0;
     const COL_GAP: f32 = 18.0;
     const FOOT_H: f32 = 30.0;
-    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("info_osd")));
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("info_osd")));
     let label_font = FontId::new(13.0, FontFamily::Name("semibold".into()));
     let value_font = FontId::proportional(13.0);
     let head_font = FontId::new(11.5, FontFamily::Name("semibold".into()));
@@ -652,7 +666,7 @@ pub(crate) fn draw_info_overlay(ctx: &egui::Context, rows: &[InfoRow], alpha: f3
         .iter()
         .filter_map(|r| if let InfoRow::Item(_, v) = r { Some(width_of(v, &value_font)) } else { None })
         .fold(0.0_f32, f32::max);
-    let id = egui::Id::new("info_value_w");
+    let id = egui::Id::unique("info_value_w");
     let value_w = ctx.data_mut(|d| {
         let w = d.get_temp_mut_or(id, 0.0_f32);
         *w = w.max(value_now);
@@ -669,7 +683,7 @@ pub(crate) fn draw_info_overlay(ctx: &egui::Context, rows: &[InfoRow], alpha: f3
             InfoRow::Item(..) => ROW_H,
         })
         .sum();
-    let screen = ctx.screen_rect();
+    let screen = ctx.viewport_rect();
     // (top left, where Picture & Sound opens: one or the other)
     let rect = Rect::from_min_size(
         pos2(screen.left() + 8.0, screen.top() + adjust::PANEL_TOP),
@@ -680,7 +694,7 @@ pub(crate) fn draw_info_overlay(ctx: &egui::Context, rows: &[InfoRow], alpha: f3
     p.rect_stroke(
         rect.shrink(0.5),
         8.0,
-        Stroke::new(1.0_f32, glass::edge(glass::BORDER).gamma_multiply(alpha)),
+        Stroke::new(1.0_f32, glass::edge(glass::BORDER).gamma_multiply(alpha)), egui::StrokeKind::Middle,
     );
 
     let x = rect.left() + PAD_X;

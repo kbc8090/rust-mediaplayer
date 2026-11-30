@@ -746,8 +746,8 @@ impl FluentMediaPlayer {
 /// yt-dlp updates after a failure: the spinner, why, and what happens next. If it
 /// failed for good: a note saying why, for a few seconds.
 pub(crate) fn draw_link_status(app: &FluentMediaPlayer, ctx: &egui::Context) {
-    let screen = ctx.screen_rect();
-    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("link_status")));
+    let screen = ctx.viewport_rect();
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("link_status")));
     let c = screen.center();
     let text_col = Color32::from_rgb(222, 222, 222);
     let dim = Color32::from_rgb(170, 170, 170);
