@@ -1,7 +1,7 @@
 # Notes for Claude
 
 Rust Media Player: a Windows video, music and picture player. Rust,
-eframe/egui 0.27 (OpenGL, "glow") for the window and controls, libmpv
+eframe/egui 0.37 (OpenGL, "glow"; winit 0.30) for the window and controls, libmpv
 (libmpv2 crate 7.x) for decoding and drawing the video. The owner is Kyle.
 
 ## Working with Kyle
@@ -69,6 +69,20 @@ eframe/egui 0.27 (OpenGL, "glow") for the window and controls, libmpv
   through a folder that mixes kinds.
 - **Not wanted for now:** a second mpv for decoding the next picture ahead;
   decoding JPEGs ourselves (possible later project for faster browsing).
+
+## egui 0.37: kept looking and behaving as under 0.27 (moved Nov 2026)
+
+- `crate::white_alpha` / `crate::rgba_unmultiplied` instead of
+  `Color32::from_white_alpha` / `from_rgba_unmultiplied`: 0.37's are far
+  fainter, and every shade in the player was tuned to 0.27's.
+- Text options: no font hinting, no subpixel binning, coverage gamma 0.55.
+- Tessellation: rects and line segments not rounded to pixels.
+- Areas `.constrain(false)`; strokes `StrokeKind::Middle`.
+- Mouse wheel via `crate::raw_scroll` (0.27's raw_scroll_delta).
+- `App::logic` asks for frames while minimized (0.37 skips them; the player's
+  per-frame work, e.g. the playlist moving on, needs them).
+- The winit drop shadow is turned off on the first frame (it costs a dark
+  1 px line along the window's top).
 
 ## Known open item
 
