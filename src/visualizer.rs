@@ -743,8 +743,14 @@ impl Bars {
         self.backdrop(&p, rect, accent, cover.center().y);
         // A soft shadow under the cover
         let blur = cover.width() * 0.12;
-        let shadow = egui::epaint::Shadow { offset: vec2(0.0, blur * 0.25), blur, spread: 0.0, color: Color32::from_black_alpha(170) };
-        p.add(egui::Shape::mesh(shadow.tessellate(cover, 4.0)));
+        // (whole points now: egui keeps a shadow's offset and blur as whole numbers)
+        let shadow = egui::epaint::Shadow {
+            offset: [0, (blur * 0.25).round().clamp(0.0, 127.0) as i8],
+            blur: blur.round().clamp(0.0, 255.0) as u8,
+            spread: 0,
+            color: Color32::from_black_alpha(170),
+        };
+        p.add(shadow.as_shape(cover, 4));
     }
 
     /// The album-art screen, around the cover: the song's name under it
@@ -793,7 +799,7 @@ impl Bars {
         let radius = 22.0 * s;
         crate::glass::shadow(&p, boxr, radius, 1.0);
         crate::glass::fill(&p, boxr, radius, Color32::from_rgb(30, 32, 40), 1.0);
-        p.rect_stroke(boxr.shrink(0.5), radius, egui::Stroke::new(1.0_f32, crate::glass::edge(Color32::from_rgb(60, 64, 76))));
+        p.rect_stroke(boxr.shrink(0.5), radius, egui::Stroke::new(1.0_f32, crate::glass::edge(Color32::from_rgb(60, 64, 76))), egui::StrokeKind::Middle);
         // a faint accent glow along its top edge
         let mut m = Mesh::default();
         let glow = Rect::from_min_max(pos2(boxr.left() + radius, boxr.top() + 1.0), pos2(boxr.right() - radius, boxr.top() + 2.0));

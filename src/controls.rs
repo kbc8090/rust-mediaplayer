@@ -81,7 +81,7 @@ pub(crate) fn inert(ui: &mut egui::Ui, centre: Pos2, id: &str) {
     // (Sense drags too, like the real buttons: egui finds the topmost widget for
     // clicks and for drags separately, and with clicks only, the bar behind still
     // counted as hovered for drags, which made a right-click here open the menu.)
-    let _ = ui.interact(Rect::from_center_size(centre, vec2(BTN_STEP, 34.0)), ui.id().with(id), Sense::click_and_drag());
+    let _ = ui.interact(Rect::from_center_size(centre, vec2(BTN_STEP, 34.0)), ui.scope_id().with(id), Sense::click_and_drag());
 }
 
 /// `hit` with the tooltip above (`above`) or below the button
@@ -93,7 +93,7 @@ pub(crate) fn hit_at(ui: &mut egui::Ui, centre: Pos2, id: &str, tip: &str, t: f3
 pub(crate) fn hit_area(ui: &mut egui::Ui, centre: Pos2, area: Rect, id: &str, tip: &str, t: f32, above: bool) -> egui::Response {
     let r = ui.interact(
         area,
-        ui.id().with(id),
+        ui.scope_id().with(id),
         // drags starting on a button must not move the window (see the window buttons)
         Sense::click_and_drag(),
     );
@@ -149,7 +149,7 @@ pub(crate) fn hover_tooltip(ctx: &egui::Context, resp: &egui::Response, anchor: 
 /// Windows 11-style dark tooltip: near-opaque dark grey, hairline border,
 /// small corner radius and a faint shadow.
 pub(crate) fn draw_tooltip(ctx: &egui::Context, anchor: Rect, text: &str, above: bool, alpha: f32) {
-    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("rmp_tooltip")));
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("rmp_tooltip")));
     let galley = p.layout_no_wrap(
         text.to_owned(),
         FontId::proportional(12.5),
@@ -157,7 +157,7 @@ pub(crate) fn draw_tooltip(ctx: &egui::Context, anchor: Rect, text: &str, above:
     );
     let pad = vec2(9.0, 5.0);
     let size = galley.size() + pad * 2.0;
-    let screen = ctx.screen_rect();
+    let screen = ctx.viewport_rect();
     let x = (anchor.center().x - size.x / 2.0)
         .min(screen.right() - 6.0 - size.x)
         .max(screen.left() + 6.0)
@@ -175,7 +175,7 @@ pub(crate) fn tip_frame(p: &egui::Painter, rect: Rect, alpha: f32) {
     glass::shadow(p, rect, r, alpha * 0.6);
     glass::fill(p, rect, r, glass::MENU_BG.gamma_multiply(0.96), alpha);
     let edge = glass::edge(glass::BORDER);
-    p.rect_stroke(rect.shrink(0.5), r, Stroke::new(1.0_f32, edge.gamma_multiply(alpha)));
+    p.rect_stroke(rect.shrink(0.5), r, Stroke::new(1.0_f32, edge.gamma_multiply(alpha)), egui::StrokeKind::Middle);
 }
 
 /// Corner radius of tooltips and the time / chapter boxes, and of the seek-bar
@@ -382,7 +382,7 @@ pub(crate) fn icon_play_pause(p: &egui::Painter, c: Pos2, col: Color32, k: f32) 
 fn play_pause_morph(ctx: &egui::Context, playing: bool) -> f32 {
     const SECS: f64 = 0.22;
     let target = if playing { 0.0 } else { 1.0 };
-    let id = egui::Id::new("play_pause_morph");
+    let id = egui::Id::unique("play_pause_morph");
     let now = ctx.input(|i| i.time);
     // (remembered from the first frame on: when it only was once a slide had
     // started, the first change of all had nothing to slide from, and jumped)
@@ -457,14 +457,14 @@ pub(crate) fn icon_playlist(p: &egui::Painter, c: Pos2, col: Color32, replay: Op
 }
 
 pub(crate) fn icon_captions(p: &egui::Painter, c: Pos2, col: Color32) {
-    p.rect_stroke(Rect::from_center_size(c, vec2(18.0 * K, 13.0 * K)), 2.0, Stroke::new(SW, col));
+    p.rect_stroke(Rect::from_center_size(c, vec2(18.0 * K, 13.0 * K)), 2.0, Stroke::new(SW, col), egui::StrokeKind::Middle);
     kpoly(p, c, &[(-5.0, -1.0), (-1.5, -1.0)], col, SW);
     kpoly(p, c, &[(1.5, -1.0), (5.0, -1.0)], col, SW);
     kpoly(p, c, &[(-5.0, 2.5), (2.0, 2.5)], col, SW);
 }
 
 pub(crate) fn icon_compact(p: &egui::Painter, c: Pos2, col: Color32) {
-    p.rect_stroke(Rect::from_center_size(c, vec2(17.0 * K, 13.0 * K)), 1.5, Stroke::new(SW, col));
+    p.rect_stroke(Rect::from_center_size(c, vec2(17.0 * K, 13.0 * K)), 1.5, Stroke::new(SW, col), egui::StrokeKind::Middle);
     p.rect_filled(Rect::from_min_size(pos2(c.x + 0.5 * K, c.y - 0.5 * K), vec2(6.0 * K, 4.5 * K)), 0.5, col);
 }
 
@@ -480,7 +480,7 @@ pub(crate) fn icon_rotate(p: &egui::Painter, c: Pos2, col: Color32) {
     p.rect_stroke(
         Rect::from_min_max(pos2(c.x - 7.5 * K, c.y), pos2(c.x - 0.5 * K, c.y + 8.0 * K)),
         1.5,
-        Stroke::new(SW, col),
+        Stroke::new(SW, col), egui::StrokeKind::Middle,
     );
     let (ox, oy, r) = (0.5_f32, 1.5_f32, 6.5_f32);
     let arc: Vec<(f32, f32)> = (0..=16)
@@ -625,14 +625,14 @@ fn draw_heatmap(p: &egui::Painter, h: &crate::online::Heatmap, ends: (f32, f32),
 
 // ── Title bar (overlaid on the video) ─────────────────────────────────────────
 pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: f32) {
-    let screen = ctx.screen_rect();
+    let screen = ctx.viewport_rect();
     let bar = Rect::from_min_size(screen.min, vec2(screen.width(), TOP_H));
     let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     let fullscreen = app.is_fullscreen;
     let title = if app.has_file { app.file_name() } else { "Rust Media Player".to_owned() };
     let white = Color32::WHITE.gamma_multiply(t);
 
-    egui::Area::new(egui::Id::new("top_bar"))
+    egui::Area::new(egui::Id::unique("top_bar")).constrain(false)
         .order(egui::Order::Foreground)
         .fixed_pos(bar.min)
         .show(ctx, |ui| {
@@ -643,7 +643,7 @@ pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: 
             // Fullscreen: the bar covers the top edge of the screen, so it must
             // handle the double-click itself (the video underneath can't see it)
             if fullscreen {
-                let bg = ui.interact(bar, ui.id().with("fs_bg"), Sense::click());
+                let bg = ui.interact(bar, ui.scope_id().with("fs_bg"), Sense::click());
                 if bg.hovered() {
                     app.blank_hover = true;
                 }
@@ -657,7 +657,7 @@ pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: 
             // (The whole strip, not just its top part: the strip covers the video,
             // so any part of it that doesn't drag is a dead spot.)
             if !fullscreen {
-                let drag = ui.interact(bar, ui.id().with("drag"), Sense::click_and_drag());
+                let drag = ui.interact(bar, ui.scope_id().with("drag"), Sense::click_and_drag());
                 if drag.hovered() {
                     app.blank_hover = true;
                 }
@@ -727,7 +727,7 @@ pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: 
                     }
                     let left = right_limit - w;
                     let tr = Rect::from_min_size(pos2(left, y - tag_size.y / 2.0), tag_size);
-                    p.rect_stroke(tr.shrink(0.5), 4.0, Stroke::new(1.0_f32, accent.gamma_multiply(0.6)));
+                    p.rect_stroke(tr.shrink(0.5), 4.0, Stroke::new(1.0_f32, accent.gamma_multiply(0.6)), egui::StrokeKind::Middle);
                     p.galley(tr.center() - tag.size() / 2.0, tag, accent);
                     if g.size().x > 0.0 {
                         p.galley(pos2(tr.right() + 8.0, y - g.size().y / 2.0), g, Color32::from_rgb(141, 148, 166));
@@ -768,7 +768,7 @@ pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: 
                     // click_and_drag: a button must also "own" drags that start on it,
                     // otherwise egui hands the drag to the draggable title strip behind
                     // it and the window moves
-                    let resp = ui.interact(hit_r, ui.id().with(("winbtn", k)), Sense::click_and_drag());
+                    let resp = ui.interact(hit_r, ui.scope_id().with(("winbtn", k)), Sense::click_and_drag());
                     let label = match k {
                         0 => "Minimize",
                         1 if maximized => "Restore Down",
@@ -811,10 +811,10 @@ pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: 
                         0 => { p.line_segment([pos2(c.x - 5.0, c.y), pos2(c.x + 5.0, c.y)], s); }
                         1 => {
                             if maximized {
-                                p.rect_stroke(Rect::from_min_size(pos2(c.x - 5.0, c.y - 2.0), vec2(7.0, 7.0)), 0.0, s);
+                                p.rect_stroke(Rect::from_min_size(pos2(c.x - 5.0, c.y - 2.0), vec2(7.0, 7.0)), 0.0, s, egui::StrokeKind::Middle);
                                 poly(&p, c, &[(-2.0, -2.0), (-2.0, -5.0), (5.0, -5.0), (5.0, 2.0), (2.0, 2.0)], white, 1.1);
                             } else {
-                                p.rect_stroke(Rect::from_center_size(c, vec2(10.0, 10.0)), 0.0, s);
+                                p.rect_stroke(Rect::from_center_size(c, vec2(10.0, 10.0)), 0.0, s, egui::StrokeKind::Middle);
                             }
                         }
                         _ => {
@@ -840,12 +840,12 @@ pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: 
 
 // ── Seek bar + control row (overlaid on the video) ────────────────────────────
 pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: f32) {
-    let screen = ctx.screen_rect();
+    let screen = ctx.viewport_rect();
     let bar = Rect::from_min_max(pos2(screen.left(), screen.bottom() - BOTTOM_H), screen.right_bottom());
     let white = Color32::WHITE.gamma_multiply(t);
     let accent = app.accent.gamma_multiply(t);
 
-    egui::Area::new(egui::Id::new("bottom_bar"))
+    egui::Area::new(egui::Id::unique("bottom_bar")).constrain(false)
         .order(egui::Order::Foreground)
         .fixed_pos(bar.min)
         .show(ctx, |ui| {
@@ -857,7 +857,7 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
             // toggles fullscreen (so the bottom edge of the screen works too), drag
             // moves the window. Registered first, so the seek bar and buttons added
             // after it take precedence.
-            let bg = ui.interact(bar, ui.id().with("bar_bg"), Sense::click_and_drag());
+            let bg = ui.interact(bar, ui.scope_id().with("bar_bg"), Sense::click_and_drag());
             if bg.hovered() {
                 app.blank_hover = true;
             }
@@ -877,7 +877,7 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
                 pos2(screen.left() + SIDE, seek_y - 10.0),
                 pos2(screen.right() - SIDE, seek_y + 10.0),
             );
-            let seek = ui.interact(sr, ui.id().with("seek"), Sense::click_and_drag());
+            let seek = ui.interact(sr, ui.scope_id().with("seek"), Sense::click_and_drag());
             // The knob travels inset by its radius, so at 0 % / 100 % it sits inside
             // the bar's ends (flush with the play / "more" buttons) instead of poking out.
             const KNOB_INSET: f32 = 7.5;
@@ -897,7 +897,7 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
                 for which in [ClipEnd::Start, ClipEnd::End] {
                     let x = k0 + kw * to_frac(c.time(which));
                     let hr = Rect::from_center_size(pos2(x, seek_y), vec2(14.0, 26.0));
-                    let h = ui.interact(hr, ui.id().with(("clip_end", which == ClipEnd::Start)), Sense::click_and_drag());
+                    let h = ui.interact(hr, ui.scope_id().with(("clip_end", which == ClipEnd::Start)), Sense::click_and_drag());
                     if h.hovered() || h.dragged() {
                         ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                     }
@@ -959,7 +959,7 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
             // YouTube's "most replayed" graph: a soft white hill over the bar while
             // it's hovered. Follows the bar when it's zoomed in around a clip.
             let heat = app.heatmap.clone().filter(|_| duration > 0.0 && !live);
-            let heat_a = ctx.animate_bool_with_time(ui.id().with("heat"), hot && heat.is_some(), 0.15);
+            let heat_a = ctx.animate_bool_with_time(ui.scope_id().with("heat"), hot && heat.is_some(), 0.15);
             if let Some(h) = heat.filter(|_| heat_a > 0.0) {
                 draw_heatmap(&p, &h, (sr.left(), sr.right()), y0 - 3.0, &|x| to_secs(frac_at(x)), heat_a * t);
             }
@@ -1059,12 +1059,12 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
                     let snap = |v: f32| (v * ppp).round() / ppp;
                     let tx = (k0 + kw * f - tw / 2.0).clamp(screen.left() + 8.0, screen.right() - 8.0 - tw);
                     let tr = Rect::from_min_size(pos2(snap(tx), snap(r.top() - 6.0 - th)), vec2(snap(tw), snap(th)));
-                    let tp = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("thumb")));
+                    let tp = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("thumb")));
                     for (e, a) in [(1.0, 60.0), (2.5, 30.0), (4.0, 14.0)] {
                         tp.rect_filled(tr.expand(e), THUMB_R + e, Color32::from_black_alpha((a * t) as u8));
                     }
                     app.thumbs.paint(&tp, tr, THUMB_R);
-                    tp.rect_stroke(tr.expand(0.5), THUMB_R + 0.5, Stroke::new(1.0_f32, { let a = (70.0 * t) as u8; Color32::from_rgba_premultiplied(a, a, a, a) }));
+                    tp.rect_stroke(tr.expand(0.5), THUMB_R + 0.5, Stroke::new(1.0_f32, { let a = (70.0 * t) as u8; Color32::from_rgba_premultiplied(a, a, a, a) }), egui::StrokeKind::Middle);
                     if let Some(title) = &chapter {
                         chapter_box(&tp, title, tr.left(), tr.width(), tr.top() - 5.0, t);
                     }
@@ -1151,7 +1151,7 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
             let vw = VOL_W;
             // (its grab area stops where the volume button's starts)
             let vr = Rect::from_min_max(pos2(vl - VOL_GAP, row_y - 12.0), pos2(vl + vw + 8.0, row_y + 12.0));
-            let vresp = ui.interact(vr, ui.id().with("vol"), Sense::click_and_drag());
+            let vresp = ui.interact(vr, ui.scope_id().with("vol"), Sense::click_and_drag());
             if vresp.is_pointer_button_down_on() || vresp.dragged() {
                 if let Some(pos) = vresp.interact_pointer_pos() {
                     let mut v = ((pos.x - vl) / vw).clamp(0.0, 1.0) as f64 * VOL_MAX;
@@ -1331,8 +1331,8 @@ pub(crate) fn draw_osd(
     accent: Color32,
     alpha: f32,
 ) {
-    let screen = ctx.screen_rect();
-    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("osd")));
+    let screen = ctx.viewport_rect();
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("osd")));
     let font = FontId::new(17.0, FontFamily::Name("semibold".into()));
     let label_w = p.layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE).size().x;
     // Top left, just below the menu button and lined up with it
@@ -1650,7 +1650,7 @@ const DROP_ANIM_SECS: f32 = 0.32;
 /// The drop overlay itself. `after`: how far through the send-off after the
 /// drop (0…1), None while still dragging.
 fn paint_drop(ctx: &egui::Context, accent: Color32, d: &DropPreview, after: Option<f32>) {
-    let screen = ctx.screen_rect();
+    let screen = ctx.viewport_rect();
     let area = Rect::from_min_max(
         pos2(screen.left(), screen.top() + WIN_BTN_H + 1.0),
         pos2(screen.right(), screen.bottom() - SEEK_FROM_BOTTOM - 12.0),
@@ -1667,7 +1667,7 @@ fn paint_drop(ctx: &egui::Context, accent: Color32, d: &DropPreview, after: Opti
     } else {
         (0.0, (k * std::f32::consts::PI * 6.0).sin() * 9.0 * (1.0 - k))
     };
-    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("drop_overlay")));
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("drop_overlay")));
     let acc = crate::splash::rgb(accent);
     let grey = move |_: f32| Color32::from_rgb(128, 128, 136).gamma_multiply(alpha);
     // (the start screen's teal → accent → violet, but mostly the accent: a
@@ -1685,7 +1685,7 @@ fn paint_drop(ctx: &egui::Context, accent: Color32, d: &DropPreview, after: Opti
     let r = 16.0;
     crate::glass::fill(&p, fr, r, Color32::from_black_alpha(170), alpha);
     let edge = if d.playable { accent } else { Color32::from_rgb(128, 128, 136) };
-    p.rect_stroke(fr.shrink(1.0), r - 1.0, Stroke::new(2.0_f32, edge.gamma_multiply(alpha)));
+    p.rect_stroke(fr.shrink(1.0), r - 1.0, Stroke::new(2.0_f32, edge.gamma_multiply(alpha)), egui::StrokeKind::Middle);
 
     // The icon, the format, the details and what dropping does: centred
     // (growing a touch as it's taken)
@@ -1715,7 +1715,7 @@ fn paint_drop(ctx: &egui::Context, accent: Color32, d: &DropPreview, after: Opti
 /// opened: the drop box stays up and asks which to play, a button for each.
 /// The number of the one clicked.
 pub(crate) fn draw_archive_choice(ctx: &egui::Context, archive: &str, kinds: &[(MediaKind, Vec<String>)], accent: Color32) -> Option<usize> {
-    let screen = ctx.screen_rect();
+    let screen = ctx.viewport_rect();
     let area = Rect::from_min_max(
         pos2(screen.left(), screen.top() + WIN_BTN_H + 1.0),
         pos2(screen.right(), screen.bottom() - SEEK_FROM_BOTTOM - 12.0),
@@ -1726,13 +1726,13 @@ pub(crate) fn draw_archive_choice(ctx: &egui::Context, archive: &str, kinds: &[(
         return None;
     }
     let mut picked = None;
-    egui::Area::new(egui::Id::new("archive_choice")).order(egui::Order::Foreground).fixed_pos(fr.min).show(ctx, |ui| {
+    egui::Area::new(egui::Id::unique("archive_choice")).constrain(false).order(egui::Order::Foreground).fixed_pos(fr.min).show(ctx, |ui| {
         // (clicks around the buttons don't reach the video underneath)
         ui.allocate_rect(fr, Sense::click_and_drag());
         let p = ui.painter().clone();
         let r = 16.0;
         crate::glass::fill(&p, fr, r, Color32::from_black_alpha(170), 1.0);
-        p.rect_stroke(fr.shrink(1.0), r - 1.0, Stroke::new(2.0_f32, accent));
+        p.rect_stroke(fr.shrink(1.0), r - 1.0, Stroke::new(2.0_f32, accent), egui::StrokeKind::Middle);
 
         let cx = fr.center().x;
         let semibold = |size: f32| FontId::new(size, FontFamily::Name("semibold".into()));
@@ -1769,14 +1769,14 @@ pub(crate) fn draw_archive_choice(ctx: &egui::Context, archive: &str, kinds: &[(
         let mut x = (cx - total / 2.0).round();
         for (i, ((icon, n, w), bw)) in parts.into_iter().zip(&widths).enumerate() {
             let b = Rect::from_min_size(pos2(x, y), vec2(*bw, btn_h));
-            let resp = ui.interact(b, ui.id().with(("archive_kind", i)), Sense::click());
+            let resp = ui.interact(b, ui.scope_id().with(("archive_kind", i)), Sense::click());
             let hot = resp.hovered();
             if hot {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             let (fill, edge) = if hot { (accent.gamma_multiply(0.16), accent) } else { (Color32::from_white_alpha(14), crate::glass::BORDER) };
             p.rect_filled(b, 12.0, fill);
-            p.rect_stroke(b.shrink(0.5), 11.5, Stroke::new(1.0_f32, edge));
+            p.rect_stroke(b.shrink(0.5), 11.5, Stroke::new(1.0_f32, edge), egui::StrokeKind::Middle);
             let icon_col = if hot { accent } else { Color32::from_rgb(232, 232, 238) };
             let mut bx = b.left() + 22.0;
             drop_icon(&p, pos2(bx + icon_size / 2.0, b.center().y), icon_size, icon, &move |_| icon_col);
@@ -1812,7 +1812,7 @@ fn icon_zoom(p: &egui::Painter, c: Pos2, col: Color32, plus: bool) {
 fn icon_wallpaper(p: &egui::Painter, c: Pos2, col: Color32) {
     // (drawn on a 24-unit grid around the middle, like the other icons)
     let at = |x: f32, y: f32| pos2(c.x + (x - 12.0) * K, c.y + (y - 12.0) * K);
-    p.rect_stroke(Rect::from_min_max(at(3.0, 4.0), at(21.0, 16.5)), 1.8, Stroke::new(SW, col));
+    p.rect_stroke(Rect::from_min_max(at(3.0, 4.0), at(21.0, 16.5)), 1.8, Stroke::new(SW, col), egui::StrokeKind::Middle);
     p.line_segment([at(12.0, 16.5), at(12.0, 20.5)], Stroke::new(SW, col));
     p.line_segment([at(8.5, 20.5), at(15.5, 20.5)], Stroke::new(SW, col));
     kpoly(p, c, &[(-6.5, 2.0), (-3.0, -1.5), (-0.2, 1.3), (1.8, -0.7), (5.0, 2.5)], col, SW);
@@ -1830,21 +1830,21 @@ fn icon_fit(p: &egui::Painter, c: Pos2, col: Color32) {
     for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
         kpoly(p, c, &[(8.0 * sx, 3.5 * sy), (8.0 * sx, 7.5 * sy), (4.0 * sx, 7.5 * sy)], col, SW);
     }
-    p.rect_stroke(Rect::from_center_size(c, vec2(8.0 * K, 6.5 * K)), 1.0, Stroke::new(SW, col));
+    p.rect_stroke(Rect::from_center_size(c, vec2(8.0 * K, 6.5 * K)), 1.0, Stroke::new(SW, col), egui::StrokeKind::Middle);
 }
 
 /// A picture's tools, in a frosted pill floating at the bottom in place of the
 /// controls: previous / next, zoom out / the zoom / zoom in, fit to the window, its own size,
 /// rotate, mirror, set as wallpaper (a file here), full screen
 pub(crate) fn draw_picture_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: f32) {
-    let screen = ctx.screen_rect();
+    let screen = ctx.viewport_rect();
     let white = Color32::WHITE.gamma_multiply(t);
     let accent = app.accent.gamma_multiply(t);
     let tint = |on: bool| if on { accent } else { white };
     // (between pictures, until the next one's size is known, the last zoom stays
     // shown rather than a dash for a moment: going through quickly, it flickered)
     let percent = app.picture_percent();
-    let shown_id = egui::Id::new("picture_zoom_shown");
+    let shown_id = egui::Id::unique("picture_zoom_shown");
     if let Some(z) = percent {
         ctx.data_mut(|d| d.insert_temp(shown_id, z));
     }
@@ -1861,9 +1861,9 @@ pub(crate) fn draw_picture_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context,
     let h = 42.0;
     let rect = Rect::from_min_size(pos2((screen.center().x - w / 2.0).round(), screen.bottom() - 12.0 - h), vec2(w, h));
 
-    egui::Area::new(egui::Id::new("picture_bar")).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
+    egui::Area::new(egui::Id::unique("picture_bar")).constrain(false).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
         // (its blank parts are like the picture behind: right-click for the menu)
-        let bg = ui.interact(rect, ui.id().with("pill_bg"), Sense::click_and_drag());
+        let bg = ui.interact(rect, ui.scope_id().with("pill_bg"), Sense::click_and_drag());
         if bg.hovered() {
             app.blank_hover = true;
         }
@@ -1871,7 +1871,7 @@ pub(crate) fn draw_picture_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context,
         // Lighter glass than the menus (it sits over the picture all the time);
         // edge and dividers as the menus have them
         crate::glass::fill_tinted(&p, rect, 14.0, crate::glass::MENU_BG.gamma_multiply(0.85), t, 0.42);
-        p.rect_stroke(rect.shrink(0.5), 13.5, Stroke::new(1.0_f32, crate::glass::edge(crate::glass::BORDER).gamma_multiply(t)));
+        p.rect_stroke(rect.shrink(0.5), 13.5, Stroke::new(1.0_f32, crate::glass::edge(crate::glass::BORDER).gamma_multiply(t)), egui::StrokeKind::Middle);
 
         let y = rect.center().y;
         let mut x = rect.left() + PAD;
@@ -1987,9 +1987,9 @@ pub(crate) fn draw_picture_arrows(app: &mut FluentMediaPlayer, ctx: &egui::Conte
     if app.folder_files.len() < 2 {
         return;
     }
-    let screen = ctx.screen_rect();
+    let screen = ctx.viewport_rect();
     for (delta, left) in [(-1_isize, true), (1, false)] {
-        let id = egui::Id::new(("picture_arrow", left));
+        let id = egui::Id::unique(("picture_arrow", left));
         // (not on the side the playlist is open on). Its hover shading is
         // forgotten while it's away: else, after the first picture was reached
         // with this arrow, the next picture brought it back still shaded, fading
@@ -2005,7 +2005,7 @@ pub(crate) fn draw_picture_arrows(app: &mut FluentMediaPlayer, ctx: &egui::Conte
         if !left && tab.is_positive() && r.intersects(tab.expand(6.0)) {
             r = r.translate(vec2(0.0, tab.bottom() + 8.0 - r.top()));
         }
-        egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(r.min).show(ctx, |ui| {
+        egui::Area::new(id).constrain(false).order(egui::Order::Foreground).fixed_pos(r.min).show(ctx, |ui| {
             // (a drag that starts on it is its own: not passed on to the picture
             // underneath, which would move it or the window)
             let resp = ui.interact(r, id.with("hit"), Sense::click_and_drag());
@@ -2017,9 +2017,9 @@ pub(crate) fn draw_picture_arrows(app: &mut FluentMediaPlayer, ctx: &egui::Conte
             if a > 0.0 {
                 let p = ui.painter();
                 let rounding = if left {
-                    egui::Rounding { nw: 0.0, sw: 0.0, ne: 10.0, se: 10.0 }
+                    egui::CornerRadius { nw: 0, sw: 0, ne: 10, se: 10 }
                 } else {
-                    egui::Rounding { nw: 10.0, sw: 10.0, ne: 0.0, se: 0.0 }
+                    egui::CornerRadius { nw: 10, sw: 10, ne: 0, se: 0 }
                 };
                 p.rect_filled(r, rounding, Color32::from_black_alpha((128.0 * a) as u8));
                 // A thin chevron, 44 px tall (a little toward the window's edge, so it

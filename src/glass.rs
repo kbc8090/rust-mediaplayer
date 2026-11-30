@@ -98,7 +98,7 @@ pub fn fill_tinted(p: &egui::Painter, rect: Rect, radius: f32, solid: Color32, a
 pub fn shadow(p: &egui::Painter, rect: Rect, radius: f32, alpha: f32) {
     if active() {
         for (e, a) in [(1.0, 40.0), (2.5, 22.0), (4.5, 10.0)] {
-            p.rect_stroke(rect.expand(e), radius + e, egui::Stroke::new(2.0_f32, Color32::from_black_alpha((a * alpha) as u8)));
+            p.rect_stroke(rect.expand(e), radius + e, egui::Stroke::new(2.0_f32, Color32::from_black_alpha((a * alpha) as u8)), egui::StrokeKind::Middle);
         }
     } else {
         for (e, a) in [(1.0, 40.0), (3.0, 22.0), (6.0, 10.0)] {
@@ -240,7 +240,7 @@ unsafe fn compile(gl: &glow::Context, vs: &str, fs: &str) -> Option<glow::Native
 unsafe fn target(gl: &glow::Context, w: i32, h: i32) -> Option<Target> {
     let tex = gl.create_texture().ok()?;
     gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-    gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, w, h, 0, glow::RGBA, glow::UNSIGNED_BYTE, None);
+    gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, w, h, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
     for (k, v) in [
         (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
         (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
@@ -299,7 +299,7 @@ impl Gl {
     unsafe fn ensure_size(&mut self, gl: &glow::Context, w: i32, h: i32, hw: i32, hh: i32) {
         if (hw, hh) != self.half_size {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.half.tex));
-            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, hw, hh, 0, glow::RGBA, glow::UNSIGNED_BYTE, None);
+            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, hw, hh, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
             gl.bind_texture(glow::TEXTURE_2D, None);
             self.half_size = (hw, hh);
         }
@@ -309,7 +309,7 @@ impl Gl {
         let (nw, nh) = (w, h);
         for t in [&self.a, &self.b] {
             gl.bind_texture(glow::TEXTURE_2D, Some(t.tex));
-            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, nw, nh, 0, glow::RGBA, glow::UNSIGNED_BYTE, None);
+            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, nw, nh, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
         }
         gl.bind_texture(glow::TEXTURE_2D, None);
         self.size = (nw, nh);

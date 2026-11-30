@@ -568,7 +568,7 @@ fn panel_frame(p: &egui::Painter, rect: Rect) {
     let r = 8.0;
     glass::shadow(p, rect, r, 1.0);
     glass::fill(p, rect, r, BG, 1.0);
-    p.rect_stroke(rect.shrink(0.5), r, Stroke::new(1.0_f32, glass::edge(glass::BORDER)));
+    p.rect_stroke(rect.shrink(0.5), r, Stroke::new(1.0_f32, glass::edge(glass::BORDER)), egui::StrokeKind::Middle);
 }
 
 /// Title, "Reset" link and an X. Returns (reset clicked, close clicked).
@@ -582,7 +582,7 @@ fn header_with(ui: &mut egui::Ui, p: &egui::Painter, rect: Rect, title: &str, id
     p.text(pos2(rect.left() + 16.0, cy), Align2::LEFT_CENTER, title, semibold(14.5), TEXT);
 
     let xr = Rect::from_center_size(pos2(rect.right() - 22.0, cy), vec2(28.0, 28.0));
-    let x = ui.interact(xr, ui.id().with((id, "close")), Sense::click_and_drag());
+    let x = ui.interact(xr, ui.scope_id().with((id, "close")), Sense::click_and_drag());
     if let Some(c) = state_fill(&x) {
         p.rect_filled(xr, 4.0, c);
     }
@@ -596,7 +596,7 @@ fn header_with(ui: &mut egui::Ui, p: &egui::Painter, rect: Rect, title: &str, id
         let font = FontId::proportional(12.5);
         let g = p.layout_no_wrap("Reset".to_owned(), font, DIM);
         let rr = Rect::from_center_size(pos2(xr.left() - 10.0 - g.size().x / 2.0, cy), g.size() + vec2(10.0, 8.0));
-        let reset = ui.interact(rr, ui.id().with((id, "reset")), Sense::click_and_drag());
+        let reset = ui.interact(rr, ui.scope_id().with((id, "reset")), Sense::click_and_drag());
         if let Some(c) = state_fill(&reset) {
             p.rect_filled(rr, 4.0, c);
         }
@@ -644,17 +644,17 @@ fn switch(p: &egui::Painter, rect: Rect, on: bool, accent: Color32) {
         p.rect_filled(rect, r, accent);
         disc(p, pos2(rect.right() - r, rect.center().y), r - 4.5, Color32::from_rgb(26, 26, 26));
     } else {
-        p.rect_stroke(rect.shrink(0.5), r, Stroke::new(1.0_f32, Color32::from_rgb(154, 154, 154)));
+        p.rect_stroke(rect.shrink(0.5), r, Stroke::new(1.0_f32, Color32::from_rgb(154, 154, 154)), egui::StrokeKind::Middle);
         disc(p, pos2(rect.left() + r, rect.center().y), r - 4.5, Color32::from_rgb(207, 207, 207));
     }
 }
 
 /// Description box beside a hovered row (after the pointer rests a moment)
 fn description(ctx: &egui::Context, row: Rect, panel: Rect, text: &str) {
-    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("adjust_tip")));
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("adjust_tip")));
     let g = p.layout(text.to_owned(), FontId::proportional(12.5), Color32::from_rgb(232, 232, 232), 240.0);
     let size = g.size() + vec2(20.0, 16.0);
-    let screen = ctx.screen_rect();
+    let screen = ctx.viewport_rect();
     let mut x = panel.right() + 8.0;
     if x + size.x > screen.right() - 4.0 {
         x = (screen.right() - 4.0 - size.x).max(screen.left() + 4.0);
@@ -663,7 +663,7 @@ fn description(ctx: &egui::Context, row: Rect, panel: Rect, text: &str) {
     let r = Rect::from_min_size(pos2(x, y), size);
     glass::shadow(&p, r, 6.0, 0.8);
     glass::fill(&p, r, 6.0, glass::MENU_BG, 1.0);
-    p.rect_stroke(r.shrink(0.5), 6.0, Stroke::new(1.0_f32, glass::edge(glass::BORDER)));
+    p.rect_stroke(r.shrink(0.5), 6.0, Stroke::new(1.0_f32, glass::edge(glass::BORDER)), egui::StrokeKind::Middle);
     p.galley(r.min + vec2(10.0, 8.0), g, Color32::from_rgb(232, 232, 232));
 }
 
@@ -864,7 +864,7 @@ pub fn draw_panel(ctx: &egui::Context, ui_state: &mut AdjustUi, a: &mut Adjust, 
         ui_state.panel_rect = Rect::NOTHING;
         return;
     }
-    let screen = ctx.screen_rect();
+    let screen = ctx.viewport_rect();
     let list = rows(a, *normalize, *hq, ui_state.tab, ui_state.denoise_skipped);
     let row_h = |r: &Row| match r {
         Row::Sep => 9.0,
@@ -881,10 +881,10 @@ pub fn draw_panel(ctx: &egui::Context, ui_state: &mut AdjustUi, a: &mut Adjust, 
     let rect = Rect::from_min_size(pos2(screen.left() + 8.0, screen.top() + PANEL_TOP), vec2(w, h));
     ui_state.panel_rect = rect;
 
-    let id = egui::Id::new("adjust_panel");
+    let id = egui::Id::unique("adjust_panel");
     let mut hovered_desc: Option<(Rect, &'static str)> = None;
     let mut open_eq = false;
-    egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
+    egui::Area::new(id).constrain(false).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
         // The panel's own background swallows clicks / drags (they don't reach the video)
         ui.allocate_rect(rect, Sense::click_and_drag());
         let p = ui.painter().clone();
@@ -911,7 +911,7 @@ pub fn draw_panel(ctx: &egui::Context, ui_state: &mut AdjustUi, a: &mut Adjust, 
         for (i, (tab, label)) in [(Tab::Picture, "Picture"), (Tab::Sound, "Sound")].into_iter().enumerate() {
             let half = (tabs.width() - 4.0) / 2.0;
             let tr = Rect::from_min_size(pos2(tabs.left() + i as f32 * (half + 4.0), tabs.top()), vec2(half, tabs.height()));
-            let resp = ui.interact(tr, ui.id().with(("tab", i)), Sense::click_and_drag());
+            let resp = ui.interact(tr, ui.scope_id().with(("tab", i)), Sense::click_and_drag());
             let on = ui_state.tab == tab;
             if on {
                 // The selected tab: an accent shape (bottom half only, so none of
@@ -935,7 +935,7 @@ pub fn draw_panel(ctx: &egui::Context, ui_state: &mut AdjustUi, a: &mut Adjust, 
 
         // Rows (scroll when the window is too short)
         let list_rect = Rect::from_min_max(pos2(rect.left() + EDGE, rect.top() + HEAD_H + TABS_H), pos2(rect.right() - EDGE, rect.bottom() - EDGE));
-        let mut child = ui.child_ui(list_rect, egui::Layout::top_down(egui::Align::Min));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list_rect).layout(egui::Layout::top_down(egui::Align::Min)));
         egui::ScrollArea::vertical().max_height(list_rect.height()).show(&mut child, |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             let rw = list_rect.width() - if full_h > h { 8.0 } else { 0.0 };
@@ -979,25 +979,25 @@ pub fn draw_panel(ctx: &egui::Context, ui_state: &mut AdjustUi, a: &mut Adjust, 
                         // (long values like "Cool 20" get a smaller size to fit between the small buttons)
                         let size = if value.chars().count() > 6 { 11.0 } else { VALUE_SIZE };
                         p.text(pos2((minus.right() + plus.left()) / 2.0, r.center().y), Align2::CENTER_CENTER, value, FontId::proportional(size), col);
-                        if cap_sized(ui, &p, minus, "\u{2212}", ui.id().with((*name, "minus")), 14.5) {
+                        if cap_sized(ui, &p, minus, "\u{2212}", ui.scope_id().with((*name, "minus")), 14.5) {
                             step(a, *key, -1, false);
                         }
-                        if cap_sized(ui, &p, plus, "+", ui.id().with((*name, "plus")), 14.5) {
+                        if cap_sized(ui, &p, plus, "+", ui.scope_id().with((*name, "plus")), 14.5) {
                             step(a, *key, 1, false);
                         }
                         if has_fine(*key) {
                             let fplus = Rect::from_center_size(pos2(plus.left() - 12.0, r.center().y), vec2(15.0, 15.0));
                             let fminus = Rect::from_center_size(pos2(minus.right() + 12.0, r.center().y), vec2(15.0, 15.0));
-                            if cap_sized(ui, &p, fminus, "\u{2212}", ui.id().with((*name, "minus1")), 10.0) {
+                            if cap_sized(ui, &p, fminus, "\u{2212}", ui.scope_id().with((*name, "minus1")), 10.0) {
                                 step(a, *key, -1, true);
                             }
-                            if cap_sized(ui, &p, fplus, "+", ui.id().with((*name, "plus1")), 10.0) {
+                            if cap_sized(ui, &p, fplus, "+", ui.scope_id().with((*name, "plus1")), 10.0) {
                                 step(a, *key, 1, true);
                             }
                         }
                         // The wheel over a row steps it too (the normal step)
                         if pointer_on(ui, r) {
-                            let wheel = ui.input(|i| i.raw_scroll_delta.y);
+                            let wheel = ui.input(|i| crate::raw_scroll(i).y);
                             if wheel > 0.0 {
                                 step(a, *key, 1, false);
                             } else if wheel < 0.0 {
@@ -1006,7 +1006,7 @@ pub fn draw_panel(ctx: &egui::Context, ui_state: &mut AdjustUi, a: &mut Adjust, 
                         }
                     }
                     Row::Switch(name, desc, on, key) => {
-                        let resp = ui.interact(r, ui.id().with((*name, "switch")), Sense::click_and_drag());
+                        let resp = ui.interact(r, ui.scope_id().with((*name, "switch")), Sense::click_and_drag());
                         if let Some(c) = state_fill(&resp) {
                             p.rect_filled(r, 4.0, c);
                         }
@@ -1020,7 +1020,7 @@ pub fn draw_panel(ctx: &egui::Context, ui_state: &mut AdjustUi, a: &mut Adjust, 
                         }
                     }
                     Row::Equalizer(on) => {
-                        let resp = ui.interact(r, ui.id().with("eq_button"), Sense::click_and_drag());
+                        let resp = ui.interact(r, ui.scope_id().with("eq_button"), Sense::click_and_drag());
                         if let Some(c) = state_fill(&resp) {
                             p.rect_filled(r, 4.0, c);
                         }
@@ -1092,15 +1092,15 @@ pub fn draw_eq(ctx: &egui::Context, ui_state: &mut AdjustUi, a: &mut Adjust, acc
     const TRACK_H: f32 = 124.0;
     let w = PAD * 2.0 + COL_W * 11.0 + GAP;
     let h = HEAD_H + 40.0 + 20.0 + TRACK_H + 26.0 + 8.0;
-    let screen = ctx.screen_rect();
+    let screen = ctx.viewport_rect();
     // Beside the Picture & sound panel when there's room, otherwise on top of it
     let beside = ui_state.panel_rect.is_positive() && ui_state.panel_rect.right() + 8.0 + w <= screen.right() - 8.0;
     let left = if beside { ui_state.panel_rect.right() + 8.0 } else { screen.left() + 8.0 };
     let rect = Rect::from_min_size(pos2(left, screen.top() + PANEL_TOP), vec2(w, h));
     ui_state.eq_rect = rect;
 
-    let id = egui::Id::new("eq_panel");
-    egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
+    let id = egui::Id::unique("eq_panel");
+    egui::Area::new(id).constrain(false).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
         ui.allocate_rect(rect, Sense::click_and_drag());
         let p = ui.painter().clone();
         panel_frame(&p, rect);
@@ -1116,7 +1116,7 @@ pub fn draw_eq(ctx: &egui::Context, ui_state: &mut AdjustUi, a: &mut Adjust, acc
         // On / off switch and the preset picker (‹ name ›)
         let cy = rect.top() + HEAD_H + 20.0;
         let sw_row = Rect::from_min_size(pos2(rect.left() + 8.0, cy - 14.0), vec2(80.0, 28.0));
-        let sw = ui.interact(sw_row, ui.id().with("eq_on"), Sense::click_and_drag());
+        let sw = ui.interact(sw_row, ui.scope_id().with("eq_on"), Sense::click_and_drag());
         if let Some(c) = state_fill(&sw) {
             p.rect_filled(sw_row, 4.0, c);
         }
@@ -1130,10 +1130,10 @@ pub fn draw_eq(ctx: &egui::Context, ui_state: &mut AdjustUi, a: &mut Adjust, acc
         p.text(pos2((prev.right() + next.left()) / 2.0, cy), Align2::CENTER_CENTER, a.preset_name(), FontId::proportional(VALUE_SIZE), TEXT);
         let cur = EQ_PRESETS.iter().position(|(_, g)| *g == a.eq);
         let n = EQ_PRESETS.len();
-        if cap_sized(ui, &p, prev, "\u{2039}", ui.id().with("eq_prev"), 15.5) {
+        if cap_sized(ui, &p, prev, "\u{2039}", ui.scope_id().with("eq_prev"), 15.5) {
             a.eq = EQ_PRESETS[cur.map_or(0, |i| (i + n - 1) % n)].1;
         }
-        if cap_sized(ui, &p, next, "\u{203a}", ui.id().with("eq_next"), 15.5) {
+        if cap_sized(ui, &p, next, "\u{203a}", ui.scope_id().with("eq_next"), 15.5) {
             a.eq = EQ_PRESETS[cur.map_or(0, |i| (i + 1) % n)].1;
         }
 
@@ -1148,7 +1148,7 @@ pub fn draw_eq(ctx: &egui::Context, ui_state: &mut AdjustUi, a: &mut Adjust, acc
             let value = if col == 0 { a.preamp } else { a.eq[col - 1] };
             let label = if col == 0 { "Pre" } else { EQ_LABELS[col - 1] };
             let hit = Rect::from_min_max(pos2(x - COL_W / 2.0, track_top - 8.0), pos2(x + COL_W / 2.0, track_top + TRACK_H + 8.0));
-            let resp = ui.interact(hit, ui.id().with(("band", col)), Sense::click_and_drag());
+            let resp = ui.interact(hit, ui.scope_id().with(("band", col)), Sense::click_and_drag());
 
             // Track, the 0 dB mark, and the fill from 0 dB to the knob
             let y_of = |v: i32| track_top + TRACK_H * (EQ_MAX - v) as f32 / (2 * EQ_MAX) as f32;
@@ -1179,7 +1179,7 @@ pub fn draw_eq(ctx: &egui::Context, ui_state: &mut AdjustUi, a: &mut Adjust, acc
                 }
             }
             if resp.hovered() {
-                let wheel = ui.input(|i| i.raw_scroll_delta.y);
+                let wheel = ui.input(|i| crate::raw_scroll(i).y);
                 if wheel > 0.0 {
                     v += 1;
                 } else if wheel < 0.0 {
@@ -1238,7 +1238,7 @@ fn segmented(ui: &mut egui::Ui, p: &egui::Painter, right: f32, cy: f32, labels: 
     let mut clicked = None;
     for (i, (label, w)) in labels.iter().zip(&widths).enumerate() {
         let r = Rect::from_min_size(pos2(x, outer.top() + 2.0), vec2(*w, 20.0));
-        let resp = ui.interact(r, ui.id().with((id, i)), Sense::click_and_drag());
+        let resp = ui.interact(r, ui.scope_id().with((id, i)), Sense::click_and_drag());
         if i == chosen {
             let lower = Rect::from_min_max(pos2(r.left() - 1.0, r.center().y), pos2(r.right() + 1.0, r.bottom() + 1.0));
             p.with_clip_rect(lower).rect_filled(r, 4.0, accent);
@@ -1268,7 +1268,7 @@ pub fn draw_online(ctx: &egui::Context, ui_state: &mut AdjustUi, o: &mut crate::
         return;
     }
     const NOTE_H: f32 = 34.0;
-    let screen = ctx.screen_rect();
+    let screen = ctx.viewport_rect();
     let w = PANEL_W.min(screen.width() - 16.0);
     let h = HEAD_H + 4.0 + ROW_H * 6.0 + 9.0 + NOTE_H;
     let rect = Rect::from_min_size(pos2(screen.left() + 8.0, screen.top() + PANEL_TOP), vec2(w, h));
@@ -1276,8 +1276,8 @@ pub fn draw_online(ctx: &egui::Context, ui_state: &mut AdjustUi, o: &mut crate::
 
     let mut hovered_desc: Option<(Rect, &'static str)> = None;
     let mut lang_row = Rect::NOTHING;
-    let id = egui::Id::new("online_panel");
-    egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
+    let id = egui::Id::unique("online_panel");
+    egui::Area::new(id).constrain(false).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
         ui.allocate_rect(rect, Sense::click_and_drag());
         let p = ui.painter().clone();
         panel_frame(&p, rect);
@@ -1330,10 +1330,10 @@ pub fn draw_online(ctx: &egui::Context, ui_state: &mut AdjustUi, o: &mut crate::
         let minus = plus.translate(vec2(-112.0, 0.0));
         let col = if o.max_height != Online::default().max_height { accent } else { Color32::from_rgb(189, 189, 189) };
         p.text(pos2((minus.right() + plus.left()) / 2.0, r.center().y), Align2::CENTER_CENTER, o.quality_label(), FontId::proportional(VALUE_SIZE), col);
-        if cap_sized(ui, &p, minus, "\u{2212}", ui.id().with("quality_minus"), 14.5) {
+        if cap_sized(ui, &p, minus, "\u{2212}", ui.scope_id().with("quality_minus"), 14.5) {
             o.step_quality(-1);
         }
-        if cap_sized(ui, &p, plus, "+", ui.id().with("quality_plus"), 14.5) {
+        if cap_sized(ui, &p, plus, "+", ui.scope_id().with("quality_plus"), 14.5) {
             o.step_quality(1);
         }
 
@@ -1343,7 +1343,7 @@ pub fn draw_online(ctx: &egui::Context, ui_state: &mut AdjustUi, o: &mut crate::
             ("HDR", "Prefer HDR versions. Only worth it on an HDR display; on a normal one HDR video tends to look washed out.", 1),
         ] {
             let r = next_row(ROW_H);
-            let resp = ui.interact(r, ui.id().with(("online_switch", key)), Sense::click_and_drag());
+            let resp = ui.interact(r, ui.scope_id().with(("online_switch", key)), Sense::click_and_drag());
             if let Some(c) = state_fill(&resp) {
                 p.rect_filled(r, 4.0, c);
             }
@@ -1379,7 +1379,7 @@ pub fn draw_online(ctx: &egui::Context, ui_state: &mut AdjustUi, o: &mut crate::
         // Audio language (opens a list beside the panel)
         let r = next_row(ROW_H);
         lang_row = r;
-        let resp = ui.interact(r, ui.id().with("lang_row"), Sense::click_and_drag());
+        let resp = ui.interact(r, ui.scope_id().with("lang_row"), Sense::click_and_drag());
         if ui_state.lang_open {
             p.rect_filled(r, 4.0, HOVER);
         } else if let Some(c) = state_fill(&resp) {
@@ -1427,18 +1427,18 @@ pub fn draw_online(ctx: &egui::Context, ui_state: &mut AdjustUi, o: &mut crate::
         if outside {
             ui_state.lang_open = false;
         } else {
-            let lid = egui::Id::new("online_lang_list");
-            egui::Area::new(lid).order(crate::menus::POPUP).fixed_pos(lr.min).show(ctx, |ui| {
+            let lid = egui::Id::unique("online_lang_list");
+            egui::Area::new(lid).constrain(false).order(crate::menus::POPUP).fixed_pos(lr.min).show(ctx, |ui| {
                 ui.allocate_rect(lr, Sense::click_and_drag());
                 let p = ui.painter().clone();
                 panel_frame(&p, lr);
                 let inner = lr.shrink(EDGE);
-                let mut child = ui.child_ui(inner, egui::Layout::top_down(egui::Align::Min));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
                 egui::ScrollArea::vertical().max_height(inner.height()).show(&mut child, |ui| {
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                     for (code, lang) in LANGUAGES {
                         let (r, _) = ui.allocate_exact_size(vec2(inner.width() - 8.0, ITEM_H), Sense::hover());
-                        let resp = ui.interact(r, ui.id().with(("lang", code)), Sense::click_and_drag());
+                        let resp = ui.interact(r, ui.scope_id().with(("lang", code)), Sense::click_and_drag());
                         let p = ui.painter().clone();
                         if let Some(c) = state_fill(&resp) {
                             p.rect_filled(r, 4.0, c);
@@ -1498,13 +1498,13 @@ pub enum UrlBoxAction {
 /// The Open URL box in the middle of the window: a text field (filled in from the
 /// clipboard when it holds a link), Cancel and Open. Enter opens.
 pub fn draw_url_box(ctx: &egui::Context, b: &mut crate::online::UrlBox, accent: Color32) -> UrlBoxAction {
-    let screen = ctx.screen_rect();
+    let screen = ctx.viewport_rect();
     let w = 440.0_f32.min(screen.width() - 24.0);
     let h = HEAD_H + 134.0;
     let rect = Rect::from_center_size(screen.center(), vec2(w, h));
     let mut action = UrlBoxAction::None;
-    let id = egui::Id::new("url_box");
-    egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
+    let id = egui::Id::unique("url_box");
+    egui::Area::new(id).constrain(false).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
         ui.allocate_rect(rect, Sense::click_and_drag());
         let p = ui.painter().clone();
         panel_frame(&p, rect);
@@ -1516,28 +1516,29 @@ pub fn draw_url_box(ctx: &egui::Context, b: &mut crate::online::UrlBox, accent: 
         // The text field: dark box, accent line along the bottom (Windows 11 style)
         let field = Rect::from_min_size(pos2(rect.left() + 16.0, rect.top() + HEAD_H + 14.0), vec2(w - 32.0, 34.0));
         p.rect_filled(field, 4.0, Color32::from_black_alpha(70));
-        p.rect_stroke(field.shrink(0.5), 4.0, Stroke::new(1.0_f32, Color32::from_rgb(64, 64, 64)));
+        p.rect_stroke(field.shrink(0.5), 4.0, Stroke::new(1.0_f32, Color32::from_rgb(64, 64, 64)), egui::StrokeKind::Middle);
         p.with_clip_rect(Rect::from_min_max(pos2(field.left(), field.bottom() - 2.0), field.max))
             .rect_filled(field, 4.0, accent);
         let inner = Rect::from_min_max(pos2(field.left() + 10.0, field.top()), pos2(field.right() - 10.0, field.bottom() - 2.0));
-        let mut child = ui.child_ui(inner, egui::Layout::left_to_right(egui::Align::Center));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)));
         {
             let v = child.visuals_mut();
             v.selection.bg_fill = accent.gamma_multiply(0.45);
             v.selection.stroke = Stroke::new(1.0_f32, TEXT);
-            v.text_cursor = Stroke::new(1.5_f32, TEXT);
+            v.text_cursor.stroke = Stroke::new(1.5_f32, TEXT);
+            v.text_cursor.blink = false; // (steady, as before egui 0.37)
             v.extreme_bg_color = Color32::TRANSPARENT;
         }
         let edit = egui::TextEdit::singleline(&mut b.text)
-            .id(egui::Id::new(crate::online::URL_FIELD))
-            .frame(false)
+            .id(egui::Id::unique(crate::online::URL_FIELD))
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 2)))
             .font(FontId::proportional(13.5))
             .text_color(TEXT)
             .hint_text(egui::RichText::new("https://\u{2026}").color(DIM))
             .desired_width(inner.width());
         // (the selection before this frame: a right-click in the field clears it,
         // and the right-click menu needs it)
-        let field_id = egui::Id::new(crate::online::URL_FIELD);
+        let field_id = egui::Id::unique(crate::online::URL_FIELD);
         let before = egui::widgets::text_edit::TextEditState::load(ctx, field_id).and_then(|s| s.cursor.char_range());
         let resp = child.add(edit);
         if b.focus {
@@ -1547,7 +1548,7 @@ pub fn draw_url_box(ctx: &egui::Context, b: &mut crate::online::UrlBox, accent: 
         // Right-click in the field: Cut / Copy / Paste / Delete / Select all
         if resp.hovered() && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary)) {
             let sel = before.map_or((0, 0), |r| {
-                let (a, c) = (r.primary.index, r.secondary.index);
+                let (a, c) = (r.primary.index.0, r.secondary.index.0);
                 (a.min(c), a.max(c))
             });
             set_selection(ctx, field_id, sel);
@@ -1568,10 +1569,10 @@ pub fn draw_url_box(ctx: &egui::Context, b: &mut crate::online::UrlBox, accent: 
         let valid = crate::online::normalize_url(&b.text).is_some();
         let open_r = Rect::from_min_size(pos2(rect.right() - 16.0 - 84.0, rect.bottom() - 16.0 - 30.0), vec2(84.0, 30.0));
         let cancel_r = open_r.translate(vec2(-92.0, 0.0));
-        if cap_sized(ui, &p, cancel_r, "Cancel", ui.id().with("url_cancel"), 13.0) {
+        if cap_sized(ui, &p, cancel_r, "Cancel", ui.scope_id().with("url_cancel"), 13.0) {
             action = UrlBoxAction::Cancel;
         }
-        let clicked = accent_button(ui, &p, open_r, "Open", ui.id().with("url_open"), valid, accent);
+        let clicked = accent_button(ui, &p, open_r, "Open", ui.scope_id().with("url_open"), valid, accent);
         if valid && (clicked || enter) {
             action = UrlBoxAction::Open(b.text.clone());
         }
@@ -1588,12 +1589,12 @@ pub fn draw_url_box(ctx: &egui::Context, b: &mut crate::online::UrlBox, accent: 
             let selected = b.text[blo..bhi].to_owned();
             let caret = match pick {
                 "cut" => {
-                    ctx.output_mut(|o| o.copied_text = selected);
+                    ctx.copy_text(selected);
                     b.text.replace_range(blo..bhi, "");
                     Some((lo, lo))
                 }
                 "copy" => {
-                    ctx.output_mut(|o| o.copied_text = selected);
+                    ctx.copy_text(selected);
                     Some((lo, hi))
                 }
                 "paste" => {
@@ -1610,7 +1611,7 @@ pub fn draw_url_box(ctx: &egui::Context, b: &mut crate::online::UrlBox, accent: 
                 _ => None, // (closed by a click elsewhere)
             };
             if let Some(sel) = caret {
-                set_selection(ctx, egui::Id::new(crate::online::URL_FIELD), sel);
+                set_selection(ctx, egui::Id::unique(crate::online::URL_FIELD), sel);
             }
             b.menu = None;
             b.focus = true;
@@ -1651,7 +1652,7 @@ pub fn draw_save_card(ctx: &egui::Context, title: &str, stage: &crate::online::S
     if alpha <= 0.02 {
         return SaveCardAction::None;
     }
-    let screen = ctx.screen_rect();
+    let screen = ctx.viewport_rect();
     let w = 320.0_f32.min(screen.width() - 16.0);
     let done = matches!(stage, SaveStage::Done(_));
     let failed = matches!(stage, SaveStage::Failed(_));
@@ -1693,8 +1694,8 @@ pub fn draw_save_card(ctx: &egui::Context, title: &str, stage: &crate::online::S
         }
         SaveStage::Failed(why) => ("Couldn't save", why.clone(), None),
     };
-    let id = egui::Id::new("save_card");
-    egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
+    let id = egui::Id::unique("save_card");
+    egui::Area::new(id).constrain(false).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
         ui.set_opacity(alpha);
         ui.allocate_rect(rect, Sense::click_and_drag());
         let p = ui.painter().clone();
@@ -1704,7 +1705,7 @@ pub fn draw_save_card(ctx: &egui::Context, title: &str, stage: &crate::online::S
         // Heading and the X
         p.text(pos2(left, rect.top() + 22.0), Align2::LEFT_CENTER, heading, semibold(13.5), TEXT);
         let xr = Rect::from_center_size(pos2(rect.right() - 20.0, rect.top() + 21.0), vec2(26.0, 26.0));
-        let x = ui.interact(xr, ui.id().with("save_close"), Sense::click_and_drag());
+        let x = ui.interact(xr, ui.scope_id().with("save_close"), Sense::click_and_drag());
         if let Some(c) = state_fill(&x) {
             p.rect_filled(xr, 4.0, c);
         }
@@ -1731,10 +1732,10 @@ pub fn draw_save_card(ctx: &egui::Context, title: &str, stage: &crate::online::S
         p.line_segment([pos2(rect.left() + 1.0, y), pos2(rect.right() - 1.0, y)], Stroke::new(1.0_f32, LINE));
         let br = Rect::from_min_max(pos2(rect.left() + 16.0, rect.bottom() - 12.0 - 30.0), pos2(rect.right() - 16.0, rect.bottom() - 12.0));
         if done {
-            if accent_button(ui, &p, br, "Show in folder", ui.id().with("save_show"), true, accent) {
+            if accent_button(ui, &p, br, "Show in folder", ui.scope_id().with("save_show"), true, accent) {
                 action = SaveCardAction::ShowInFolder;
             }
-        } else if cap_sized(ui, &p, br, if failed { "Close" } else { "Cancel saving" }, ui.id().with("save_cancel"), 13.0) {
+        } else if cap_sized(ui, &p, br, if failed { "Close" } else { "Cancel saving" }, ui.scope_id().with("save_cancel"), 13.0) {
             action = SaveCardAction::Close;
         }
 
@@ -1780,13 +1781,13 @@ pub enum ClipAction {
 /// Cancel / Save clip…
 pub fn draw_clip_panel(ctx: &egui::Context, c: &mut crate::online::ClipUi, duration: f64, now: f64, accent: Color32) -> ClipAction {
     use crate::online::{fmt_tenths, parse_time, ClipEnd, CLIP_FIELD};
-    let screen = ctx.screen_rect();
+    let screen = ctx.viewport_rect();
     let w = 500.0_f32.min(screen.width() - 16.0);
     let h = 40.0 + 12.0 + 40.0 + 12.0 + 30.0 + 14.0;
     let rect = Rect::from_min_size(pos2(screen.center().x - w / 2.0, screen.top() + PANEL_TOP), vec2(w, h));
     let mut action = ClipAction::None;
-    let id = egui::Id::new("clip_panel");
-    egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
+    let id = egui::Id::unique("clip_panel");
+    egui::Area::new(id).constrain(false).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
         ui.allocate_rect(rect, Sense::click_and_drag());
         let p = ui.painter().clone();
         panel_frame(&p, rect);
@@ -1800,7 +1801,7 @@ pub fn draw_clip_panel(ctx: &egui::Context, c: &mut crate::online::ClipUi, durat
         let len_text = if len >= 60.0 { format!("{}:{:04.1}", (len / 60.0).floor() as u64, len % 60.0) } else { format!("{len:.1} s") };
         p.text(pos2(after, cy), Align2::LEFT_CENTER, len_text, semibold(12.5), accent);
         let xr = Rect::from_center_size(pos2(rect.right() - 20.0, cy), vec2(26.0, 26.0));
-        let x = ui.interact(xr, ui.id().with("clip_close"), Sense::click_and_drag());
+        let x = ui.interact(xr, ui.scope_id().with("clip_close"), Sense::click_and_drag());
         if let Some(f) = state_fill(&x) {
             p.rect_filled(xr, 4.0, f);
         }
@@ -1819,14 +1820,14 @@ pub fn draw_clip_panel(ctx: &egui::Context, c: &mut crate::online::ClipUi, durat
         for (k, which) in [ClipEnd::Start, ClipEnd::End].into_iter().enumerate() {
             let bx = Rect::from_min_size(pos2(rect.left() + 14.0 + k as f32 * (half + 10.0), top), vec2(half, 40.0));
             p.rect_filled(bx, 6.0, Color32::from_black_alpha(55));
-            p.rect_stroke(bx.shrink(0.5), 6.0, Stroke::new(1.0_f32, Color32::from_rgb(58, 58, 60)));
+            p.rect_stroke(bx.shrink(0.5), 6.0, Stroke::new(1.0_f32, Color32::from_rgb(58, 58, 60)), egui::StrokeKind::Middle);
             let label = if which == ClipEnd::Start { "Start" } else { "End" };
             p.text(pos2(bx.left() + 10.0, bx.center().y), Align2::LEFT_CENTER, label, FontId::proportional(12.0), DIM);
 
             // "Set to now" ([ / ])
             let key = if which == ClipEnd::Start { "[" } else { "]" };
             let br = Rect::from_min_size(pos2(bx.right() - 6.0 - 98.0, bx.center().y - 13.0), vec2(98.0, 26.0));
-            if cap_sized(ui, &p, br, &format!("Set to now  {key}"), ui.id().with(("clip_now", k)), 12.0) {
+            if cap_sized(ui, &p, br, &format!("Set to now  {key}"), ui.scope_id().with(("clip_now", k)), 12.0) {
                 c.set(which, now, duration);
                 c.editing = None;
             }
@@ -1837,19 +1838,20 @@ pub fn draw_clip_panel(ctx: &egui::Context, c: &mut crate::online::ClipUi, durat
             if typing_here {
                 p.rect_filled(vr, 4.0, Color32::from_black_alpha(70));
                 p.with_clip_rect(Rect::from_min_max(pos2(vr.left(), vr.bottom() - 2.0), vr.max)).rect_filled(vr, 4.0, accent);
-                let mut child = ui.child_ui(vr.shrink2(vec2(6.0, 2.0)), egui::Layout::left_to_right(egui::Align::Center));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(vr.shrink2(vec2(6.0, 2.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
                 {
                     let v = child.visuals_mut();
                     v.selection.bg_fill = accent.gamma_multiply(0.45);
-                    v.text_cursor = Stroke::new(1.5_f32, TEXT);
+                    v.text_cursor.stroke = Stroke::new(1.5_f32, TEXT);
+                    v.text_cursor.blink = false; // (steady, as before egui 0.37)
                     v.extreme_bg_color = Color32::TRANSPARENT;
                 }
                 let mut done = None;
                 if let Some((_, text)) = c.editing.as_mut() {
                     let resp = child.add(
                         egui::TextEdit::singleline(text)
-                            .id(egui::Id::new(CLIP_FIELD))
-                            .frame(false)
+                            .id(egui::Id::unique(CLIP_FIELD))
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 2)))
                             .font(semibold(15.0))
                             .text_color(TEXT)
                             .desired_width(vr.width() - 12.0),
@@ -1869,7 +1871,7 @@ pub fn draw_clip_panel(ctx: &egui::Context, c: &mut crate::online::ClipUi, durat
                     c.editing = None;
                 }
             } else {
-                let vresp = ui.interact(vr, ui.id().with(("clip_time", k)), Sense::click());
+                let vresp = ui.interact(vr, ui.scope_id().with(("clip_time", k)), Sense::click());
                 if vresp.hovered() {
                     p.rect_filled(vr, 4.0, HOVER);
                     ctx.set_cursor_icon(egui::CursorIcon::Text);
@@ -1884,7 +1886,7 @@ pub fn draw_clip_panel(ctx: &egui::Context, c: &mut crate::online::ClipUi, durat
         // "Play the clip on repeat", Cancel, Save clip…
         let row = rect.top() + 104.0;
         let cb = Rect::from_min_size(pos2(rect.left() + 14.0, row), vec2(210.0, 30.0));
-        let cr = ui.interact(cb, ui.id().with("clip_repeat"), Sense::click_and_drag());
+        let cr = ui.interact(cb, ui.scope_id().with("clip_repeat"), Sense::click_and_drag());
         if let Some(f) = state_fill(&cr) {
             p.rect_filled(cb, 4.0, f);
         }
@@ -1896,7 +1898,7 @@ pub fn draw_clip_panel(ctx: &egui::Context, c: &mut crate::online::ClipUi, durat
                 Stroke::new(1.6_f32, Color32::WHITE),
             ));
         } else {
-            p.rect_stroke(bx.shrink(0.5), 4.0, Stroke::new(1.0_f32, Color32::from_rgb(150, 150, 150)));
+            p.rect_stroke(bx.shrink(0.5), 4.0, Stroke::new(1.0_f32, Color32::from_rgb(150, 150, 150)), egui::StrokeKind::Middle);
         }
         p.text(pos2(bx.right() + 9.0, cb.center().y), Align2::LEFT_CENTER, "Play the clip on repeat", FontId::proportional(12.5), TEXT);
         if activated(&cr) {
@@ -1904,10 +1906,10 @@ pub fn draw_clip_panel(ctx: &egui::Context, c: &mut crate::online::ClipUi, durat
         }
         let save_r = Rect::from_min_size(pos2(rect.right() - 14.0 - 116.0, row), vec2(116.0, 30.0));
         let cancel_r = save_r.translate(vec2(-124.0, 0.0));
-        if cap_sized(ui, &p, cancel_r, "Cancel", ui.id().with("clip_cancel"), 13.0) {
+        if cap_sized(ui, &p, cancel_r, "Cancel", ui.scope_id().with("clip_cancel"), 13.0) {
             action = ClipAction::Close;
         }
-        if accent_button(ui, &p, save_r, "Save clip\u{2026}", ui.id().with("clip_save"), c.end > c.start, accent) {
+        if accent_button(ui, &p, save_r, "Save clip\u{2026}", ui.scope_id().with("clip_save"), c.end > c.start, accent) {
             action = ClipAction::Save;
         }
     });
@@ -1958,7 +1960,7 @@ fn progress_fill(p: &egui::Painter, r: Rect, frac: f32, accent: Color32) {
     let ppp = p.ctx().pixels_per_point();
     let x = ((r.left() + r.width() * frac) * ppp).round() / ppp;
     let fill = Rect::from_min_max(r.min, pos2(x, r.bottom()));
-    let round = egui::Rounding { nw: 5.0, sw: 5.0, ne: if frac > 0.99 { 5.0 } else { 0.0 }, se: if frac > 0.99 { 5.0 } else { 0.0 } };
+    let round = egui::CornerRadius { nw: 5, sw: 5, ne: if frac > 0.99 { 5 } else { 0 }, se: if frac > 0.99 { 5 } else { 0 } };
     p.rect_filled(fill, round, accent.gamma_multiply(0.26));
     if frac > 0.99 {
         return;
@@ -2034,7 +2036,7 @@ pub fn draw_playlist(
         return PlaylistAction::None;
     }
     const ITEM_H: f32 = 28.0;
-    let screen = ctx.screen_rect();
+    let screen = ctx.viewport_rect();
     let w = PANEL_W.min(screen.width() - 16.0);
     let title = if selected { "Selected playlist" } else { "Playlist" };
     // (shuffled, "already played" isn't the ones above: no greyed-out rows then)
@@ -2058,17 +2060,17 @@ pub fn draw_playlist(
     }
     let tab = Rect::from_min_size(pos2(screen.right() - TAB_W, tab_y), vec2(TAB_W, TAB_H));
     ui_state.playlist_tab = tab;
-    let tab_id = egui::Id::new("playlist_tab");
-    egui::Area::new(tab_id).order(egui::Order::Foreground).fixed_pos(tab.min).show(ctx, |ui| {
-        let resp = ui.interact(tab, ui.id().with("tab"), Sense::click_and_drag());
+    let tab_id = egui::Id::unique("playlist_tab");
+    egui::Area::new(tab_id).constrain(false).order(egui::Order::Foreground).fixed_pos(tab.min).show(ctx, |ui| {
+        let resp = ui.interact(tab, ui.scope_id().with("tab"), Sense::click_and_drag());
         let hot = resp.hovered() || resp.is_pointer_button_down_on();
         let a = if hot { 1.0 } else { tab_alpha };
         let p = ui.painter();
         // (its right side runs off the window, so only three sides show a border)
         let body = Rect::from_min_max(tab.min, pos2(tab.right() + 8.0, tab.bottom()));
-        let round = egui::Rounding { nw: 7.0, sw: 7.0, ne: 0.0, se: 0.0 };
-        let shadow = egui::epaint::Shadow { offset: vec2(-2.0, 0.0), blur: 8.0, spread: 0.0, color: Color32::from_black_alpha((100.0 * a) as u8) };
-        p.add(shadow.tessellate(tab, round));
+        let round = egui::CornerRadius { nw: 7, sw: 7, ne: 0, se: 0 };
+        let shadow = egui::epaint::Shadow { offset: [-2, 0], blur: 8, spread: 0, color: Color32::from_black_alpha((100.0 * a) as u8) };
+        p.add(shadow.as_shape(tab, round));
         // (the menus' background, with the usual hover / pressed highlight over it)
         p.rect_filled(body, round, BG.gamma_multiply(0.94 * a));
         if let Some(c) = state_fill(&resp) {
@@ -2076,7 +2078,7 @@ pub fn draw_playlist(
         }
         // (the same grey edge as the menus and panels)
         let edge = glass::edge(glass::BORDER).gamma_multiply(a);
-        p.with_clip_rect(tab).rect_stroke(body.shrink(0.5), round, Stroke::new(1.0_f32, edge));
+        p.with_clip_rect(tab).rect_stroke(body.shrink(0.5), round, Stroke::new(1.0_f32, edge), egui::StrokeKind::Middle);
         let c = tab.center();
         let d = if ui_state.playlist_open { 1.0 } else { -1.0 };
         let col = Color32::from_rgb(235, 235, 240).gamma_multiply(a);
@@ -2095,7 +2097,7 @@ pub fn draw_playlist(
 
     // The panel slides out from behind the tab (and back in): eased, a fifth of
     // a second
-    let slide = ctx.animate_bool_with_time(egui::Id::new("playlist_slide"), ui_state.playlist_open, 0.2);
+    let slide = ctx.animate_bool_with_time(egui::Id::unique("playlist_slide"), ui_state.playlist_open, 0.2);
     if slide <= 0.0 {
         ui_state.playlist_rect = Rect::NOTHING;
         return action;
@@ -2103,8 +2105,8 @@ pub fn draw_playlist(
     let ease = 1.0 - (1.0 - slide).powi(3);
     let rect = open_rect.translate(vec2(((1.0 - ease) * (w + TAB_GAP + 2.0)).round(), 0.0));
     ui_state.playlist_rect = rect;
-    let id = egui::Id::new("playlist_panel");
-    egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
+    let id = egui::Id::unique("playlist_panel");
+    egui::Area::new(id).constrain(false).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
         // (hidden past the tab's left edge while it slides)
         let clip = ui.clip_rect().intersect(Rect::from_min_max(pos2(screen.left(), screen.top()), pos2(tab.left(), screen.bottom())));
         ui.set_clip_rect(clip);
@@ -2123,7 +2125,7 @@ pub fn draw_playlist(
         p.text(pos2(title_x, cy), Align2::LEFT_CENTER, title, semibold(14.5), TEXT);
         // Shuffle, left of the close button: lit in the accent colour while on
         let sr = Rect::from_center_size(pos2(rect.right() - 54.0, cy), vec2(28.0, 28.0));
-        let sresp = ui.interact(sr, ui.id().with("playlist_shuffle"), Sense::click_and_drag());
+        let sresp = ui.interact(sr, ui.scope_id().with("playlist_shuffle"), Sense::click_and_drag());
         if *shuffle {
             p.rect_filled(sr, 4.0, accent.gamma_multiply(0.22));
         }
@@ -2150,11 +2152,11 @@ pub fn draw_playlist(
         // The entries (scrolling when they don't fit)
         let list = Rect::from_min_size(pos2(rect.left() + EDGE, rect.top() + HEAD_H + 3.0), vec2(w - 2.0 * EDGE, list_h - 6.0));
         let scroll_to_current = std::mem::take(&mut ui_state.playlist_scroll);
-        ui.allocate_ui_at_rect(list, |ui| {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
             // (a slimmer scroll bar than egui's: 6 px instead of 10 when hovered)
             ui.spacing_mut().scroll.bar_width = 6.0;
             ui.spacing_mut().scroll.bar_inner_margin = 2.0;
-            egui::ScrollArea::vertical().id_source("playlist_rows").max_height(list.height()).auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("playlist_rows").max_height(list.height()).auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 // (short of the right edge, room for the scroll bar, only when it
                 // scrolls: otherwise the same 6 px gap both sides)
@@ -2227,7 +2229,7 @@ pub fn draw_playlist(
         for (label, key) in [("Replay when it ends", 0), ("Always show \u{201c}Up next\u{201d}", 1)] {
             let r = Rect::from_min_size(pos2(rect.left() + EDGE, top), vec2(w - 2.0 * EDGE, ROW_H));
             top += ROW_H;
-            let resp = ui.interact(r, ui.id().with(("playlist_switch", key)), Sense::click_and_drag());
+            let resp = ui.interact(r, ui.scope_id().with(("playlist_switch", key)), Sense::click_and_drag());
             if let Some(c) = state_fill(&resp) {
                 p.rect_filled(r, 4.0, c);
             }
@@ -2254,7 +2256,7 @@ pub fn draw_playlist(
 pub fn draw_playlist_summary(ctx: &egui::Context, ui_state: &mut AdjustUi, rows: &[PlaylistRow], current: usize, next: &[usize], noun: &str, accent: Color32) -> PlaylistAction {
     const ITEM_H: f32 = 25.0;
     let next: Vec<usize> = next.iter().copied().filter(|&i| i < rows.len()).collect();
-    let screen = ctx.screen_rect();
+    let screen = ctx.viewport_rect();
     let w = 240.0_f32.min(screen.width() - 16.0);
     let body = if next.is_empty() { ITEM_H } else { next.len() as f32 * ITEM_H };
     let h = 34.0 + body + 22.0 + EDGE;
@@ -2263,7 +2265,7 @@ pub fn draw_playlist_summary(ctx: &egui::Context, ui_state: &mut AdjustUi, rows:
     ui_state.summary_rect = rect;
 
     let mut action = PlaylistAction::None;
-    egui::Area::new(egui::Id::new("playlist_summary")).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
+    egui::Area::new(egui::Id::unique("playlist_summary")).constrain(false).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
         ui.allocate_rect(rect, Sense::click_and_drag());
         let p = ui.painter().clone();
         panel_frame(&p, rect);
@@ -2278,7 +2280,7 @@ pub fn draw_playlist_summary(ctx: &egui::Context, ui_state: &mut AdjustUi, rows:
         for i in next {
             let r = Rect::from_min_size(pos2(rect.left() + EDGE, top), vec2(w - 2.0 * EDGE, ITEM_H));
             top += ITEM_H;
-            let resp = ui.interact(r, ui.id().with(("summary_row", i)), Sense::click_and_drag());
+            let resp = ui.interact(r, ui.scope_id().with(("summary_row", i)), Sense::click_and_drag());
             if let Some(c) = state_fill(&resp) {
                 p.rect_filled(r, 5.0, c);
             }
@@ -2298,7 +2300,7 @@ pub fn draw_playlist_summary(ctx: &egui::Context, ui_state: &mut AdjustUi, rows:
         }
         // "All 12 songs…" opens the panel
         let r = Rect::from_min_size(pos2(rect.left() + EDGE, top + 2.0), vec2(w - 2.0 * EDGE, 22.0));
-        let resp = ui.interact(r, ui.id().with("summary_all"), Sense::click_and_drag());
+        let resp = ui.interact(r, ui.scope_id().with("summary_all"), Sense::click_and_drag());
         if let Some(c) = state_fill(&resp) {
             p.rect_filled(r, 5.0, c);
         }
