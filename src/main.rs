@@ -1612,7 +1612,10 @@ impl FluentMediaPlayer {
         if self.rotation != 0 || self.mirror {
             self.rotation = 0;
             self.mirror = false;
-            self.apply_view();
+            // (not apply_view: the file is being opened anyway)
+            self.link.set("video-rotate", 0);
+            self.apply_vf();
+            self.thumbs.set_view(0, false);
         }
         // Back to "subtitles off" for every new file, even if they were switched on
         // for the previous one
@@ -2224,6 +2227,15 @@ impl FluentMediaPlayer {
         self.link.set("video-rotate", self.rotation);
         self.apply_vf();
         self.thumbs.set_view(self.rotation, self.mirror);
+        // A JPEG shows only its first frame (see picture_options), and mpv turns
+        // or mirrors a picture by decoding it again, which that rules out: it's
+        // opened again instead, the picture as it was staying up until then
+        let path = self.current_file.clone();
+        if self.is_picture() && picture_options(&path).contains("frames=1") {
+            let restarts = mpv_link::PLAYBACK_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+            self.hold = Some(Holding { since: std::time::Instant::now(), restarts, ready: None, strict: true });
+            self.link.command("loadfile", &[&path, "replace", "-1", picture_options(&path)]);
+        }
     }
 
     /// Windows' "Open" dialog, starting in the current video's folder
