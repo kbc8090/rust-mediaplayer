@@ -2160,19 +2160,18 @@ impl FluentMediaPlayer {
         }
     }
 
-    /// Double-click on the picture: back to the view it opened at (its own size
-    /// if that's smaller than fitting the window, else fitting it), or, if it's
-    /// there already, the other one of the two (its own size centred / fitting)
+    /// Double-click on the picture. Smaller than the window: back to its own
+    /// size, always (fitting it is the mouse wheel's job). Bigger: between
+    /// fitting the window and its own size (centred); zoomed or moved, back to
+    /// fitting.
     pub(crate) fn picture_fit_or_actual(&mut self) {
         let Some(fit) = self.fit_scale() else { return };
         let (zoom, pan) = self.pic_glide.as_ref().map_or((self.pic_zoom, self.pic_pan), |g| (g.to_zoom, g.to_pan));
-        let small = fit > 1.0;
-        let home = if small { -fit.log2() } else { 0.0 };
-        let at_home = (zoom - home).abs() < 1e-6 && pan == (0.0, 0.0);
-        if small == at_home {
-            self.picture_fit();
-        } else {
+        let fitted = zoom.abs() < 1e-6 && pan == (0.0, 0.0);
+        if fit > 1.0 || fitted {
             self.picture_actual();
+        } else {
+            self.picture_fit();
         }
     }
 
