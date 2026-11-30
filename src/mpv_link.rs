@@ -35,8 +35,12 @@ pub struct Snapshot {
     /// Displayed video size (0 for audio-only / nothing loaded)
     pub dwidth: i64,
     pub dheight: i64,
+    /// The picture's own size, before any turn (dwidth / dheight are after both
+    /// its own and the player's)
+    pub width: i64,
+    pub height: i64,
     /// The turn the file itself asks for (a phone photo or video held upright),
-    /// in degrees; the size above is before it
+    /// in degrees; not the player's own (video-rotate)
     pub rotate: i64,
     /// The video's frame rate (0 if unknown / no video)
     pub fps: f64,
@@ -104,7 +108,10 @@ enum Job {
 /// ready (also after a seek). Counted by mpv's event thread.
 pub static PLAYBACK_RESTARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// What playback last (re)started for: the file, as given to mpv, and its
-/// picture's size and own rotation then (mpv's dwidth, dheight, rotate)
+/// picture's own size and turn then (before the player's turn: mpv's width,
+/// height, video-dec-params/rotate. Not dwidth / dheight: they're after every
+/// turn, and right after the player turns a picture they can still be the old
+/// ones when mpv says it's showing it again.)
 pub static RESTART: Mutex<(String, i64, i64, i64)> = Mutex::new((String::new(), 0, 0, 0));
 
 pub struct MpvLink {
@@ -132,9 +139,9 @@ impl MpvLink {
                 match events.wait_event(1.0) {
                     Some(Ok(libmpv2::events::Event::PlaybackRestart)) => {
                         let path = events.get_property::<String>("path").unwrap_or_default();
-                        let w = events.get_property::<i64>("dwidth").unwrap_or(0);
-                        let h = events.get_property::<i64>("dheight").unwrap_or(0);
-                        let rotate = events.get_property::<i64>("video-params/rotate").unwrap_or(0);
+                        let w = events.get_property::<i64>("width").unwrap_or(0);
+                        let h = events.get_property::<i64>("height").unwrap_or(0);
+                        let rotate = events.get_property::<i64>("video-dec-params/rotate").unwrap_or(0);
                         *RESTART.lock().unwrap_or_else(|e| e.into_inner()) = (path, w, h, rotate);
                         PLAYBACK_RESTARTS.fetch_add(1, Ordering::Relaxed);
                     }
@@ -300,7 +307,9 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Snapshot>
             eof: m.get_property::<bool>("eof-reached").unwrap_or(false),
             dwidth: m.get_property::<i64>("dwidth").unwrap_or(0),
             dheight: m.get_property::<i64>("dheight").unwrap_or(0),
-            rotate: m.get_property::<i64>("video-params/rotate").unwrap_or(0),
+            width: m.get_property::<i64>("width").unwrap_or(0),
+            height: m.get_property::<i64>("height").unwrap_or(0),
+            rotate: m.get_property::<i64>("video-dec-params/rotate").unwrap_or(0),
             fps: m
                 .get_property::<f64>("container-fps")
                 .ok()

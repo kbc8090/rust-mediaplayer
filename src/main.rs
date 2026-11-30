@@ -3205,8 +3205,8 @@ impl FluentMediaPlayer {
             // that word never came, after half a second, from here. Only
             // pictures use it.)
             let late = self.pic_size == (0.0, 0.0) && self.pic_since.elapsed().as_secs_f32() > 0.5;
-            if same_file && snap.dwidth > 0 && snap.dheight > 0 && self.is_picture() && late {
-                self.pic_size = (snap.dwidth as f64, snap.dheight as f64);
+            if same_file && snap.width > 0 && snap.height > 0 && self.is_picture() && late {
+                self.pic_size = (snap.width as f64, snap.height as f64);
                 self.pic_turn = snap.rotate;
             }
             let pixels = if same_file { snap.dwidth.max(0) * snap.dheight.max(0) } else { 0 };
