@@ -39,6 +39,10 @@ eframe/egui 0.37 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   picture header checks.
 - `src/adjust.rs`: Picture & Sound and equalizer panels, the video filter chain.
 - `src/online.rs`: YouTube and other links (yt-dlp, Deno, ffmpeg.exe).
+- `src/songs.rs`: song lists (.txt of "Artist - Title", e.g. a Spotify
+  playlist exported by TuneMyMusic) played from YouTube Music: each song looked
+  up with yt-dlp just before it plays (the next one ahead), sound only.
+  (Spotify's own API needs Premium since Feb 2026; Kyle has none.)
 - `src/settings.rs`: settings.txt and the window files in
   `%APPDATA%\rust-mediaplayer`.
 - `menus.rs`, `glass.rs` (frosted backgrounds), `thumbs.rs` (seek thumbnails),

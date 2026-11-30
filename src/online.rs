@@ -675,6 +675,9 @@ impl FluentMediaPlayer {
             // still being looked up, which looked like the link had loaded)
             if snap.duration > 0.0 || snap.time_pos > 0.0 {
                 self.url_load = None;
+                if self.is_song() {
+                    self.song_misses = 0; // (playing: see song_missing)
+                }
                 return;
             }
         }
@@ -689,6 +692,11 @@ impl FluentMediaPlayer {
         }
         let reason = info.and_then(|i| i.error.clone());
         self.url_load = None;
+        // (a song of a song list: on to the next one, see song_unplayable)
+        if self.is_song() {
+            self.song_unplayable(reason);
+            return;
+        }
         self.has_file = false;
         let url = self.current_file.clone();
         if ytdlp_path().is_none() {
@@ -777,9 +785,17 @@ pub(crate) fn draw_link_status(app: &FluentMediaPlayer, ctx: &egui::Context) {
             y += size.y + 4.0;
         }
     };
-    if let Some(load) = &app.url_load {
+    if let Some(wait) = &app.song_wait {
+        // (a song of a song list, being looked up on YouTube Music)
+        spinner(wait.since);
+        lines(
+            c + vec2(0.0, 14.0),
+            &[("Finding on YouTube Music\u{2026}", FontId::proportional(14.0), text_col), (wait.song.as_str(), FontId::proportional(12.5), dim)],
+        );
+    } else if let Some(load) = &app.url_load {
         spinner(load.since);
-        lines(c + vec2(0.0, 14.0), &[("Opening video URL\u{2026}", FontId::proportional(14.0), text_col)]);
+        let what = if app.is_song() { "Opening song\u{2026}" } else { "Opening video URL\u{2026}" };
+        lines(c + vec2(0.0, 14.0), &[(what, FontId::proportional(14.0), text_col)]);
     } else if let Some(retry) = &app.link_retry {
         spinner(retry.since);
         let reason = retry.reason.as_deref().map(|r| format!("It didn't open: {r}"));

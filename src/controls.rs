@@ -1504,6 +1504,20 @@ fn drop_preview(paths: &[String], inside: Option<&Inside>) -> Option<DropPreview
             });
         }
     }
+    // A song list (a .txt of "Artist - Title" lines): played from YouTube Music
+    if let [list] = paths {
+        let songs = crate::songs::read_song_list(Path::new(list));
+        if crate::files::has_ext(list, &["txt"]) && !songs.is_empty() {
+            return Some(DropPreview {
+                icon: DropIcon::Playlist,
+                big: format!("{} SONGS", songs.len()),
+                detail: name(list),
+                action: "Drop to play from YouTube Music",
+                playable: true,
+                choose: false,
+            });
+        }
+    }
     let media: Vec<&String> = paths.iter().filter(|p| is_media_file(p)).collect();
     // One thing to play: that file (or a playlist file on its own)
     let single = match (paths.len(), media.len()) {
