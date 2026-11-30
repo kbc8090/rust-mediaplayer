@@ -1167,8 +1167,8 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
             if let Some(space) = lay.vol_x {
             // (its grab area stops where the volume button's starts)
             let vr = Rect::from_min_max(pos2(space - VOL_GAP, row_y - 12.0), pos2(space + VOL_W + 8.0, row_y + 12.0));
-            // The track, and so the knob's travel: 4 px in from each end of its
-            // space, so the knob at 0 % keeps clear of the volume button's hover
+            // The knob travels 4 px in from each end of the grey track, so at 0 % it
+            // keeps clear of the volume button's hover (the track keeps its length)
             let (vl, vw) = (space + 4.0, VOL_W - 8.0);
             let vresp = ui.interact(vr, ui.scope_id().with("vol"), Sense::click_and_drag());
             if vresp.is_pointer_button_down_on() || vresp.dragged() {
@@ -1188,14 +1188,14 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
             let ease = |x: f32| if x < 0.5 { 4.0 * x * x * x } else { 1.0 - (-2.0 * x + 2.0).powi(3) / 2.0 };
             let vf = (app.volume / VOL_MAX).clamp(0.0, 1.0) as f32 * (1.0 - ease(mute));
             let vhot = vresp.hovered() || vresp.dragged();
-            pill(&p, Rect::from_min_max(pos2(vl, row_y - 1.5), pos2(vl + vw, row_y + 1.5)), VOL_TRACK.gamma_multiply(t));
+            pill(&p, Rect::from_min_max(pos2(space, row_y - 1.5), pos2(space + VOL_W, row_y + 1.5)), VOL_TRACK.gamma_multiply(t));
             // Small tick marking 100 % (everything right of it is boost)
             let x100 = vl + vw * (100.0 / VOL_MAX) as f32;
             p.line_segment(
                 [pos2(x100, row_y - 4.0), pos2(x100, row_y + 4.0)],
                 Stroke::new(1.0_f32, VOL_TRACK.gamma_multiply(t * 0.8)),
             );
-            pill(&p, Rect::from_min_max(pos2(vl, row_y - 1.5), pos2(vl + vw * vf, row_y + 1.5)), accent);
+            pill(&p, Rect::from_min_max(pos2(space, row_y - 1.5), pos2(vl + vw * vf, row_y + 1.5)), accent);
             draw_knob(&p, ctx.pixels_per_point(), pos2(vl + vw * vf, row_y), vhot, accent, t, false);
             }
 
