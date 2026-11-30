@@ -2169,7 +2169,7 @@ impl FluentMediaPlayer {
         let small = fit > 1.0;
         let home = if small { -fit.log2() } else { 0.0 };
         let at_home = (zoom - home).abs() < 1e-6 && pan == (0.0, 0.0);
-        if small != at_home {
+        if small == at_home {
             self.picture_fit();
         } else {
             self.picture_actual();
