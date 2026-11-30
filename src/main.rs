@@ -1944,10 +1944,17 @@ impl FluentMediaPlayer {
             return;
         }
         self.rotation = (self.rotation + 90) % 360;
-        self.apply_view();
         if self.is_picture() {
-            self.picture_fit();
+            // Back to the view it opened at (its own size if that's smaller than
+            // fitting the window, else fitting), worked out once mpv has the turned
+            // picture's size (see opening_view)
+            self.pic_glide = None;
+            self.pic_zoom = 0.0;
+            self.pic_pan = (0.0, 0.0);
+            self.pic_opening = true;
+            self.pic_opening_zoom = f64::NAN;
         }
+        self.apply_view();
     }
 
     /// Mirror the picture left-right (a left-handed golf swing becomes right-handed)
@@ -2227,14 +2234,19 @@ impl FluentMediaPlayer {
         self.link.set("video-rotate", self.rotation);
         self.apply_vf();
         self.thumbs.set_view(self.rotation, self.mirror);
-        // A JPEG shows only its first frame (see picture_options), and mpv turns
-        // or mirrors a picture by decoding it again, which that rules out: it's
-        // opened again instead, the picture as it was staying up until then
-        let path = self.current_file.clone();
-        if self.is_picture() && picture_options(&path).contains("frames=1") {
+        if self.is_picture() {
+            // The picture as it was stays up until mpv has drawn it turned or
+            // mirrored and said its new size (it starts "playing" it again): else
+            // for a moment the new picture was drawn in the old one's shape
             let restarts = mpv_link::PLAYBACK_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
             self.hold = Some(Holding { since: std::time::Instant::now(), restarts, ready: None, strict: true });
-            self.link.command("loadfile", &[&path, "replace", "-1", picture_options(&path)]);
+            // A JPEG shows only its first frame (see picture_options), and mpv turns
+            // or mirrors a picture by decoding it again, which that rules out: it's
+            // opened again instead
+            let path = self.current_file.clone();
+            if picture_options(&path).contains("frames=1") {
+                self.link.command("loadfile", &[&path, "replace", "-1", picture_options(&path)]);
+            }
         }
     }
 
