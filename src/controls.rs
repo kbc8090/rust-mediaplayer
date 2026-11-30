@@ -203,10 +203,8 @@ pub(crate) fn kclosed(p: &egui::Painter, c: Pos2, pts: &[(f32, f32)], col: Color
     p.add(egui::Shape::closed_line(v, Stroke::new(w, col)));
 }
 
-/// How round the play / pause / previous / next / volume icons' corners are
-/// (icon units): play and pause's filled shapes; the outlined ones a bit less
+/// How round the solid play / pause / previous / next icons' corners are (icon units)
 const ROUND: f32 = 2.08;
-const ROUND_LINE: f32 = 1.66;
 
 /// A polygon's outline with its corners rounded (radius `r` in icon units, or
 /// less on short sides), as points around it: each corner a short curve.
@@ -250,76 +248,6 @@ fn rounded_outline_each(pts: &[(f32, f32)], radii: &[f32]) -> Vec<(f32, f32)> {
     out
 }
 
-fn kclosed_round(p: &egui::Painter, c: Pos2, pts: &[(f32, f32)], r: f32, col: Color32) {
-    kclosed_round_w(p, c, pts, r, col, SW);
-}
-
-/// `kclosed_round` with a line `w` wide
-fn kclosed_round_w(p: &egui::Painter, c: Pos2, pts: &[(f32, f32)], r: f32, col: Color32, w: f32) {
-    let v: Vec<Pos2> = rounded_outline(pts, r).iter().map(|&(x, y)| pos2(c.x + x * K, c.y + y * K)).collect();
-    p.add(ring_shape(&v, w, col));
-}
-
-/// A closed outline drawn as one mesh with no part laid twice. (egui's own
-/// outline overlapped itself at tight rounded corners, on the inner side of the
-/// bend: on a see-through colour those pixels came out about twice as bright,
-/// the white specks on the dimmed previous / next icons.) Its inner edge keeps
-/// clear of a bend's centre, so it never folds back over itself.
-fn ring_shape(pts: &[Pos2], w: f32, col: Color32) -> egui::Shape {
-    let mut v: Vec<Pos2> = Vec::with_capacity(pts.len());
-    for &q in pts {
-        if v.last().is_none_or(|l: &Pos2| l.distance(q) > 0.02) {
-            v.push(q);
-        }
-    }
-    while v.len() > 1 && v[0].distance(v[v.len() - 1]) <= 0.02 {
-        v.pop();
-    }
-    let n = v.len();
-    if n < 3 {
-        return egui::Shape::Noop;
-    }
-    // (which way round it goes, so "out" is away from the inside)
-    let area: f32 = (0..n).map(|i| { let (a, b) = (v[i], v[(i + 1) % n]); a.x * b.y - b.x * a.y }).sum();
-    let side = if area > 0.0 { 1.0 } else { -1.0 };
-    let seg_out = |i: usize| {
-        let d = (v[(i + 1) % n] - v[i]).normalized();
-        vec2(d.y, -d.x) * side
-    };
-    // (egui's look: solid for the line's width less a pixel, then fading out
-    // over a pixel on each side)
-    let (solid, fade) = ((w / 2.0 - 0.5).max(0.0), w / 2.0 + 0.5);
-    let clear = Color32::TRANSPARENT;
-    // (how tight the bend is at each point: the circle through it and its
-    // neighbours. The inner edge stays inside the tightest of those nearby,
-    // so it can't cross itself where a straight side runs into a corner.)
-    let radius: Vec<f32> = (0..n)
-        .map(|i| {
-            let (a, b, c) = (v[(i + n - 1) % n], v[i], v[(i + 1) % n]);
-            let cross = ((b - a).x * (c - b).y - (b - a).y * (c - b).x).abs();
-            if cross < 1e-6 { f32::INFINITY } else { a.distance(b) * b.distance(c) * c.distance(a) / (2.0 * cross) }
-        })
-        .collect();
-    let mut mesh = egui::epaint::Mesh::default();
-    for i in 0..n {
-        let (prev, next) = (seg_out((i + n - 1) % n), seg_out(i));
-        let nrm = (prev + next).normalized();
-        let miter = nrm / nrm.dot(next).max(0.5);
-        let tight = (0..5).map(|k| radius[(i + n + k - 2) % n]).fold(f32::INFINITY, f32::min);
-        let inner = |d: f32| d.min(tight * 0.8);
-        for (off, colour) in [(fade, clear), (solid, col), (-inner(solid), col), (-inner(fade), clear)] {
-            mesh.colored_vertex(v[i] + miter * off, colour);
-        }
-    }
-    for i in 0..n {
-        let (a, b) = (4 * i as u32, 4 * ((i + 1) % n) as u32);
-        for k in 0..3 {
-            mesh.add_triangle(a + k, b + k, a + k + 1);
-            mesh.add_triangle(a + k + 1, b + k, b + k + 1);
-        }
-    }
-    egui::Shape::mesh(mesh)
-}
 
 
 /// A line with round ends. A straight one is drawn as one shape (a long
@@ -408,23 +336,67 @@ fn play_pause_morph(ctx: &egui::Context, playing: bool) -> f32 {
     at
 }
 
-/// Line width of the previous / next icons: thicker than the other outlines
-/// (SW), so their outline reads as smooth beside the solid play / pause
-const SW_STEP: f32 = 1.9;
+/// A solid rounded convex shape (corners rounded by `r`), like play / pause
+fn kfill_round(p: &egui::Painter, c: Pos2, pts: &[(f32, f32)], r: f32, col: Color32) {
+    let v: Vec<Pos2> = rounded_outline(pts, r).iter().map(|&(x, y)| pos2(c.x + x * K, c.y + y * K)).collect();
+    p.add(egui::Shape::convex_polygon(v, col, Stroke::NONE));
+}
+
+/// Previous / next: solid, like play / pause (a bar as wide as a pause bar,
+/// and a triangle). `dir`: -1 previous, 1 next.
+fn icon_step(p: &egui::Painter, c: Pos2, col: Color32, dir: f32) {
+    let (b0, b1) = (-7.2 * dir, -4.6 * dir);
+    kfill_round(p, c, &[(b0.min(b1), -6.5), (b0.max(b1), -6.5), (b0.max(b1), 6.5), (b0.min(b1), 6.5)], ROUND, col);
+    kfill_round(p, c, &[(6.8 * dir, -6.8), (-3.2 * dir, 0.0), (6.8 * dir, 6.8)], ROUND, col);
+}
 
 pub(crate) fn icon_prev(p: &egui::Painter, c: Pos2, col: Color32) {
-    kline_round_w(p, c, &[(-6.5, -6.0), (-6.5, 6.0)], col, SW_STEP);
-    kclosed_round_w(p, c, &[(6.5, -6.0), (6.5, 6.0), (-3.0, 0.0)], ROUND_LINE, col, SW_STEP);
+    icon_step(p, c, col, -1.0);
 }
 
 pub(crate) fn icon_next(p: &egui::Painter, c: Pos2, col: Color32) {
-    kline_round_w(p, c, &[(6.5, -6.0), (6.5, 6.0)], col, SW_STEP);
-    kclosed_round_w(p, c, &[(-6.5, -6.0), (-6.5, 6.0), (3.0, 0.0)], ROUND_LINE, col, SW_STEP);
+    icon_step(p, c, col, 1.0);
+}
+
+/// A solid rounded shape that needn't be convex, but every point of its edge can
+/// be seen from `centre` (the speaker: a box and a cone). egui fills only convex
+/// shapes, and two convex pieces side by side leave a faint seam, or where they
+/// overlap a brighter strip on see-through colours (the volume pop-up fades):
+/// one mesh instead, solid inside, fading out across a pixel at the edge.
+fn kfill_star(p: &egui::Painter, c: Pos2, pts: &[(f32, f32)], r: f32, centre: (f32, f32), col: Color32) {
+    let v: Vec<Pos2> = rounded_outline(pts, r).iter().map(|&(x, y)| pos2(c.x + x * K, c.y + y * K)).collect();
+    let n = v.len();
+    if n < 3 {
+        return;
+    }
+    let area: f32 = (0..n).map(|i| { let (a, b) = (v[i], v[(i + 1) % n]); a.x * b.y - b.x * a.y }).sum();
+    let side = if area > 0.0 { 1.0 } else { -1.0 };
+    let out = |i: usize| {
+        let d = (v[(i + 1) % n] - v[i]).normalized();
+        vec2(d.y, -d.x) * side
+    };
+    let half = 0.5 / p.ctx().pixels_per_point();
+    let mut m = egui::Mesh::default();
+    m.colored_vertex(pos2(c.x + centre.0 * K, c.y + centre.1 * K), col);
+    for i in 0..n {
+        let nrm = (out((i + n - 1) % n) + out(i)).normalized();
+        let miter = nrm / nrm.dot(out(i)).max(0.5);
+        m.colored_vertex(v[i] - miter * half, col);
+        m.colored_vertex(v[i] + miter * half, Color32::TRANSPARENT);
+    }
+    for i in 0..n as u32 {
+        let (a, b) = (1 + 2 * i, 1 + 2 * ((i + 1) % n as u32));
+        m.add_triangle(0, a, b);
+        m.add_triangle(a, b, a + 1);
+        m.add_triangle(b, a + 1, b + 1);
+    }
+    p.add(egui::Shape::mesh(m));
 }
 
 pub(crate) fn icon_volume(p: &egui::Painter, c: Pos2, col: Color32, level: f64, muted: bool) {
     let c = pos2(c.x - 3.0 * K, c.y);
-    kclosed_round(p, c, &[(-6.0, -3.0), (-3.0, -3.0), (1.5, -7.0), (1.5, 7.0), (-3.0, 3.0), (-6.0, 3.0)], 1.2, col);
+    // (the speaker solid, like play / pause; the waves stay lines)
+    kfill_star(p, c, &[(-6.5, -3.2), (-3.0, -3.2), (1.8, -7.5), (1.8, 7.5), (-3.0, 3.2), (-6.5, 3.2)], 1.2, (-2.0, 0.0), col);
     if muted || level <= 0.0 {
         kline_round(p, c, &[(5.0, -3.5), (10.5, 3.5)], col);
         kline_round(p, c, &[(5.0, 3.5), (10.5, -3.5)], col);
@@ -605,7 +577,7 @@ fn draw_heatmap(p: &egui::Painter, h: &crate::online::Heatmap, ends: (f32, f32),
     };
     // Its outline: 32 % white along the bottom, up to 85 % at the top
     let line = |v: f32| crate::white_alpha(((0.32 + 0.53 * v.clamp(0.0, 1.0)) * 255.0 * alpha) as u8);
-    // One mesh, its bands side by side and never laid twice (see ring_shape):
+    // One mesh, its bands side by side and never laid twice:
     // a soft outer edge, the 1 px outline, then the hill down to the bar. (A
     // mesh has no anti-aliasing of its own: the outer edge fades out across a
     // pixel, like egui gives its shapes.)
