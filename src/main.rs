@@ -1402,6 +1402,29 @@ impl FluentMediaPlayer {
         }
     }
 
+    /// A folder dropped on the window: its playlist file if it has one, else its
+    /// songs (else whatever in it plays) as a playlist, in the folder's order
+    fn open_folder(&mut self, dir: &Path) {
+        let files = match folder_plan(dir, self.sort_by, self.sort_desc) {
+            FolderPlan::Playlist(list) => {
+                if !read_playlist(&list).is_empty() {
+                    self.open_file(&list.to_string_lossy());
+                    return;
+                }
+                // (a playlist of nothing that's there any more: the folder itself)
+                let songs = scan_dir(dir, Some(MediaKind::Music), self.sort_by, self.sort_desc);
+                if songs.is_empty() { scan_dir(dir, None, self.sort_by, self.sort_desc) } else { songs }
+            }
+            FolderPlan::Files(files) => files,
+            FolderPlan::Nothing => return,
+        };
+        if files.is_empty() {
+            return;
+        }
+        let entries: Vec<PlaylistEntry> = files.into_iter().map(|path| PlaylistEntry { path, title: None, secs: None }).collect();
+        self.start_playlist(dir.to_path_buf(), entries, false);
+    }
+
     /// Open an archive: what's in it plays as a playlist (one file: just that)
     fn open_archive(&mut self, path: &str) {
         // (looked inside already, while it was dragged over the window; read
@@ -3732,7 +3755,11 @@ impl FluentMediaPlayer {
             self.start_playlist(PathBuf::from("Dropped files"), entries, true);
         } else {
             for s in &inp.dropped {
-                if is_media_file(s) || is_playlist_file(s) || is_archive_file(s) { self.open_file(s); }
+                if is_media_file(s) || is_playlist_file(s) || is_archive_file(s) {
+                    self.open_file(s);
+                } else if media.is_empty() && Path::new(s).is_dir() {
+                    self.open_folder(Path::new(s));
+                }
             }
         }
         if inp.space { self.toggle_play_pause(); }

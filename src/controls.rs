@@ -318,9 +318,26 @@ pub(crate) fn icon_play_pause(p: &egui::Painter, c: Pos2, col: Color32, k: f32) 
 /// Play / pause on the bar, sliding into each other over 0.22 s when it changes
 /// (and back from wherever it is if it changes again meanwhile)
 fn play_pause_morph(ctx: &egui::Context, playing: bool) -> f32 {
+    morph(ctx, "play_pause_morph", !playing)
+}
+
+/// Mute: 0 sound on … 1 muted, over 0.22 s like play / pause (the volume
+/// button's waves turning into an X, and the slider sliding to nothing)
+pub(crate) fn mute_morph(ctx: &egui::Context, muted: bool) -> f32 {
+    morph(ctx, "mute_morph", muted)
+}
+
+/// Jump straight to muted / not (no slide): the slider dragged while muted
+fn mute_morph_set(ctx: &egui::Context, muted: bool) {
+    let v = if muted { 1.0_f32 } else { 0.0 };
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("mute_morph"), (v, v, 0.0_f64)));
+}
+
+/// 0 … 1 towards `on`, eased over 0.22 s, from wherever it was (`name`: which)
+fn morph(ctx: &egui::Context, name: &str, on: bool) -> f32 {
     const SECS: f64 = 0.22;
-    let target = if playing { 0.0 } else { 1.0 };
-    let id = egui::Id::unique("play_pause_morph");
+    let target = if on { 1.0 } else { 0.0 };
+    let id = egui::Id::unique(name);
     let now = ctx.input(|i| i.time);
     // (remembered from the first frame on: when it only was once a slide had
     // started, the first change of all had nothing to slide from, and jumped)
@@ -394,22 +411,34 @@ fn kfill_star(p: &egui::Painter, c: Pos2, pts: &[(f32, f32)], r: f32, centre: (f
     p.add(egui::Shape::mesh(m));
 }
 
-pub(crate) fn icon_volume(p: &egui::Painter, c: Pos2, col: Color32, level: f64, muted: bool) {
+pub(crate) fn icon_volume(p: &egui::Painter, c: Pos2, col: Color32, level: f64, mute: f32) {
     let c = pos2(c.x - 3.0 * K, c.y);
     // (the speaker solid, like play / pause; the waves stay lines)
     kfill_star(p, c, &[(-6.5, -3.2), (-3.0, -3.2), (1.8, -7.5), (1.8, 7.5), (-3.0, 3.2), (-6.5, 3.2)], 1.2, (-2.0, 0.0), col);
-    if muted || level <= 0.0 {
-        kline_round(p, c, &[(5.0, -3.5), (10.5, 3.5)], col);
-        kline_round(p, c, &[(5.0, 3.5), (10.5, -3.5)], col);
-    } else {
+    // Muted (or at nothing): an X. Muting, the waves turn a quarter round as they
+    // fade, and the X turns in where they were (`mute`: 0 … 1 of the way)
+    let k = if level <= 0.0 { 1.0 } else { mute.clamp(0.0, 1.0) };
+    let (cx, turn) = (7.75_f32, std::f32::consts::FRAC_PI_2);
+    let turned = |pts: &[(f32, f32)], a: f32| -> Vec<(f32, f32)> {
+        let (sn, cs) = a.sin_cos();
+        pts.iter().map(|&(x, y)| (cx + (x - cx) * cs - y * sn, (x - cx) * sn + y * cs)).collect()
+    };
+    if k < 1.0 {
         let arc = |r: f32| -> Vec<(f32, f32)> {
-            (-4..=4).map(|k| {
-                let a = (k as f32) * 11.0_f32.to_radians();
+            (-4..=4).map(|i| {
+                let a = (i as f32) * 11.0_f32.to_radians();
                 (1.5 + r * a.cos(), r * a.sin())
             }).collect()
         };
-        kline_round(p, c, &arc(5.0), col);
-        if level >= 40.0 { kline_round(p, c, &arc(9.0), col); }
+        let wc = col.gamma_multiply(1.0 - k);
+        kline_round(p, c, &turned(&arc(5.0), -turn * k), wc);
+        if level >= 40.0 { kline_round(p, c, &turned(&arc(9.0), -turn * k), wc); }
+    }
+    if k > 0.0 {
+        let xc = col.gamma_multiply(k);
+        let a = turn * (1.0 - k);
+        kline_round(p, c, &turned(&[(5.0, -3.5), (10.5, 3.5)], a), xc);
+        kline_round(p, c, &turned(&[(5.0, 3.5), (10.5, -3.5)], a), xc);
     }
 }
 
@@ -1132,7 +1161,8 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
                 let m = !app.muted;
                 app.set_mute(m);
             }
-            icon_volume(&p, c, white, app.volume, app.muted);
+            let mute = mute_morph(ctx, app.muted);
+            icon_volume(&p, c, white, app.volume, mute);
 
             if let Some(vl) = lay.vol_x {
             let vw = VOL_W;
@@ -1145,11 +1175,16 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
                     // Gentle snap to 100 % so it's easy to land exactly on it
                     if (v - 100.0).abs() < 2.5 { v = 100.0; }
                     app.set_volume(v.round());
-                    if app.muted { app.set_mute(false); }
+                    if app.muted {
+                        app.set_mute(false);
+                        mute_morph_set(ctx, false);
+                    }
                     app.volume_osd = Some(std::time::Instant::now());
                 }
             }
-            let vf = (app.volume / VOL_MAX).clamp(0.0, 1.0) as f32;
+            // (muting, the level slides to nothing; unmuting, back)
+            let ease = |x: f32| if x < 0.5 { 4.0 * x * x * x } else { 1.0 - (-2.0 * x + 2.0).powi(3) / 2.0 };
+            let vf = (app.volume / VOL_MAX).clamp(0.0, 1.0) as f32 * (1.0 - ease(mute));
             let vhot = vresp.hovered() || vresp.dragged();
             pill(&p, Rect::from_min_max(pos2(vl, row_y - 1.5), pos2(vl + vw, row_y + 1.5)), VOL_TRACK.gamma_multiply(t));
             // Small tick marking 100 % (everything right of it is boost)
@@ -1349,8 +1384,11 @@ pub(crate) fn draw_osd(
 /// "🔊 55 %" with the volume level
 pub(crate) fn draw_volume_osd(ctx: &egui::Context, volume: f64, muted: bool, accent: Color32, alpha: f32) {
     let label = if muted { "Muted".to_owned() } else { format!("{}%", volume.round() as i32) };
-    let frac = if muted { 0.0 } else { (volume / VOL_MAX) as f32 };
-    draw_osd(ctx, &|p, c, col| icon_volume(p, c, col, volume, muted), &label, frac, accent, alpha);
+    // (its icon and level move with the bar's: see mute_morph)
+    let mute = mute_morph(ctx, muted);
+    let ease = |x: f32| if x < 0.5 { 4.0 * x * x * x } else { 1.0 - (-2.0 * x + 2.0).powi(3) / 2.0 };
+    let frac = (volume / VOL_MAX) as f32 * (1.0 - ease(mute));
+    draw_osd(ctx, &|p, c, col| icon_volume(p, c, col, volume, mute), &label, frac, accent, alpha);
 }
 
 /// "⏩ +5 sec" after the arrow keys; the bar shows the position in the video
@@ -1443,6 +1481,26 @@ fn drop_preview(paths: &[String], inside: Option<&Inside>) -> Option<DropPreview
             Inside::Nothing => DropPreview { icon: DropIcon::Unknown, big, detail, action: "Nothing to play inside", playable: false, choose: false },
             Inside::Unreadable => DropPreview { icon: DropIcon::Unknown, big, detail, action: "Can't open this archive", playable: false, choose: false },
         });
+    }
+    // A folder: its playlist file, else its songs (else whatever in it plays)
+    if let [dir] = paths {
+        if Path::new(dir).is_dir() {
+            let folder = name(dir);
+            return Some(match crate::files::folder_plan(Path::new(dir), crate::settings::SortBy::Name, false) {
+                crate::files::FolderPlan::Playlist(list) => {
+                    DropPreview { icon: DropIcon::Playlist, big: "PLAYLIST".to_owned(), detail: name(&list.to_string_lossy()), action: "Drop to play", playable: true, choose: false }
+                }
+                crate::files::FolderPlan::Files(files) => {
+                    let kinds: Vec<Option<MediaKind>> = files.iter().map(|f| media_kind(&f.to_string_lossy())).collect();
+                    let all = |k: MediaKind| kinds.iter().all(|x| *x == Some(k));
+                    let noun = if all(MediaKind::Music) { "SONGS" } else if all(MediaKind::Video) { "VIDEOS" } else if all(MediaKind::Image) { "PICTURES" } else { "FILES" };
+                    DropPreview { icon: DropIcon::Playlist, big: format!("{} {noun}", files.len()), detail: folder, action: "Drop to play as a playlist", playable: true, choose: false }
+                }
+                crate::files::FolderPlan::Nothing => {
+                    DropPreview { icon: DropIcon::Unknown, big: "FOLDER".to_owned(), detail: folder, action: "Nothing to play in it", playable: false, choose: false }
+                }
+            });
+        }
     }
     let media: Vec<&String> = paths.iter().filter(|p| is_media_file(p)).collect();
     // One thing to play: that file (or a playlist file on its own)

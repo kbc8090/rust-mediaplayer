@@ -8,7 +8,11 @@ use super::*;
 /// pictures, a song through music)
 pub(crate) fn scan_folder(path: &Path, by: SortBy, desc: bool) -> Vec<PathBuf> {
     let Some(dir) = path.parent() else { return vec![path.to_owned()] };
-    let kind = media_kind(&path.to_string_lossy());
+    scan_dir(dir, media_kind(&path.to_string_lossy()), by, desc)
+}
+
+/// The files in folder `dir` that play, of `kind` (any kind: None), sorted
+pub(crate) fn scan_dir(dir: &Path, kind: Option<MediaKind>, by: SortBy, desc: bool) -> Vec<PathBuf> {
     // Windows hands over each file's type, size and dates with the folder listing
     // itself, so no file is opened one by one here (that took a while for a big
     // folder on an old hard drive). Other files are skipped by name first.
@@ -32,6 +36,28 @@ pub(crate) fn scan_folder(path: &Path, by: SortBy, desc: bool) -> Vec<PathBuf> {
         })
         .unwrap_or_default();
     sort_files(files, by, desc)
+}
+
+/// What a folder dropped on the window plays: a playlist file in it (the first
+/// by name, if several), else its songs, else whatever in it plays (videos,
+/// pictures), in the order previous / next go (`by`, `desc`). Not its subfolders.
+pub(crate) enum FolderPlan {
+    Playlist(PathBuf),
+    Files(Vec<PathBuf>),
+    Nothing,
+}
+
+pub(crate) fn folder_plan(dir: &Path, by: SortBy, desc: bool) -> FolderPlan {
+    let mut lists: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_file() && is_playlist_file(&p.to_string_lossy())).collect())
+        .unwrap_or_default();
+    lists.sort_by(|a, b| natural_cmp(&a.file_name().unwrap_or_default().to_string_lossy(), &b.file_name().unwrap_or_default().to_string_lossy()));
+    if let Some(list) = lists.into_iter().next() {
+        return FolderPlan::Playlist(list);
+    }
+    let songs = scan_dir(dir, Some(MediaKind::Music), by, desc);
+    let files = if songs.is_empty() { scan_dir(dir, None, by, desc) } else { songs };
+    if files.is_empty() { FolderPlan::Nothing } else { FolderPlan::Files(files) }
 }
 
 /// Sort like Explorer: by name (natural order), date or size; ties go by name
