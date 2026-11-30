@@ -847,6 +847,9 @@ struct FluentMediaPlayer {
     /// (videos, pictures and music each remember their own; see `window_for`)
     win_kind: MediaKind,
     win_state: WinState,
+    /// The window's drop shadow has been turned off (see `update`)
+    #[cfg_attr(not(windows), allow(dead_code))]
+    shadow_off: bool,
     win_saved: WinState,
     win_changed: std::time::Instant,
     /// Seek pop-up (top left), and when it was last refreshed
@@ -1022,6 +1025,15 @@ impl FluentMediaPlayer {
         cc.egui_ctx.tessellation_options_mut(|o| {
             o.round_rects_to_pixels = false;
             o.round_line_segments_to_pixels = false;
+        });
+        // Text drawn as egui 0.27 drew it: newer egui "hints" letters (snaps their
+        // strokes to whole pixels: harder, sharper edges), places them at quarter
+        // pixels, and shades their edges differently. Off, off, and 0.27's shading.
+        cc.egui_ctx.all_styles_mut(|s| {
+            let t = &mut s.visuals.text_options;
+            t.font_hinting = false;
+            t.subpixel_binning = false;
+            t.color_transfer_function = egui::epaint::FontColorTransferFunction::Gamma(0.55);
         });
         // Videos, music and pictures registered with Windows, each kind with its
         // own icon (see register_file_types; a moment after starting, out of its way)
@@ -1239,6 +1251,7 @@ impl FluentMediaPlayer {
             blank_hover_prev: false,
             save: None,
             win_kind: start_kind(),
+            shadow_off: false,
             win_state: saved,
             win_saved: saved,
             win_changed: std::time::Instant::now(),
@@ -2935,6 +2948,17 @@ impl eframe::App for FluentMediaPlayer {
 impl FluentMediaPlayer {
     /// Each frame. `root`: the window's whole area, for the video panel.
     fn update(&mut self, ctx: &egui::Context, root: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // No drop shadow round the window, as before egui 0.37: newer egui asks
+        // Windows for one, and to get it the window's top pixel row is left to
+        // Windows, a thin dark line across the top (in full screen too)
+        #[cfg(windows)]
+        if !self.shadow_off {
+            use winit::platform::windows::WindowExtWindows as _;
+            if let Some(w) = frame.winit_window() {
+                w.set_undecorated_shadow(false);
+                self.shadow_off = true;
+            }
+        }
         self.opening_view();
         // The window's icon follows what's open: a picture's, music's, or the
         // player's own (videos, and nothing open)

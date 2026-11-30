@@ -2013,6 +2013,7 @@ dependencies = [
  "realfft",
  "serde_json",
  "symphonia",
+ "winit",
  "winresource",
 ]
 
