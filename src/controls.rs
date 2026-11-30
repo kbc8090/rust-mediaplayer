@@ -1164,10 +1164,12 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
             let mute = mute_morph(ctx, app.muted);
             icon_volume(&p, c, white, app.volume, mute);
 
-            if let Some(vl) = lay.vol_x {
-            let vw = VOL_W;
+            if let Some(space) = lay.vol_x {
             // (its grab area stops where the volume button's starts)
-            let vr = Rect::from_min_max(pos2(vl - VOL_GAP, row_y - 12.0), pos2(vl + vw + 8.0, row_y + 12.0));
+            let vr = Rect::from_min_max(pos2(space - VOL_GAP, row_y - 12.0), pos2(space + VOL_W + 8.0, row_y + 12.0));
+            // The track, and so the knob's travel: 4 px in from each end of its
+            // space, so the knob at 0 % keeps clear of the volume button's hover
+            let (vl, vw) = (space + 4.0, VOL_W - 8.0);
             let vresp = ui.interact(vr, ui.scope_id().with("vol"), Sense::click_and_drag());
             if vresp.is_pointer_button_down_on() || vresp.dragged() {
                 if let Some(pos) = vresp.interact_pointer_pos() {
