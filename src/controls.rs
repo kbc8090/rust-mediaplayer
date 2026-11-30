@@ -251,8 +251,13 @@ fn rounded_outline_each(pts: &[(f32, f32)], radii: &[f32]) -> Vec<(f32, f32)> {
 }
 
 fn kclosed_round(p: &egui::Painter, c: Pos2, pts: &[(f32, f32)], r: f32, col: Color32) {
+    kclosed_round_w(p, c, pts, r, col, SW);
+}
+
+/// `kclosed_round` with a line `w` wide
+fn kclosed_round_w(p: &egui::Painter, c: Pos2, pts: &[(f32, f32)], r: f32, col: Color32, w: f32) {
     let v: Vec<Pos2> = rounded_outline(pts, r).iter().map(|&(x, y)| pos2(c.x + x * K, c.y + y * K)).collect();
-    p.add(ring_shape(&v, SW, col));
+    p.add(ring_shape(&v, w, col));
 }
 
 /// A closed outline drawn as one mesh with no part laid twice. (egui's own
@@ -321,13 +326,18 @@ fn ring_shape(pts: &[Pos2], w: f32, col: Color32) -> egui::Shape {
 /// rounded bar): dots drawn over the line's ends doubled up where they
 /// overlapped it, which showed as brighter tips on the dimmed icons.
 fn kline_round(p: &egui::Painter, c: Pos2, pts: &[(f32, f32)], col: Color32) {
+    kline_round_w(p, c, pts, col, SW);
+}
+
+/// `kline_round` with a line `w` wide
+fn kline_round_w(p: &egui::Painter, c: Pos2, pts: &[(f32, f32)], col: Color32, w: f32) {
     let at = |(x, y): (f32, f32)| pos2(c.x + x * K, c.y + y * K);
     if pts.len() == 2 {
         let (a, b) = (at(pts[0]), at(pts[1]));
         let d = b - a;
         let len = d.length();
         if len > 0.0 {
-            let r = SW / 2.0;
+            let r = w / 2.0;
             let base = d.y.atan2(d.x);
             // (round the far end, then back round the near end: clockwise)
             let mut v = Vec::with_capacity(20);
@@ -342,9 +352,9 @@ fn kline_round(p: &egui::Painter, c: Pos2, pts: &[(f32, f32)], col: Color32) {
         return;
     }
     // (a curve: the line, and a dot at each end)
-    kpoly(p, c, pts, col, SW);
+    kpoly(p, c, pts, col, w);
     for &q in [pts[0], pts[pts.len() - 1]].iter() {
-        p.circle_filled(at(q), SW / 2.0, col);
+        p.circle_filled(at(q), w / 2.0, col);
     }
 }
 
@@ -398,14 +408,18 @@ fn play_pause_morph(ctx: &egui::Context, playing: bool) -> f32 {
     at
 }
 
+/// Line width of the previous / next icons: thicker than the other outlines
+/// (SW), so their outline reads as smooth beside the solid play / pause
+const SW_STEP: f32 = 1.9;
+
 pub(crate) fn icon_prev(p: &egui::Painter, c: Pos2, col: Color32) {
-    kline_round(p, c, &[(-6.5, -6.0), (-6.5, 6.0)], col);
-    kclosed_round(p, c, &[(6.5, -6.0), (6.5, 6.0), (-3.0, 0.0)], ROUND_LINE, col);
+    kline_round_w(p, c, &[(-6.5, -6.0), (-6.5, 6.0)], col, SW_STEP);
+    kclosed_round_w(p, c, &[(6.5, -6.0), (6.5, 6.0), (-3.0, 0.0)], ROUND_LINE, col, SW_STEP);
 }
 
 pub(crate) fn icon_next(p: &egui::Painter, c: Pos2, col: Color32) {
-    kline_round(p, c, &[(6.5, -6.0), (6.5, 6.0)], col);
-    kclosed_round(p, c, &[(-6.5, -6.0), (-6.5, 6.0), (3.0, 0.0)], ROUND_LINE, col);
+    kline_round_w(p, c, &[(6.5, -6.0), (6.5, 6.0)], col, SW_STEP);
+    kclosed_round_w(p, c, &[(-6.5, -6.0), (-6.5, 6.0), (3.0, 0.0)], ROUND_LINE, col, SW_STEP);
 }
 
 pub(crate) fn icon_volume(p: &egui::Painter, c: Pos2, col: Color32, level: f64, muted: bool) {
