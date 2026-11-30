@@ -345,9 +345,10 @@ fn kfill_round(p: &egui::Painter, c: Pos2, pts: &[(f32, f32)], r: f32, col: Colo
 /// Previous / next: solid, like play / pause (a bar as wide as a pause bar,
 /// and a triangle). `dir`: -1 previous, 1 next.
 fn icon_step(p: &egui::Painter, c: Pos2, col: Color32, dir: f32) {
-    let (b0, b1) = (-7.2 * dir, -4.6 * dir);
+    // (the bar on the side it points to: previous |◀, next ▶|)
+    let (b0, b1) = (7.2 * dir, 4.6 * dir);
     kfill_round(p, c, &[(b0.min(b1), -6.5), (b0.max(b1), -6.5), (b0.max(b1), 6.5), (b0.min(b1), 6.5)], ROUND, col);
-    kfill_round(p, c, &[(6.8 * dir, -6.8), (-3.2 * dir, 0.0), (6.8 * dir, 6.8)], ROUND, col);
+    kfill_round(p, c, &[(-6.8 * dir, -6.8), (3.2 * dir, 0.0), (-6.8 * dir, 6.8)], ROUND, col);
 }
 
 pub(crate) fn icon_prev(p: &egui::Painter, c: Pos2, col: Color32) {
