@@ -70,6 +70,9 @@ pub struct Snapshot {
     /// The sound's bitrate as it plays (bits/s; mpv works it out from the
     /// packets and refreshes it about once a second), for variable-bitrate songs
     pub audio_bitrate: f64,
+    /// The sound devices to play on (mpv's name, a short name to show), without
+    /// "Windows default". Only kept up to date while asked for (`want_devices`).
+    pub audio_devices: Arc<Vec<(String, String)>>,
 }
 
 /// What is in the current file's picture
@@ -102,6 +105,8 @@ enum Job {
     ResizeMode(bool),
     /// Nothing to do, just refresh the snapshot now (instead of at the next tick)
     Wake,
+    /// Play the sound on this device (mpv's name; "" = Windows default)
+    AudioDevice(String),
 }
 
 /// How many times mpv has said playback (re)started: a file's first picture is
@@ -118,6 +123,7 @@ pub struct MpvLink {
     tx: mpsc::Sender<Job>,
     state: Arc<Mutex<Snapshot>>,
     want_info: Arc<AtomicBool>,
+    want_devices: Arc<AtomicBool>,
 }
 
 /// mpv's "yes" / "no"
@@ -153,12 +159,13 @@ impl MpvLink {
         let (tx, rx) = mpsc::channel();
         let state = Arc::new(Mutex::new(Snapshot::default()));
         let want_info = Arc::new(AtomicBool::new(false));
-        let (st, wi) = (state.clone(), want_info.clone());
+        let want_devices = Arc::new(AtomicBool::new(false));
+        let (st, wi, wd) = (state.clone(), want_info.clone(), want_devices.clone());
         std::thread::Builder::new()
             .name("mpv-link".into())
-            .spawn(move || run(mpv, rx, st, wi))
+            .spawn(move || run(mpv, rx, st, wi, wd))
             .expect("could not start the mpv worker thread");
-        Self { tx, state, want_info }
+        Self { tx, state, want_info, want_devices }
     }
 
     /// Set a property (any value mpv accepts as text: "yes", "80", "12.5", ...)
@@ -182,6 +189,19 @@ impl MpvLink {
         }
     }
 
+    /// Keep the list of sound devices up to date (while the Sound tab is open)
+    pub fn want_devices(&self, on: bool) {
+        if !self.want_devices.swap(on, Ordering::Relaxed) && on {
+            let _ = self.tx.send(Job::Wake);
+        }
+    }
+
+    /// Play the sound on this device (mpv's name; "" = Windows default). If it
+    /// isn't connected, the Windows default plays until it is.
+    pub fn audio_device(&self, name: &str) {
+        let _ = self.tx.send(Job::AudioDevice(name.to_owned()));
+    }
+
     /// The most recent state. Never waits for mpv.
     pub fn snapshot(&self) -> Snapshot {
         self.state.lock().map(|s| s.clone()).unwrap_or_default()
@@ -192,8 +212,9 @@ impl MpvLink {
 /// (height / shrink ratio) into mpv's shaders, forcing a recompile per new size.
 const RESIZE_SETTINGS: [(&str, &str); 2] = [("dither-depth", "no"), ("correct-downscaling", "no")];
 
-fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Snapshot>>, want_info: Arc<AtomicBool>) {
+fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Snapshot>>, want_info: Arc<AtomicBool>, want_devices: Arc<AtomicBool>) {
     let mut resize_saved: Option<Vec<(String, String)>> = None;
+    let mut dev = DeviceState::default();
     // Chapters are re-read only when the file or the chapter count changes
     let mut chapter_key: (String, i64) = (String::new(), -1);
     let mut chapters: Arc<Vec<(f64, String)>> = Arc::new(Vec::new());
@@ -250,6 +271,12 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Snapshot>
                 Job::Command(name, _) if name == "seek" && last_seek != Some(i) => {}
                 Job::Command(name, args) => {
                     if name == "loadfile" {
+                        // (the chosen sound device unplugged since the last check:
+                        // the Windows default, before the file opens. Opened on a
+                        // device that isn't there, a song would stop at once.)
+                        if !dev.preferred.is_empty() {
+                            dev.check(&m, true);
+                        }
                         quick_until = Some(Instant::now() + Duration::from_millis(1500));
                         // Forget yt-dlp's answer about the last link: opening the same
                         // link again (or the retry after updating yt-dlp) must read the
@@ -286,6 +313,11 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Snapshot>
                     }
                 }
                 Job::Wake => {}
+                Job::AudioDevice(name) => {
+                    dev.preferred = name;
+                    let read = !dev.preferred.is_empty() || want_devices.load(Ordering::Relaxed);
+                    dev.check(&m, read);
+                }
                 Job::ResizeMode(false) => {
                     if let Some(saved) = resize_saved.take() {
                         for (k, v) in &saved {
@@ -342,7 +374,18 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Snapshot>
             audio_codec: m.get_property::<String>("audio-codec-name").unwrap_or_default(),
             audio_rate: m.get_property::<i64>("audio-params/samplerate").unwrap_or(0),
             audio_bitrate: m.get_property::<f64>("audio-bitrate").unwrap_or(0.0),
+            audio_devices: Arc::new(Vec::new()),
         };
+        // The sound devices: listed while the Sound tab shows them (twice a
+        // second), and checked once a second while one is chosen (unplugged:
+        // the Windows default; plugged back in: that device again)
+        let showing = want_devices.load(Ordering::Relaxed);
+        let every = Duration::from_millis(if showing { 500 } else { 1000 });
+        if (showing || !dev.preferred.is_empty()) && dev.read_at.is_none_or(|t| t.elapsed() >= every) {
+            dev.check(&m, true);
+        }
+        dev.keep_audio_track(&m);
+        s.audio_devices = dev.list.clone();
         let key = (
             m.get_property::<String>("path").unwrap_or_default(),
             m.get_property::<i64>("chapter-list/count").unwrap_or(0),
@@ -651,4 +694,125 @@ fn year_in(date: &str) -> Option<String> {
         let w = b.get(..4)?;
         (w.iter().all(u8::is_ascii_digit) && (w[0] == b'1' || w[0] == b'2')).then(|| date[..4].to_owned())
     })
+}
+
+/// The chosen sound device, and what mpv is set to
+#[derive(Default)]
+struct DeviceState {
+    /// What was chosen (mpv's name; "" = Windows default)
+    preferred: String,
+    /// What mpv's audio-device was last set to here ("" = not yet: mpv's own "auto")
+    applied: String,
+    /// The devices last listed, and when
+    list: Arc<Vec<(String, String)>>,
+    read_at: Option<Instant>,
+    /// The file's audio track and the file, while one plays (to bring it back
+    /// if the device went away under it, see `keep_audio_track`)
+    track: Option<(String, i64)>,
+    /// The device was just switched away from one that went missing
+    lost: bool,
+}
+
+impl DeviceState {
+    /// Read the devices (if `read`), then point mpv at the chosen one if it's
+    /// there, or at the Windows default if not
+    fn check(&mut self, m: &Mpv, read: bool) {
+        if read {
+            self.list = Arc::new(read_devices(m));
+            self.read_at = Some(Instant::now());
+        }
+        let there = !self.preferred.is_empty() && self.list.iter().any(|(n, _)| *n == self.preferred);
+        let target = if there { self.preferred.as_str() } else { "auto" };
+        let current = if self.applied.is_empty() { "auto" } else { self.applied.as_str() };
+        if target != current {
+            // (from a device to the Windows default because that device is gone,
+            // rather than by choice)
+            self.lost = target == "auto" && !self.preferred.is_empty();
+            let _ = m.set_property("audio-device", target);
+            self.applied = target.to_owned();
+        }
+    }
+
+    /// A device that goes away while it plays makes mpv drop the sound track
+    /// (it can't open the device again). Once switched to the Windows default,
+    /// the track is selected again.
+    fn keep_audio_track(&mut self, m: &Mpv) {
+        let path = m.get_property::<String>("path").unwrap_or_default();
+        match m.get_property::<i64>("current-tracks/audio/id") {
+            Ok(id) => {
+                self.track = Some((path, id));
+                self.lost = false;
+            }
+            Err(_) => {
+                if let Some((p, id)) = &self.track {
+                    if self.lost && *p == path {
+                        let _ = m.set_property("aid", *id);
+                        // (once: if even the Windows default can't play, not again
+                        // and again)
+                        self.lost = false;
+                    }
+                }
+                if self.track.as_ref().is_some_and(|(p, _)| *p != path) {
+                    self.track = None;
+                }
+            }
+        }
+    }
+}
+
+/// The sound devices Windows has (mpv's audio-device-list): mpv's name and a
+/// short name ("Speakers (Realtek(R) Audio)" is "Speakers"; two with the same
+/// short name keep their whole names)
+fn read_devices(m: &Mpv) -> Vec<(String, String)> {
+    let n = m.get_property::<i64>("audio-device-list/count").unwrap_or(0);
+    let mut all = Vec::new();
+    for i in 0..n {
+        let name = m.get_property::<String>(&format!("audio-device-list/{i}/name")).unwrap_or_default();
+        let desc = m.get_property::<String>(&format!("audio-device-list/{i}/description")).unwrap_or_default();
+        if !name.is_empty() && name != "auto" {
+            all.push((name, desc));
+        }
+    }
+    // (mpv can list the same devices once per way of playing sound: only
+    // WASAPI's, the one it plays through on Windows)
+    if all.iter().any(|(n, _)| n.starts_with("wasapi/")) {
+        all.retain(|(n, _)| n.starts_with("wasapi/"));
+    }
+    short_device_names(all)
+}
+
+fn short_device_names(all: Vec<(String, String)>) -> Vec<(String, String)> {
+    let short = |d: &str| {
+        let d = d.trim();
+        let s = d.find(" (").map_or(d, |i| d[..i].trim());
+        if s.is_empty() { d.to_owned() } else { s.to_owned() }
+    };
+    let shorts: Vec<String> = all.iter().map(|(n, d)| if d.trim().is_empty() { n.clone() } else { short(d) }).collect();
+    all.into_iter()
+        .zip(&shorts)
+        .map(|((n, d), s)| {
+            let twice = shorts.iter().filter(|o| *o == s).count() > 1;
+            let shown = if twice && !d.trim().is_empty() { d.trim().to_owned() } else { s.clone() };
+            (n, shown)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_device_names;
+
+    #[test]
+    fn device_names() {
+        let v = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        let got = short_device_names(vec![
+            v("wasapi/1", "Speakers (Realtek(R) Audio)"),
+            v("wasapi/2", "SAMSUNG (AMD High Definition Audio Device)"),
+            v("wasapi/3", "Headphones (USB Audio)"),
+            v("wasapi/4", "Headphones (Bluetooth)"),
+            v("wasapi/5", ""),
+        ]);
+        let shown: Vec<&str> = got.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(shown, ["Speakers", "SAMSUNG", "Headphones (USB Audio)", "Headphones (Bluetooth)", "wasapi/5"]);
+    }
 }

@@ -974,6 +974,9 @@ struct FluentMediaPlayer {
     adjust_saved: adjust::Adjust,
     adjust_changed: std::time::Instant,
     adjust_ui: adjust::AdjustUi,
+    /// The sound devices to choose from in Picture & Sound (mpv's name, short
+    /// name), listed while its Sound tab is open
+    audio_devices: std::sync::Arc<Vec<(String, String)>>,
     /// Filter chains last sent to mpv
     last_vf: Option<String>,
     /// Settings of the GPU picture shader in use (see `apply_shader`)
@@ -1333,6 +1336,7 @@ impl FluentMediaPlayer {
             adjust_saved: adjust,
             adjust_changed: std::time::Instant::now(),
             adjust_ui: adjust::AdjustUi::new(),
+            audio_devices: Default::default(),
             last_vf: None,
             last_shader: None,
             video_fps: 0.0,
@@ -1846,6 +1850,9 @@ impl FluentMediaPlayer {
         if !a.keep_pitch {
             self.link.set("audio-pitch-correction", "no");
         }
+        if !a.audio_device.is_empty() {
+            self.link.audio_device(&a.audio_device);
+        }
         // (Smooth motion is switched on per video, see `update_smooth`.)
         // Shader files from earlier runs aren't needed any more
         if let Some(dir) = shader_dir() {
@@ -1876,6 +1883,9 @@ impl FluentMediaPlayer {
         }
         if old.keep_pitch != a.keep_pitch {
             self.link.set("audio-pitch-correction", yn(a.keep_pitch));
+        }
+        if old.audio_device != a.audio_device {
+            self.link.audio_device(&a.audio_device);
         }
         // (Smooth motion follows on the next frame, see `update_smooth`)
         self.apply_shader();
@@ -3262,6 +3272,11 @@ impl FluentMediaPlayer {
 
         // ── Player state from the mpv thread (never waits for mpv) ────────────
         let snap = self.link.snapshot();
+        // (the sound device list: only while the Sound tab shows it)
+        self.link.want_devices(self.adjust_ui.open && self.adjust_ui.tab == adjust::Tab::Sound);
+        if snap.valid {
+            self.audio_devices = snap.audio_devices.clone();
+        }
         let now = std::time::Instant::now();
         let dt = now.duration_since(self.last_tick).as_secs_f64().min(0.25);
         self.last_tick = now;
@@ -4148,7 +4163,8 @@ impl FluentMediaPlayer {
         // Picture & sound panel and the equalizer
         let (before, before_norm) = (self.adjust.clone(), self.normalize);
         let hq_before = self.hq;
-        adjust::draw_panel(ctx, &mut self.adjust_ui, &mut self.adjust, &mut self.normalize, &mut self.hq, self.accent);
+        let devices = self.audio_devices.clone();
+        adjust::draw_panel(ctx, &mut self.adjust_ui, &mut self.adjust, &mut self.normalize, &mut self.hq, &devices, self.accent);
         if self.hq != hq_before {
             self.link.set("scale", if self.hq { HQ_SCALE } else { NORMAL_SCALE });
         }

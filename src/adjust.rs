@@ -107,6 +107,11 @@ pub struct Adjust {
     pub music: MusicShow,
     /// The visualizer's look (not reset either)
     pub vis_style: VisStyle,
+    /// The sound device to play on: mpv's name for it, "" for the Windows
+    /// default, and its short name, to show while it isn't connected (neither
+    /// reset by Reset)
+    pub audio_device: String,
+    pub audio_device_name: String,
     // Equalizer (dB)
     pub eq_on: bool,
     pub preamp: i32,
@@ -137,6 +142,8 @@ impl Default for Adjust {
             keep_pitch: true,
             music: MusicShow::AlbumArt,
             vis_style: VisStyle::Bars,
+            audio_device: String::new(),
+            audio_device_name: String::new(),
             eq_on: false,
             preamp: 0,
             eq: [0; 10],
@@ -188,6 +195,8 @@ impl Adjust {
                         a.vis_style = m;
                     }
                 }
+                "audio_device" => a.audio_device = v.to_owned(),
+                "audio_device_name" => a.audio_device_name = v.to_owned(),
                 "eq_on" => a.eq_on = b,
                 "preamp" => a.preamp = n.clamp(-EQ_MAX, EQ_MAX),
                 "eq" => {
@@ -207,11 +216,13 @@ impl Adjust {
         let text = format!(
             "brightness={}\ncontrast={}\nsaturation={}\ngamma={}\nhue={}\ntemperature={}\nvibrance_fine={}\n\
              sharpen={}\ndenoise={}\ndeband={}\ndeinterlace={}\nsmooth={}\nnight={}\ndialogue={}\n\
-             delay_ms={}\nmono={}\ncrossfeed={}\nwiden={}\nkeep_pitch={}\nmusic={}\nvis_style={}\neq_on={}\npreamp={}\neq={}\n",
+             delay_ms={}\nmono={}\ncrossfeed={}\nwiden={}\nkeep_pitch={}\nmusic={}\nvis_style={}\neq_on={}\npreamp={}\neq={}\n\
+             audio_device={}\naudio_device_name={}\n",
             self.brightness, self.contrast, self.saturation, self.gamma, self.hue, self.temperature,
             self.vibrance, self.sharpen, self.denoise, b(self.deband), b(self.deinterlace), b(self.smooth),
             b(self.night), b(self.dialogue), self.delay_ms, b(self.mono), b(self.crossfeed), b(self.widen),
             b(self.keep_pitch), self.music.key(), self.vis_style.key(), b(self.eq_on), self.preamp, eq.join(","),
+            self.audio_device, self.audio_device_name,
         );
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -405,6 +416,9 @@ pub struct AdjustUi {
     /// volume, and the mouse cursor isn't hidden over them)
     pub panel_rect: Rect,
     pub eq_rect: Rect,
+    /// The sound device list, open beside the panel
+    pub dev_open: bool,
+    pub dev_rect: Rect,
     /// The row whose description is pending / showing, since when, and whether
     /// it's showing
     tip_row: Option<&'static str>,
@@ -439,6 +453,8 @@ impl AdjustUi {
             tab: Tab::Picture,
             panel_rect: Rect::NOTHING,
             eq_rect: Rect::NOTHING,
+            dev_open: false,
+            dev_rect: Rect::NOTHING,
             tip_row: None,
             tip_since: std::time::Instant::now(),
             tip_shown: false,
@@ -457,7 +473,7 @@ impl AdjustUi {
     }
 
     pub fn contains(&self, p: Pos2) -> bool {
-        (self.open && self.panel_rect.contains(p))
+        (self.open && (self.panel_rect.contains(p) || (self.dev_open && self.dev_rect.contains(p))))
             || (self.eq_open && self.eq_rect.contains(p))
             || (self.online_open && (self.online_rect.contains(p) || (self.lang_open && self.lang_rect.contains(p))))
             || (self.playlist_open && self.playlist_rect.contains(p))
@@ -684,6 +700,8 @@ enum Row {
     Choice(&'static str, &'static str, &'static [&'static str], usize, ChoiceKey),
     /// A small heading
     Section(&'static str),
+    /// The sound device: opens a list beside the panel
+    Device,
     Sep,
 }
 
@@ -813,6 +831,8 @@ fn rows(a: &Adjust, normalize: bool, hq: bool, tab: Tab, denoise_skipped: bool) 
             let delay = if a.delay_ms == 0 { "0 ms".to_owned() } else { format!("{} ms", signed(a.delay_ms)) };
             let music = MusicShow::ALL.iter().position(|m| *m == a.music).unwrap_or(1);
             let mut rows = vec![
+                Row::Device,
+                Row::Sep,
                 Row::Section("While music plays"),
                 Row::Choice(
                     "Show",
@@ -859,9 +879,15 @@ pub const PANEL_TOP: f32 = 44.0;
 const BOTTOM_GAP: f32 = 112.0;
 const PANEL_W: f32 = 300.0;
 
-pub fn draw_panel(ctx: &egui::Context, ui_state: &mut AdjustUi, a: &mut Adjust, normalize: &mut bool, hq: &mut bool, accent: Color32) {
+/// `devices`: the sound devices to choose from (mpv's name, short name), see
+/// MpvLink::want_devices
+pub fn draw_panel(ctx: &egui::Context, ui_state: &mut AdjustUi, a: &mut Adjust, normalize: &mut bool, hq: &mut bool, devices: &[(String, String)], accent: Color32) {
+    if !ui_state.open || ui_state.tab != Tab::Sound {
+        ui_state.dev_open = false;
+    }
     if !ui_state.open {
         ui_state.panel_rect = Rect::NOTHING;
+        ui_state.dev_rect = Rect::NOTHING;
         return;
     }
     let screen = ctx.viewport_rect();
@@ -884,6 +910,18 @@ pub fn draw_panel(ctx: &egui::Context, ui_state: &mut AdjustUi, a: &mut Adjust, 
     let id = egui::Id::unique("adjust_panel");
     let mut hovered_desc: Option<(Rect, &'static str)> = None;
     let mut open_eq = false;
+    let mut dev_row = Rect::NOTHING;
+    // The chosen device's name: the Windows default, the device, or (listed,
+    // but not there now) its remembered name, greyed
+    let chosen = devices.iter().find(|(n, _)| *n == a.audio_device);
+    let (dev_label, dev_there) = if a.audio_device.is_empty() {
+        ("Windows default".to_owned(), true)
+    } else if let Some((_, short)) = chosen {
+        (short.clone(), true)
+    } else {
+        let name = if a.audio_device_name.is_empty() { "Not connected".to_owned() } else { a.audio_device_name.clone() };
+        (name, devices.is_empty())
+    };
     egui::Area::new(id).constrain(false).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
         // The panel's own background swallows clicks / drags (they don't reach the video)
         ui.allocate_rect(rect, Sense::click_and_drag());
@@ -951,6 +989,44 @@ pub fn draw_panel(ctx: &egui::Context, ui_state: &mut AdjustUi, a: &mut Adjust, 
                     }
                     Row::Section(title) => {
                         p.text(pos2(r.left() + 10.0, r.bottom() - 4.0), Align2::LEFT_BOTTOM, title.to_uppercase(), FontId::proportional(10.5), DIM);
+                    }
+                    Row::Device => {
+                        dev_row = r;
+                        let resp = ui.interact(r, ui.scope_id().with("dev_row"), Sense::click_and_drag());
+                        if ui_state.dev_open {
+                            p.rect_filled(r, 4.0, HOVER);
+                        } else if let Some(c) = state_fill(&resp) {
+                            p.rect_filled(r, 4.0, c);
+                        }
+                        if resp.hovered() && !ui_state.dev_open {
+                            hovered_desc = Some((
+                                r,
+                                if dev_there {
+                                    "Which speakers, headphones or screen the sound plays on. Windows default follows the device chosen in Windows' sound settings."
+                                } else {
+                                    "This device isn't connected right now, so the sound plays on the Windows default. It switches back once the device is there again."
+                                },
+                            ));
+                        }
+                        p.text(pos2(r.left() + 10.0, r.center().y), Align2::LEFT_CENTER, "Play sound on", FontId::proportional(NAME_SIZE), TEXT);
+                        // (a long name is cut short to fit beside "Play sound on")
+                        let col = if dev_there { Color32::from_rgb(220, 220, 220) } else { DIM };
+                        let font = FontId::proportional(VALUE_SIZE);
+                        let room = r.width() - 26.0 - 10.0 - 110.0;
+                        let chars: Vec<char> = dev_label.chars().collect();
+                        let mut label = dev_label.clone();
+                        let mut n = chars.len();
+                        while n > 4 && p.layout_no_wrap(label.clone(), font.clone(), col).size().x > room {
+                            n -= 1;
+                            label = format!("{}\u{2026}", chars[..n].iter().collect::<String>().trim_end());
+                        }
+                        p.text(pos2(r.right() - 26.0, r.center().y), Align2::RIGHT_CENTER, label, font, col);
+                        let c = pos2(r.right() - 14.0, r.center().y);
+                        p.line_segment([c + vec2(-2.5, -4.5), c + vec2(2.0, 0.0)], Stroke::new(1.3_f32, TEXT));
+                        p.line_segment([c + vec2(2.0, 0.0), c + vec2(-2.5, 4.5)], Stroke::new(1.3_f32, TEXT));
+                        if activated(&resp) {
+                            ui_state.dev_open = !ui_state.dev_open;
+                        }
                     }
                     Row::Choice(name, desc, labels, chosen, key) => {
                         if pointer_on(ui, r) {
@@ -1045,8 +1121,73 @@ pub fn draw_panel(ctx: &egui::Context, ui_state: &mut AdjustUi, a: &mut Adjust, 
     });
     if open_eq {
         ui_state.eq_open = !ui_state.eq_open;
+        ui_state.dev_open = false;
     }
+    // (its row scrolled out of sight: closed)
+    if dev_row == Rect::NOTHING || dev_row.center().y < rect.top() + HEAD_H + TABS_H || dev_row.center().y > rect.bottom() {
+        ui_state.dev_open = false;
+    }
+    draw_device_list(ctx, ui_state, a, devices, rect, dev_row);
     show_tip(ctx, ui_state, hovered_desc, rect);
+}
+
+/// The sound devices, in a list beside the panel next to "Play sound on" (as the
+/// Online panel's language list): Windows default, then each device
+fn draw_device_list(ctx: &egui::Context, ui_state: &mut AdjustUi, a: &mut Adjust, devices: &[(String, String)], panel: Rect, row: Rect) {
+    if !ui_state.dev_open {
+        ui_state.dev_rect = Rect::NOTHING;
+        return;
+    }
+    const ITEM_H: f32 = 28.0;
+    let screen = ctx.viewport_rect();
+    let mut items: Vec<(String, String)> = vec![(String::new(), "Windows default".to_owned())];
+    items.extend(devices.iter().cloned());
+    // (the chosen one, not connected now, stays in the list, greyed)
+    let missing = !a.audio_device.is_empty() && !devices.is_empty() && !devices.iter().any(|(n, _)| *n == a.audio_device);
+    let missing_name = if a.audio_device_name.is_empty() { "Not connected".to_owned() } else { format!("{} (not connected)", a.audio_device_name) };
+    if missing {
+        items.push((a.audio_device.clone(), missing_name));
+    }
+    let font = FontId::proportional(13.0);
+    let widest = items.iter().map(|(_, s)| ctx.fonts_mut(|f| f.layout_no_wrap(s.clone(), font.clone(), TEXT).size().x)).fold(0.0, f32::max);
+    let lw = (widest + 24.0 + 16.0 + 2.0 * EDGE).clamp(190.0, 320.0);
+    let list_h = items.len() as f32 * ITEM_H + 2.0 * EDGE;
+    let x = (panel.right() + 6.0).min(screen.right() - lw - 8.0);
+    let y = (row.top() - EDGE).clamp(screen.top() + 8.0, (screen.bottom() - 8.0 - list_h).max(screen.top() + 8.0));
+    let lr = Rect::from_min_size(pos2(x, y), vec2(lw, list_h));
+    ui_state.dev_rect = lr;
+    // A press outside the list (other than on its row, which toggles it) closes it
+    let outside = ctx.input(|i| i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|q| !lr.contains(q) && !row.contains(q)));
+    if outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        ui_state.dev_open = false;
+        return;
+    }
+    let lid = egui::Id::unique("sound_device_list");
+    egui::Area::new(lid).constrain(false).order(crate::menus::POPUP).fixed_pos(lr.min).show(ctx, |ui| {
+        ui.allocate_rect(lr, Sense::click_and_drag());
+        let p = ui.painter().clone();
+        panel_frame(&p, lr);
+        for (i, (name, shown)) in items.iter().enumerate() {
+            let r = Rect::from_min_size(pos2(lr.left() + EDGE, lr.top() + EDGE + i as f32 * ITEM_H), vec2(lw - 2.0 * EDGE, ITEM_H));
+            let resp = ui.interact(r, ui.scope_id().with(("dev", i)), Sense::click_and_drag());
+            if let Some(c) = state_fill(&resp) {
+                p.rect_filled(r, 4.0, c);
+            }
+            let gone = missing && *name == a.audio_device;
+            if *name == a.audio_device {
+                disc(&p, pos2(r.left() + 12.0, r.center().y), 2.5, TEXT);
+            }
+            p.text(pos2(r.left() + 24.0, r.center().y), Align2::LEFT_CENTER, shown, font.clone(), if gone { DIM } else { TEXT });
+            if activated(&resp) {
+                if !gone {
+                    a.audio_device.clone_from(name);
+                    a.audio_device_name = if name.is_empty() { String::new() } else { shown.clone() };
+                }
+                ui_state.dev_open = false;
+            }
+        }
+    });
+    ctx.move_to_top(egui::LayerId::new(crate::menus::POPUP, lid));
 }
 
 /// A row's description appears after the pointer has been on that row for a
