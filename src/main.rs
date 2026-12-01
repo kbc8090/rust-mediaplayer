@@ -4350,7 +4350,9 @@ pub(crate) fn white_alpha(a: u8) -> egui::Color32 {
 }
 
 /// A colour at alpha `a`, as egui 0.27's `Color32::from_rgba_unmultiplied` made it
-/// (blended in linear light: brighter than 0.37's; see `white_alpha`)
+/// (blended in linear light: brighter than 0.37's; see `white_alpha`). Kept for
+/// any new see-through colour, though nothing uses it right now.
+#[allow(dead_code)]
 pub(crate) fn rgba_unmultiplied(r: u8, g: u8, b: u8, a: u8) -> egui::Color32 {
     use egui::ecolor::{gamma_u8_from_linear_f32 as gamma, linear_f32_from_gamma_u8 as linear};
     match a {

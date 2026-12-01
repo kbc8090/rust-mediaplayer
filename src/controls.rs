@@ -1362,20 +1362,32 @@ pub(crate) fn draw_osd(
     // Top left, just below the menu button and lined up with it
     let size = vec2((label_w + 66.0).max(116.0).round(), 42.0);
     let rect = Rect::from_min_size(pos2(screen.left() + OSD_LEFT, screen.top() + OSD_TOP), size);
-    p.rect_filled(rect, 8.0, crate::rgba_unmultiplied(24, 24, 24, (225.0 * alpha) as u8));
+    osd_frame(&p, rect, alpha);
 
     let white = Color32::WHITE.gamma_multiply(alpha);
     icon(&p, pos2(rect.left() + 26.0, rect.center().y - 3.0), white);
     p.text(pos2(rect.right() - 16.0, rect.center().y - 3.0), Align2::RIGHT_CENTER, label, font, white);
 
+    osd_bar(ctx, &p, rect.left() + 14.0, rect.right() - 14.0, rect.bottom() - 10.0, frac, accent, alpha);
+}
+
+/// The pop-ups' box: frosted glass like the tooltips (with their shadow and
+/// hairline edge), rounder corners
+fn osd_frame(p: &egui::Painter, rect: Rect, alpha: f32) {
+    const R: f32 = 8.0;
+    glass::shadow(p, rect, R, alpha * 0.6);
+    glass::fill(p, rect, R, glass::MENU_BG.gamma_multiply(0.96), alpha);
+    let edge = glass::edge(glass::BORDER);
+    p.rect_stroke(rect.shrink(0.5), R, Stroke::new(1.0_f32, edge.gamma_multiply(alpha)), egui::StrokeKind::Middle);
+}
+
+/// A pop-up's slim bar, filled to `frac` in the accent colour, its top at `top`
+fn osd_bar(ctx: &egui::Context, p: &egui::Painter, left: f32, right: f32, top: f32, frac: f32, accent: Color32, alpha: f32) {
     // 4 px tall and lined up with whole screen pixels, so its round ends show
     let ppp = ctx.pixels_per_point();
     let snap = |v: f32| (v * ppp).round() / ppp;
-    let bar = Rect::from_min_max(
-        pos2(snap(rect.left() + 14.0), snap(rect.bottom() - 10.0)),
-        pos2(snap(rect.right() - 14.0), snap(rect.bottom() - 6.0)),
-    );
-    pill(&p, bar, VOL_TRACK.gamma_multiply(alpha * 0.6));
+    let bar = Rect::from_min_max(pos2(snap(left), snap(top)), pos2(snap(right), snap(top + 4.0)));
+    pill(p, bar, VOL_TRACK.gamma_multiply(alpha * 0.6));
     pill(
         &p,
         Rect::from_min_max(bar.min, pos2(bar.left() + bar.width() * frac.clamp(0.0, 1.0), bar.max.y)),
@@ -1393,7 +1405,8 @@ pub(crate) fn draw_volume_osd(ctx: &egui::Context, volume: f64, muted: bool, acc
     draw_osd(ctx, &|p, c, col| icon_volume(p, c, col, volume, mute), &label, frac, accent, alpha);
 }
 
-/// "⏩ +5 sec" after the arrow keys; the bar shows the position in the video
+/// "⏩ +5 sec | 1:02 / 3:21" after the arrow keys: the amount, a divider, where
+/// it now is and the whole length; the bar under them shows that position too
 pub(crate) fn draw_seek_osd(ctx: &egui::Context, kind: SeekOsd, target: f64, duration: f64, accent: Color32, alpha: f32) {
     let (forward, label) = match kind {
         SeekOsd::Step(secs) => {
@@ -1403,7 +1416,42 @@ pub(crate) fn draw_seek_osd(ctx: &egui::Context, kind: SeekOsd, target: f64, dur
         }
     };
     let frac = if duration > 0.0 { (target / duration) as f32 } else { 0.0 };
-    draw_osd(ctx, &|p, c, col| icon_seek(p, c, col, forward), &label, frac, accent, alpha);
+    let screen = ctx.viewport_rect();
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("osd")));
+    let white = Color32::WHITE.gamma_multiply(alpha);
+    let grey = Color32::from_rgb(168, 168, 168).gamma_multiply(alpha);
+    let amount_font = FontId::new(17.0, FontFamily::Name("semibold".into()));
+    let time_font = FontId::proportional(16.0);
+    let amount = p.layout_no_wrap(label, amount_font, white);
+    let now = p.layout_no_wrap(fmt_time(target.max(0.0)), time_font.clone(), white);
+    // (no length known, e.g. a live stream: just the time)
+    let total = (duration > 0.0).then(|| p.layout_no_wrap(format!(" / {}", fmt_time(duration)), time_font, grey));
+
+    // Left to right: 16 padding, icon, 12, amount, 14, divider, 14, time, 18 padding.
+    // Top to bottom: 9 padding, a 24 px row, 7, the 4 px bar, 9 padding.
+    const ICON_W: f32 = 15.0 * K;
+    const SEP_GAP: f32 = 14.0;
+    let time_w = now.size().x + total.as_ref().map_or(0.0, |g| g.size().x);
+    let w = 16.0 + ICON_W + 12.0 + amount.size().x + SEP_GAP * 2.0 + 1.0 + time_w + 18.0;
+    let rect = Rect::from_min_size(pos2(screen.left() + OSD_LEFT, screen.top() + OSD_TOP), vec2(w.round(), 53.0));
+    osd_frame(&p, rect, alpha);
+    let cy = rect.top() + 9.0 + 12.0;
+    let mut x = rect.left() + 16.0;
+    icon_seek(&p, pos2(x + ICON_W / 2.0, cy), white, forward);
+    x += ICON_W + 12.0;
+    let amount_w = amount.size().x;
+    p.galley(pos2(x, cy - amount.size().y / 2.0), amount, white);
+    x += amount_w + SEP_GAP;
+    // (the divider: the row's height less 2 px at each end, on a whole pixel)
+    let sx = x.round() + 0.5;
+    p.line_segment([pos2(sx, cy - 10.0), pos2(sx, cy + 10.0)], Stroke::new(1.0_f32, crate::white_alpha((70.0 * alpha) as u8)));
+    x += 1.0 + SEP_GAP;
+    let now_w = now.size().x;
+    p.galley(pos2(x, cy - now.size().y / 2.0), now, white);
+    if let Some(total) = total {
+        p.galley(pos2(x + now_w, cy - total.size().y / 2.0), total, grey);
+    }
+    osd_bar(ctx, &p, rect.left() + 16.0, rect.right() - 18.0, rect.bottom() - 9.0 - 4.0, frac, accent, alpha);
 }
 
 /// Fast-forward (two triangles), mirrored for rewind
