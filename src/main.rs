@@ -1892,7 +1892,8 @@ impl FluentMediaPlayer {
         self.apply_vf();
         // Only the equalizer's gains changed: send them to the running filters
         // (no rebuild, so dragging a slider doesn't make the sound drop out)
-        let same_shape = old.af_chain(old_normalize, false) == a.af_chain(self.normalize, false);
+        let music = self.is_music();
+        let same_shape = old.af_chain(old_normalize && !music, false) == a.af_chain(self.normalize_now(), false);
         if same_shape && a.eq_on {
             if old.eq != a.eq {
                 self.link.command("af-command", &["eq", "gain_entry", &a.eq_entries()]);
@@ -1901,7 +1902,7 @@ impl FluentMediaPlayer {
                 self.link.command("af-command", &["eqpre", "volume", &format!("{}dB", a.preamp)]);
             }
             // (kept in step so a later rebuild has the same values)
-            self.last_af = a.af_chain(self.normalize, true);
+            self.last_af = a.af_chain(self.normalize_now(), true);
         } else {
             self.apply_af(false);
         }
@@ -1952,9 +1953,15 @@ impl FluentMediaPlayer {
         }
     }
 
+    /// Normalize volume, if on, is used for videos only: on a song it flattens
+    /// the loud and quiet parts the music was mixed to have
+    fn normalize_now(&self) -> bool {
+        self.normalize && !self.is_music()
+    }
+
     /// Sound filters (equalizer, night mode, normalizer, …) as one filter chain
     fn apply_af(&mut self, force: bool) {
-        let chain = self.adjust.af_chain(self.normalize, true);
+        let chain = self.adjust.af_chain(self.normalize_now(), true);
         if force || chain != self.last_af {
             match &chain {
                 Some(c) => self.link.command("af", &["set", c]),
@@ -3343,6 +3350,9 @@ impl FluentMediaPlayer {
                 }
             }
             self.update_smooth();
+            // (a song after a video or the other way round: Normalize volume
+            // off or back on; nothing is sent while the chain stays the same)
+            self.apply_af(false);
             // Denoise only up to 1080p, counted in pixels (so a 1080x1920 phone
             // video counts too); larger videos play without it. (Sizes still
             // from the previous file, just after switching, don't count.)

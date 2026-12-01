@@ -857,7 +857,7 @@ fn rows(a: &Adjust, normalize: bool, hq: bool, tab: Tab, denoise_skipped: bool) 
                 Row::Sep,
                 Row::Equalizer(a.eq_on),
                 Row::Sep,
-                Row::Switch("Normalize volume", "Evens out loud and quiet passages, and songs from different albums.", normalize, SwitchKey::Normalize),
+                Row::Switch("Normalize volume", "Evens out loud and quiet passages in videos. Not used for music, where it would flatten the song's own loud and quiet parts.", normalize, SwitchKey::Normalize),
                 Row::Switch("Night mode", "Tames sudden loud parts like explosions, so you can keep the volume low at night without losing dialogue.", a.night, SwitchKey::Night),
                 Row::Switch("Dialogue boost", "Makes speech clearer by lifting the voice in the middle of the mix. Surround sound becomes stereo.", a.dialogue, SwitchKey::Dialogue),
                 Row::Sep,
