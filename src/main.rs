@@ -2928,7 +2928,7 @@ impl FluentMediaPlayer {
         }
         self.seek_to(to);
         let total = match self.seek_osd {
-            Some((t0, SeekOsd::Step(prev))) if t0.elapsed().as_secs_f32() < 1.2 && prev.signum() == moved.signum() => prev + moved,
+            Some((t0, SeekOsd::Step(prev))) if t0.elapsed().as_secs_f32() < 1.5 && prev.signum() == moved.signum() => prev + moved,
             _ => moved,
         };
         self.seek_osd = Some((std::time::Instant::now(), SeekOsd::Step(total)));
@@ -4263,7 +4263,8 @@ impl FluentMediaPlayer {
         // Volume / seek pop-up (top left) for a moment after a change
         let osd_alpha = |t0: std::time::Instant| {
             let age = t0.elapsed().as_secs_f32();
-            (age < 1.6).then(|| if age > 1.2 { 1.0 - (age - 1.2) / 0.4 } else { 1.0 })
+            // (fully shown for 1.5 s, then fading out over 0.5 s)
+            (age < 2.0).then(|| if age > 1.5 { 1.0 - (age - 1.5) / 0.5 } else { 1.0 })
         };
         if let Some(t0) = self.volume_osd {
             if let Some(alpha) = osd_alpha(t0) {
