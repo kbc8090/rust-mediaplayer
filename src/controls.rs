@@ -2124,9 +2124,7 @@ pub(crate) fn draw_picture_arrows(app: &mut FluentMediaPlayer, ctx: &egui::Conte
             let resp = ui.interact(r, id.with("hit"), Sense::click_and_drag());
             let hot = resp.hovered();
             let a = ctx.animate_bool_with_time(id, hot, 0.12);
-            if hot {
-                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
+            // (the usual arrow over them, not the pointing hand)
             if a > 0.0 {
                 let p = ui.painter();
                 let rounding = if left {
