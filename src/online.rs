@@ -258,7 +258,6 @@ pub(crate) enum UpdateOutcome {
     Failed,
 }
 
-/// Run `yt-dlp -U` and wait for it (call on a thread of its own)
 /// A command for a helper program (yt-dlp, ffmpeg, taskkill) that runs without a
 /// console window flashing up
 fn hidden_command(exe: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
@@ -272,7 +271,26 @@ fn hidden_command(exe: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     cmd
 }
 
+/// The last `yt-dlp -U`: when it finished and what it did. Updates run one at a
+/// time (a link and a save can both fail at once); one that finished in the
+/// last two minutes stands for a second ask, so that one doesn't run `-U` again
+/// and hear "up to date" after the first has just updated it.
+static LAST_UPDATE: std::sync::Mutex<Option<(std::time::Instant, UpdateOutcome)>> = std::sync::Mutex::new(None);
+
+/// Run `yt-dlp -U` and wait for it (call on a thread of its own)
 pub(crate) fn update_ytdlp() -> UpdateOutcome {
+    let mut last = LAST_UPDATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, outcome)) = *last {
+        if outcome != UpdateOutcome::Failed && at.elapsed() < std::time::Duration::from_secs(120) {
+            return outcome;
+        }
+    }
+    let outcome = run_ytdlp_update();
+    *last = Some((std::time::Instant::now(), outcome));
+    outcome
+}
+
+fn run_ytdlp_update() -> UpdateOutcome {
     let Some(exe) = ytdlp_path() else { return UpdateOutcome::Failed };
     let mut cmd = hidden_command(exe);
     cmd.arg("-U")
@@ -377,6 +395,9 @@ pub(crate) struct Storyboard {
     pub(crate) h: u32,
     /// Seconds between pictures
     pub(crate) every: f64,
+    /// How many pictures there really are (the last sheet is usually only
+    /// partly filled), from the video's length; None if that isn't known
+    pub(crate) count: Option<usize>,
 }
 
 impl Storyboard {
@@ -384,7 +405,7 @@ impl Storyboard {
     /// "WxH+X+Y")
     pub(crate) fn tile(&self, secs: f64) -> (usize, String) {
         let per = (self.cols * self.rows).max(1) as usize;
-        let last = (self.sheets.len() * per).saturating_sub(1);
+        let last = (self.sheets.len() * per).min(self.count.unwrap_or(usize::MAX)).saturating_sub(1);
         let i = ((secs.max(0.0) / self.every) as usize).min(last);
         let (sheet, at) = (i / per, (i % per) as u32);
         let (x, y) = ((at % self.cols) * self.w, (at / self.cols) * self.h);
@@ -394,6 +415,7 @@ impl Storyboard {
 
 /// yt-dlp's storyboard formats (YouTube's "sb0", "sb1"…): the sharpest one
 fn parse_storyboard(j: &serde_json::Value) -> Option<std::sync::Arc<Storyboard>> {
+    let duration = j["duration"].as_f64().filter(|d| *d > 0.0);
     let best = j["formats"]
         .as_array()?
         .iter()
@@ -405,7 +427,9 @@ fn parse_storyboard(j: &serde_json::Value) -> Option<std::sync::Arc<Storyboard>>
             if sheets.is_empty() {
                 return None;
             }
-            Some(Storyboard { sheets, cols: n("columns")?, rows: n("rows")?, w: n("width")?, h: n("height")?, every: 1.0 / fps })
+            let every = 1.0 / fps;
+            let count = duration.map(|d| ((d / every).ceil() as usize).max(1));
+            Some(Storyboard { sheets, cols: n("columns")?, rows: n("rows")?, w: n("width")?, h: n("height")?, every, count })
         })
         .max_by_key(|s| s.w * s.h)?;
     Some(std::sync::Arc::new(best))
@@ -1028,6 +1052,11 @@ impl SaveJob {
                 set(SaveStage::Updating);
                 match update_ytdlp() {
                     UpdateOutcome::Updated if !shared.cancelled() => {
+                        // (the first try's half-downloaded pieces: the new yt-dlp
+                        // may pick other formats, under other names)
+                        if let Some(f) = &attempt.file {
+                            remove_leftovers(f);
+                        }
                         set(SaveStage::Starting);
                         attempt = run_ytdlp(&exe, &args, &shared, &set);
                         note = " (even with the newest yt-dlp)";
@@ -1190,8 +1219,10 @@ pub(crate) fn update_wont_help(error: &str) -> bool {
         "no longer available",
         "does not exist",
         "not found",
-        "404",
-        "410",
+        // (the HTTP errors themselves: bare "404" / "410" also turned up inside
+        // numbers and addresses in messages that an update would have fixed)
+        "http error 404",
+        "http error 410",
         "copyright",
         "sign in",
         "log in",
