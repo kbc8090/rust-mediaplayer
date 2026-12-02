@@ -91,8 +91,12 @@ eframe/egui 0.37 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
 - The winit drop shadow is turned off on the first frame (it costs a dark
   1 px line along the window's top).
 
-## Known open item
+## Wallpaper
 
-- "Set as wallpaper" for WebP/AVIF/JXL/HEIC or turned/mirrored pictures uses
-  the bundled ffmpeg.exe, which has no decoders, so it fails. Fix: have mpv
-  save the PNG (screenshot-to-file). Kyle said "not now".
+- "Set as wallpaper": JPG/PNG/BMP/TIFF go to Windows untouched. Anything else
+  (WebP, AVIF, JXL, HEIC, GIF), or a picture turned / mirrored (by the player
+  or by the file itself), is saved by mpv (`screenshot-to-file … video`: full
+  size, as shown) to `wallpaper-1.png` / `wallpaper-2.png` in the settings
+  folder, used in turn. Not the temp folder: Windows goes back to the file.
+  The bundled ffmpeg.exe can't do it (no decoders). Not yet confirmed on
+  Kyle's PC whether mpv's copy includes a turn made in the player.

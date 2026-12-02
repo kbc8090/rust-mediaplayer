@@ -107,6 +107,9 @@ enum Job {
     Wake,
     /// Play the sound on this device (mpv's name; "" = Windows default)
     AudioDevice(String),
+    /// Save the picture showing, at its own full size, to this file (PNG); the
+    /// answer: whether it was saved
+    Screenshot(String, mpsc::Sender<bool>),
 }
 
 /// How many times mpv has said playback (re)started: a file's first picture is
@@ -200,6 +203,16 @@ impl MpvLink {
     /// isn't connected, the Windows default plays until it is.
     pub fn audio_device(&self, name: &str) {
         let _ = self.tx.send(Job::AudioDevice(name.to_owned()));
+    }
+
+    /// Save the picture showing to `path` (a .png): the decoded picture at its own
+    /// size, as the player shows it (turned, mirrored), not the window's view of
+    /// it. Wait on the answer away from the UI thread: mpv saves it through the
+    /// drawing, so the UI must keep drawing meanwhile.
+    pub fn screenshot(&self, path: &str) -> mpsc::Receiver<bool> {
+        let (tx, rx) = mpsc::channel();
+        let _ = self.tx.send(Job::Screenshot(path.to_owned(), tx));
+        rx
     }
 
     /// The most recent state. Never waits for mpv.
@@ -313,6 +326,13 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Snapshot>
                     }
                 }
                 Job::Wake => {}
+                Job::Screenshot(path, reply) => {
+                    // (8 bits a colour: a 10-bit HEIC / AVIF would otherwise make
+                    // a 16-bit PNG, which the desktop gains nothing from)
+                    let _ = m.set_property("screenshot-high-bit-depth", "no");
+                    let ok = m.command("screenshot-to-file", &[&path, "video"]).is_ok();
+                    let _ = reply.send(ok);
+                }
                 Job::AudioDevice(name) => {
                     dev.preferred = name;
                     let read = !dev.preferred.is_empty() || want_devices.load(Ordering::Relaxed);

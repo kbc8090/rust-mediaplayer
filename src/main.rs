@@ -2263,20 +2263,66 @@ impl FluentMediaPlayer {
     }
 
     /// Make the picture the desktop wallpaper, at full quality. A JPG, PNG, BMP
-    /// or TIFF goes to Windows as it is; anything else (or turned / mirrored
-    /// here) is first saved as a PNG next to the settings, by ffmpeg.
+    /// or TIFF goes to Windows as it is; anything else (or turned / mirrored) is
+    /// first saved as a PNG in the settings folder by mpv, as it's shown. (Not by
+    /// the bundled ffmpeg.exe: it's built without decoders, see build.yaml.)
     pub(crate) fn set_wallpaper(&mut self) {
         let path = self.current_file.clone();
-        let (rotation, mirror) = (self.rotation, self.mirror);
-        let as_is = has_ext(&path, &["jpg", "jpeg", "jfif", "png", "bmp", "tif", "tiff"]) && rotation == 0 && !mirror;
+        // (a phone photo held upright: turned by the file itself, which Windows
+        // doesn't do for a wallpaper)
+        let file_turn = {
+            let r = mpv_link::RESTART.lock().unwrap_or_else(|e| e.into_inner());
+            if r.0 == path { r.3 } else { 0 }
+        };
+        // A JPG / PNG / BMP / TIFF as it is: handed to Windows untouched. Anything
+        // else (WebP, AVIF, JXL, HEIC, GIF, ...), or turned or mirrored: mpv saves
+        // the picture as it's shown, at its full size, as a PNG, and that's used.
+        let as_is = has_ext(&path, &["jpg", "jpeg", "jfif", "png", "bmp", "tif", "tiff"])
+            && self.rotation == 0
+            && !self.mirror
+            && file_turn == 0;
         let (slot, ctx) = (self.wallpaper_result.clone(), self.egui_ctx.clone());
+        let shot = if as_is {
+            None
+        } else {
+            match wallpaper_png_path() {
+                Some(out) => {
+                    let _ = std::fs::remove_file(&out);
+                    let rx = self.link.screenshot(&out.to_string_lossy());
+                    Some((out, rx))
+                }
+                None => {
+                    if let Ok(mut s) = slot.lock() {
+                        *s = Some(Err("No settings folder to save it in.".to_owned()));
+                    }
+                    return;
+                }
+            }
+        };
         let _ = std::thread::Builder::new().name("wallpaper".into()).spawn(move || {
-            let result = if as_is {
-                if taskbar::set_wallpaper(&path) { Ok(()) } else { Err("Windows didn't take it.".to_owned()) }
-            } else {
-                wallpaper_png(&path, rotation, mirror).and_then(|png| {
-                    if taskbar::set_wallpaper(&png.to_string_lossy()) { Ok(()) } else { Err("Windows didn't take it.".to_owned()) }
-                })
+            let result = match shot {
+                None => {
+                    if taskbar::set_wallpaper(&path) { Ok(()) } else { Err("Windows didn't take it.".to_owned()) }
+                }
+                Some((out, rx)) => match rx.recv_timeout(std::time::Duration::from_secs(20)) {
+                    Ok(true) if out.is_file() => {
+                        if taskbar::set_wallpaper(&out.to_string_lossy()) {
+                            // (the one set before, and the old single name: gone)
+                            if let Some(dir) = out.parent() {
+                                for old in ["wallpaper-1.png", "wallpaper-2.png", "wallpaper.png"] {
+                                    let f = dir.join(old);
+                                    if f != out {
+                                        let _ = std::fs::remove_file(f);
+                                    }
+                                }
+                            }
+                            Ok(())
+                        } else {
+                            Err("Windows didn't take it.".to_owned())
+                        }
+                    }
+                    _ => Err("The picture couldn't be saved for the wallpaper.".to_owned()),
+                },
             };
             if let Ok(mut s) = slot.lock() {
                 *s = Some(result);
@@ -4569,45 +4615,15 @@ fn hit_edge(p: Pos2, screen: Rect) -> Option<(egui::viewport::ResizeDirection, e
 }
 
 // ── Windows accent colour ─────────────────────────────────────────────────────
-/// The picture at `path` saved as a PNG for the wallpaper (turned `rotation`
-/// degrees and mirrored, as shown), next to the settings: for formats Windows
-/// can't take as wallpaper itself (WebP, AVIF, JPEG XL, HEIC…)
-fn wallpaper_png(path: &str, rotation: i32, mirror: bool) -> Result<PathBuf, String> {
-    let ffmpeg = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(|d| d.join("ffmpeg.exe")))
-        .filter(|p| p.is_file())
-        .ok_or("ffmpeg.exe isn't in the player's folder.")?;
-    let out = settings_path().ok_or("No settings folder.")?.with_file_name("wallpaper.png");
-    if let Some(dir) = out.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    // (mirrored first, then turned: the order the player shows it in)
-    let mut filters: Vec<&str> = Vec::new();
-    if mirror {
-        filters.push("hflip");
-    }
-    filters.extend(match rotation {
-        90 => &["transpose=1"][..],
-        180 => &["transpose=1", "transpose=1"][..],
-        270 => &["transpose=2"][..],
-        _ => &[][..],
-    });
-    let mut cmd = std::process::Command::new(ffmpeg);
-    cmd.args(["-y", "-v", "error", "-i"]).arg(path).args(["-frames:v", "1"]);
-    if !filters.is_empty() {
-        cmd.arg("-vf").arg(filters.join(","));
-    }
-    cmd.arg(&out);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    match cmd.status() {
-        Ok(s) if s.success() && out.is_file() => Ok(out),
-        _ => Err("ffmpeg couldn't convert the picture.".to_owned()),
-    }
+/// Where a converted wallpaper is saved: in the settings folder (Windows keeps
+/// going back to the file, e.g. when the screen size changes, so not somewhere
+/// temporary). Two names, used in turn, so Windows never sees the file it's
+/// showing change under the same name; the other is deleted once set.
+fn wallpaper_png_path() -> Option<PathBuf> {
+    let dir = settings_path()?.parent()?.to_path_buf();
+    let _ = std::fs::create_dir_all(&dir);
+    let first = dir.join("wallpaper-1.png");
+    Some(if first.is_file() { dir.join("wallpaper-2.png") } else { first })
 }
 
 fn wide(s: &str) -> Vec<u16> {
