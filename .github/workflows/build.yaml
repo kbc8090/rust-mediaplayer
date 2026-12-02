@@ -378,6 +378,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # Only the newest code on main is published: a build that started late
+          # (GitHub has delivered pushes up to 20 minutes late) mustn't replace a
+          # newer one that finished first
+          tip=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [ -n "$tip" ] && [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "main is now at $tip, newer than this build ($GITHUB_SHA): not publishing"
+            exit 0
+          fi
           (cd target/bundle && 7z a -tzip ../../RustMediaPlayer-windows.zip . > /dev/null)
           notes="Built from $(git log -1 --format='%h: %s' "$GITHUB_SHA") on $(date -u '+%Y-%m-%d %H:%M UTC')."
           # The tag moved to this build's commit
