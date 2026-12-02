@@ -94,17 +94,19 @@ eframe/egui 0.37 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
 ## Wallpaper
 
 - "Set as wallpaper": a JPG (not turned / mirrored) goes to Windows untouched.
-  Anything else is saved by mpv (`screenshot-to-file … video` with
-  `screenshot-sw=yes`: the decoded picture after the video filters, full size,
-  no GPU) as a PNG, which the player turns where needed and writes as a JPEG
-  (quality 95, 4:4:4; `png_to_jpeg`) to `wallpaper-1.jpg` / `wallpaper-2.jpg`
-  in the settings folder, used in turn. Not the temp folder: Windows goes back
-  to the file. Measured with Kyle (Dec 2026): Windows 10 shows a 23 MB PNG
-  (12 MP) as a black wallpaper, even set from Explorer; the same picture as a
-  7 MB JPEG, or the PNG shrunk to 6 MB, works. (Not the PNG's pHYs 0:1, also
-  tested.) mpv's copy isn't turned by video-rotate / the file's own turn, so
-  the player turns it. The GPU screenshot (without `screenshot-sw`) gave a
-  black PNG. The bundled ffmpeg.exe can't do any of it (no decoders).
+  Anything else is saved by mpv (`screenshot-to-file … video`, GPU screenshot:
+  full size, as shown: turned, mirrored, HDR toned down) as a PNG, which the
+  player writes as a JPEG (quality 95, 4:4:4; `png_to_jpeg`) to
+  `wallpaper-1.jpg` / `wallpaper-2.jpg` in the settings folder, used in turn.
+  Not the temp folder: Windows goes back to the file.
+- Measured with Kyle (Dec 2026): Windows 10 shows a 23 MB PNG (12 MP) as a
+  black wallpaper, even set from Explorer; the same picture as a 7 MB JPEG,
+  or the PNG shrunk to 6 MB, works. (Not the PNG's pHYs 0:1, also tested.)
+- `screenshot-sw=yes` (straight from the decoder) was tried: it skips mpv's
+  turns and leaves HDR in HDR values (an HDR JPEG XL came out washed out).
+  If mpv falls back to it by itself, the player turns a 90/270 picture whose
+  shape is the wrong way round.
+- The bundled ffmpeg.exe can't do any of it (no decoders).
 
 ## HEIC / AVIF grid photos (every iPhone photo)
 

@@ -2297,14 +2297,17 @@ impl FluentMediaPlayer {
             && self.rotation == 0
             && !self.mirror
             && file_turn == 0;
-        // mpv's copy comes mirrored (and a HEIC / AVIF grid photo turned: both are
-        // done in its video filters), but not turned by mpv: that turn is done to
-        // the picture here (the file's own, then R's; after mirroring, as shown)
+        // mpv's copy comes as shown, turned and mirrored. Only if mpv fell back to
+        // saving it straight from the decoder are mpv's turns missing (the file's
+        // own, R's; a HEIC / AVIF grid photo's are done in the filters, so there):
+        // then its shape is the wrong way round and it's turned here (90 or 270;
+        // a half turn can't be told apart, and that fallback is rare)
         let turn = if self.heif.as_ref().is_some_and(|(p, _)| *p == path) {
             0
         } else {
             (file_turn + self.rotation as i64).rem_euclid(360)
         };
+        let shown = self.picture_size().map(|(w, h)| (w.round() as usize, h.round() as usize));
         let (slot, ctx) = (self.wallpaper_result.clone(), self.egui_ctx.clone());
         let shot = if as_is {
             None
@@ -2330,7 +2333,7 @@ impl FluentMediaPlayer {
                 }
                 Some((png, jpg, rx)) => {
                     let made = match rx.recv_timeout(std::time::Duration::from_secs(20)) {
-                        Ok(true) if png.is_file() => png_to_jpeg(&png, &jpg, turn),
+                        Ok(true) if png.is_file() => png_to_jpeg(&png, &jpg, turn, shown),
                         _ => Err("mpv didn't save it".to_owned()),
                     };
                     let _ = std::fs::remove_file(&png);
@@ -4655,10 +4658,10 @@ fn hit_edge(p: Pos2, screen: Rect) -> Option<(egui::viewport::ResizeDirection, e
 }
 
 // ── Windows accent colour ─────────────────────────────────────────────────────
-/// The PNG mpv saved at `png`, turned `turn` degrees clockwise (0, 90, 180,
-/// 270), written to `jpg` as a JPEG at quality 95 with full colour detail (no
-/// chroma subsampling)
-fn png_to_jpeg(png: &Path, jpg: &Path, turn: i64) -> Result<(), String> {
+/// The PNG mpv saved at `png`, written to `jpg` as a JPEG at quality 95 with
+/// full colour detail (no chroma subsampling). Turned `turn` degrees clockwise
+/// (90 or 270) only if it isn't the `shown` shape yet (see set_wallpaper).
+fn png_to_jpeg(png: &Path, jpg: &Path, turn: i64, shown: Option<(usize, usize)>) -> Result<(), String> {
     let err = |e: &dyn std::fmt::Display| e.to_string();
     let file = std::fs::File::open(png).map_err(|e| err(&e))?;
     // (no 64 MB cap: a 48-megapixel photo is about 150 MB of pixels)
@@ -4669,6 +4672,7 @@ fn png_to_jpeg(png: &Path, jpg: &Path, turn: i64) -> Result<(), String> {
     let info = reader.next_frame(&mut buf).map_err(|e| err(&e))?;
     let (w, h) = (info.width as usize, info.height as usize);
     let (bpp, line) = (info.color_type.samples(), info.line_size);
+    let turn = if turn % 180 == 90 && shown.is_some_and(|s| s == (h, w) && s != (w, h)) { turn } else { 0 };
     // As RGB (grey copied to all three; any transparency dropped: mpv has laid
     // see-through pictures onto grey already)
     let rgb_at = |x: usize, y: usize| -> [u8; 3] {
