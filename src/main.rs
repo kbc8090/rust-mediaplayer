@@ -2275,10 +2275,10 @@ impl FluentMediaPlayer {
         }
     }
 
-    /// Make the picture the desktop wallpaper, at full quality. A JPG, PNG, BMP
-    /// or TIFF goes to Windows as it is; anything else (or turned / mirrored) is
-    /// first saved as a PNG in the settings folder by mpv, as it's shown. (Not by
-    /// the bundled ffmpeg.exe: it's built without decoders, see build.yaml.)
+    /// Make the picture the desktop wallpaper, at full quality. A JPG goes to
+    /// Windows as it is; anything else (or turned / mirrored) is saved by mpv as
+    /// a PNG, as it's shown, and made a JPEG in the settings folder. (Not by the
+    /// bundled ffmpeg.exe: it's built without decoders, see build.yaml.)
     pub(crate) fn set_wallpaper(&mut self) {
         let path = self.current_file.clone();
         // (a phone photo held upright: turned by the file itself, which Windows
@@ -2287,16 +2287,19 @@ impl FluentMediaPlayer {
             let r = mpv_link::RESTART.lock().unwrap_or_else(|e| e.into_inner());
             if r.0 == path { r.3 } else { 0 }
         };
-        // A JPG / PNG / BMP / TIFF as it is: handed to Windows untouched. Anything
-        // else (WebP, AVIF, JXL, HEIC, GIF, ...), or turned or mirrored: mpv saves
-        // the picture as it's shown, at its full size, as a PNG, and that's used.
-        let as_is = has_ext(&path, &["jpg", "jpeg", "jfif", "png", "bmp", "tif", "tiff"])
+        // A JPG as it is: handed to Windows untouched. Anything else (PNG, WebP,
+        // AVIF, JXL, HEIC, GIF, ...), or turned or mirrored: mpv saves the picture
+        // as it's shown, at its full size, as a PNG, which is made a JPEG for
+        // Windows. (A 12-megapixel photo as a PNG is over 20 MB, and Windows 10
+        // shows a PNG that big as a black wallpaper; the same as a JPEG it takes.
+        // It saves every wallpaper as a JPEG of its own anyway.)
+        let as_is = has_ext(&path, &["jpg", "jpeg", "jfif"])
             && self.rotation == 0
             && !self.mirror
             && file_turn == 0;
         // mpv's copy comes mirrored (and a HEIC / AVIF grid photo turned: both are
         // done in its video filters), but not turned by mpv: that turn is done to
-        // the PNG here (the file's own, then R's; after mirroring, as shown)
+        // the picture here (the file's own, then R's; after mirroring, as shown)
         let turn = if self.heif.as_ref().is_some_and(|(p, _)| *p == path) {
             0
         } else {
@@ -2306,11 +2309,11 @@ impl FluentMediaPlayer {
         let shot = if as_is {
             None
         } else {
-            match wallpaper_png_path() {
-                Some(out) => {
-                    let _ = std::fs::remove_file(&out);
-                    let rx = self.link.screenshot(&out.to_string_lossy());
-                    Some((out, rx))
+            match wallpaper_paths() {
+                Some((png, jpg)) => {
+                    let _ = std::fs::remove_file(&png);
+                    let rx = self.link.screenshot(&png.to_string_lossy());
+                    Some((png, jpg, rx))
                 }
                 None => {
                     if let Ok(mut s) = slot.lock() {
@@ -2325,25 +2328,32 @@ impl FluentMediaPlayer {
                 None => {
                     if taskbar::set_wallpaper(&path) { Ok(()) } else { Err("Windows didn't take it.".to_owned()) }
                 }
-                Some((out, rx)) => match rx.recv_timeout(std::time::Duration::from_secs(20)) {
-                    Ok(true) if out.is_file() && (turn == 0 || turn_png(&out, turn).is_ok()) => {
-                        if taskbar::set_wallpaper(&out.to_string_lossy()) {
-                            // (the one set before, and the old single name: gone)
-                            if let Some(dir) = out.parent() {
-                                for old in ["wallpaper-1.png", "wallpaper-2.png", "wallpaper.png"] {
-                                    let f = dir.join(old);
-                                    if f != out {
-                                        let _ = std::fs::remove_file(f);
+                Some((png, jpg, rx)) => {
+                    let made = match rx.recv_timeout(std::time::Duration::from_secs(20)) {
+                        Ok(true) if png.is_file() => png_to_jpeg(&png, &jpg, turn),
+                        _ => Err("mpv didn't save it".to_owned()),
+                    };
+                    let _ = std::fs::remove_file(&png);
+                    match made {
+                        Ok(()) => {
+                            if taskbar::set_wallpaper(&jpg.to_string_lossy()) {
+                                // (the one set before, and older names: gone)
+                                if let Some(dir) = jpg.parent() {
+                                    for old in ["wallpaper-1.jpg", "wallpaper-2.jpg", "wallpaper-1.png", "wallpaper-2.png", "wallpaper.png"] {
+                                        let f = dir.join(old);
+                                        if f != jpg {
+                                            let _ = std::fs::remove_file(f);
+                                        }
                                     }
                                 }
+                                Ok(())
+                            } else {
+                                Err("Windows didn't take it.".to_owned())
                             }
-                            Ok(())
-                        } else {
-                            Err("Windows didn't take it.".to_owned())
                         }
+                        Err(_) => Err("The picture couldn't be saved for the wallpaper.".to_owned()),
                     }
-                    _ => Err("The picture couldn't be saved for the wallpaper.".to_owned()),
-                },
+                }
             };
             if let Ok(mut s) = slot.lock() {
                 *s = Some(result);
@@ -4645,10 +4655,12 @@ fn hit_edge(p: Pos2, screen: Rect) -> Option<(egui::viewport::ResizeDirection, e
 }
 
 // ── Windows accent colour ─────────────────────────────────────────────────────
-/// Turn the PNG at `path` `turn` degrees clockwise (90, 180 or 270), in place
-fn turn_png(path: &Path, turn: i64) -> Result<(), String> {
+/// The PNG mpv saved at `png`, turned `turn` degrees clockwise (0, 90, 180,
+/// 270), written to `jpg` as a JPEG at quality 95 with full colour detail (no
+/// chroma subsampling)
+fn png_to_jpeg(png: &Path, jpg: &Path, turn: i64) -> Result<(), String> {
     let err = |e: &dyn std::fmt::Display| e.to_string();
-    let file = std::fs::File::open(path).map_err(|e| err(&e))?;
+    let file = std::fs::File::open(png).map_err(|e| err(&e))?;
     // (no 64 MB cap: a 48-megapixel photo is about 150 MB of pixels)
     let mut dec = png::Decoder::new_with_limits(std::io::BufReader::new(file), png::Limits { bytes: 2 << 30 });
     dec.set_transformations(png::Transformations::normalize_to_color8());
@@ -4656,10 +4668,18 @@ fn turn_png(path: &Path, turn: i64) -> Result<(), String> {
     let mut buf = vec![0u8; reader.output_buffer_size().ok_or("too big")?];
     let info = reader.next_frame(&mut buf).map_err(|e| err(&e))?;
     let (w, h) = (info.width as usize, info.height as usize);
-    let bpp = info.color_type.samples();
-    let line = info.line_size;
+    let (bpp, line) = (info.color_type.samples(), info.line_size);
+    // As RGB (grey copied to all three; any transparency dropped: mpv has laid
+    // see-through pictures onto grey already)
+    let rgb_at = |x: usize, y: usize| -> [u8; 3] {
+        let p = &buf[y * line + x * bpp..];
+        if bpp >= 3 { [p[0], p[1], p[2]] } else { [p[0]; 3] }
+    };
     let (nw, nh) = if turn % 180 == 90 { (h, w) } else { (w, h) };
-    let mut out = vec![0u8; nw * nh * bpp];
+    if nw > u16::MAX as usize || nh > u16::MAX as usize {
+        return Err("too big for a JPEG".to_owned());
+    }
+    let mut out = vec![0u8; nw * nh * 3];
     for y in 0..h {
         for x in 0..w {
             let (nx, ny) = match turn {
@@ -4668,30 +4688,27 @@ fn turn_png(path: &Path, turn: i64) -> Result<(), String> {
                 270 => (y, w - 1 - x),
                 _ => (x, y),
             };
-            let s = y * line + x * bpp;
-            let d = (ny * nw + nx) * bpp;
-            out[d..d + bpp].copy_from_slice(&buf[s..s + bpp]);
+            let d = (ny * nw + nx) * 3;
+            out[d..d + 3].copy_from_slice(&rgb_at(x, y));
         }
     }
     drop(reader);
-    let file = std::fs::File::create(path).map_err(|e| err(&e))?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), nw as u32, nh as u32);
-    enc.set_color(info.color_type);
-    enc.set_depth(png::BitDepth::Eight);
-    let mut writer = enc.write_header().map_err(|e| err(&e))?;
-    writer.write_image_data(&out).map_err(|e| err(&e))?;
-    writer.finish().map_err(|e| err(&e))
+    let mut enc = jpeg_encoder::Encoder::new_file(jpg, 95).map_err(|e| err(&e))?;
+    enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
+    enc.encode(&out, nw as u16, nh as u16, jpeg_encoder::ColorType::Rgb).map_err(|e| err(&e))
 }
 
-/// Where a converted wallpaper is saved: in the settings folder (Windows keeps
-/// going back to the file, e.g. when the screen size changes, so not somewhere
-/// temporary). Two names, used in turn, so Windows never sees the file it's
+/// Where a converted wallpaper is made: mpv's PNG (deleted once it's made a
+/// JPEG), and the JPEG Windows is given. In the settings folder: Windows keeps
+/// going back to the file (e.g. when the screen size changes), so not somewhere
+/// temporary. Two JPEG names used in turn, so Windows never sees the file it's
 /// showing change under the same name; the other is deleted once set.
-fn wallpaper_png_path() -> Option<PathBuf> {
+fn wallpaper_paths() -> Option<(PathBuf, PathBuf)> {
     let dir = settings_path()?.parent()?.to_path_buf();
     let _ = std::fs::create_dir_all(&dir);
-    let first = dir.join("wallpaper-1.png");
-    Some(if first.is_file() { dir.join("wallpaper-2.png") } else { first })
+    let first = dir.join("wallpaper-1.jpg");
+    let jpg = if first.is_file() { dir.join("wallpaper-2.jpg") } else { first };
+    Some((dir.join("wallpaper-saving.png"), jpg))
 }
 
 fn wide(s: &str) -> Vec<u16> {
