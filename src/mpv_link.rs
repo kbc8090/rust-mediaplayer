@@ -516,53 +516,59 @@ fn read_info(m: &Mpv) -> Vec<InfoRow> {
     let float = |k: &str| m.get_property::<f64>(k).ok();
     let int = |k: &str| m.get_property::<i64>(k).ok();
     let mut info = Vec::new();
+    // A real video, not a song (with or without its cover picture): only then
+    // the Video section and the picture's lines under Playback
+    let video = m.get_property::<i64>("current-tracks/video/id").is_ok()
+        && !m.get_property::<bool>("current-tracks/video/albumart").unwrap_or(false);
 
     // ── Video
-    info.push(Section("Video"));
-    let mut fmt = Vec::new();
-    if let Some(c) = text("video-format") {
-        fmt.push(codec_name(&c));
-    }
-    if let (Some(w), Some(h)) = (int("width"), int("height")) {
-        if w > 0 && h > 0 {
-            fmt.push(format!("{w}\u{d7}{h}"));
+    if video {
+        info.push(Section("Video"));
+        let mut fmt = Vec::new();
+        if let Some(c) = text("video-format") {
+            fmt.push(codec_name(&c));
         }
-    }
-    if let Some(f) = float("container-fps").filter(|f| *f > 0.0).or_else(|| float("estimated-vf-fps")) {
-        fmt.push(format!("{} fps", short_num(f)));
-    }
-    if let Some(pf) = text("video-params/pixelformat") {
-        fmt.push(format!("{}-bit", bit_depth(&pf)));
-    }
-    match text("video-params/gamma").as_deref() {
-        Some("pq") => fmt.push("HDR10".into()),
-        Some("hlg") => fmt.push("HLG".into()),
-        _ => {}
-    }
-    info.push(Item("Format", if fmt.is_empty() { "\u{2013}".into() } else { fmt.join("  \u{b7}  ") }));
-    info.push(Item("Bitrate", float("video-bitrate").map_or("measuring\u{2026}".into(), bitrate)));
-    let threads = match int("vd-lavc-threads") {
-        Some(1) => "1 thread".to_owned(),
-        Some(n) if n > 1 => format!("{n} threads"),
-        _ => "all threads".to_owned(),
-    };
-    info.push(Item(
-        "Decoder",
-        match text("hwdec-current").as_deref() {
-            None => "starting\u{2026}".to_owned(),
-            Some("no") => format!("Software (CPU)  \u{b7}  {threads}"),
-            Some(other) => format!("Hardware ({other})"),
-        },
-    ));
-    let dropped = int("frame-drop-count").unwrap_or(0);
-    let dec_dropped = int("decoder-frame-drop-count").unwrap_or(0);
-    let late = int("vo-delayed-frame-count").unwrap_or(0);
-    let mistimed = int("mistimed-frame-count").unwrap_or(0);
-    info.push(Item(
-        "Dropped",
-        format!("{dropped}  \u{b7}  decoder {dec_dropped}  \u{b7}  late {late}  \u{b7}  mistimed {mistimed}"),
-    ));
+        if let (Some(w), Some(h)) = (int("width"), int("height")) {
+            if w > 0 && h > 0 {
+                fmt.push(format!("{w}\u{d7}{h}"));
+            }
+        }
+        if let Some(f) = float("container-fps").filter(|f| *f > 0.0).or_else(|| float("estimated-vf-fps")) {
+            fmt.push(format!("{} fps", short_num(f)));
+        }
+        if let Some(pf) = text("video-params/pixelformat") {
+            fmt.push(format!("{}-bit", bit_depth(&pf)));
+        }
+        match text("video-params/gamma").as_deref() {
+            Some("pq") => fmt.push("HDR10".into()),
+            Some("hlg") => fmt.push("HLG".into()),
+            _ => {}
+        }
+        info.push(Item("Format", if fmt.is_empty() { "\u{2013}".into() } else { fmt.join("  \u{b7}  ") }));
+        info.push(Item("Bitrate", float("video-bitrate").map_or("measuring\u{2026}".into(), bitrate)));
+        let threads = match int("vd-lavc-threads") {
+            Some(1) => "1 thread".to_owned(),
+            Some(n) if n > 1 => format!("{n} threads"),
+            _ => "all threads".to_owned(),
+        };
+        info.push(Item(
+            "Decoder",
+            match text("hwdec-current").as_deref() {
+                None => "starting\u{2026}".to_owned(),
+                Some("no") => format!("Software (CPU)  \u{b7}  {threads}"),
+                Some(other) => format!("Hardware ({other})"),
+            },
+        ));
+        let dropped = int("frame-drop-count").unwrap_or(0);
+        let dec_dropped = int("decoder-frame-drop-count").unwrap_or(0);
+        let late = int("vo-delayed-frame-count").unwrap_or(0);
+        let mistimed = int("mistimed-frame-count").unwrap_or(0);
+        info.push(Item(
+            "Dropped",
+            format!("{dropped}  \u{b7}  decoder {dec_dropped}  \u{b7}  late {late}  \u{b7}  mistimed {mistimed}"),
+        ));
 
+    }
     // ── Audio
     info.push(Section("Audio"));
     let has_audio = match text("audio-codec-name") {
@@ -608,17 +614,21 @@ fn read_info(m: &Mpv) -> Vec<InfoRow> {
         }
         _ => "timed to audio",
     };
-    info.push(Item(
-        "Display",
-        if display > 0.0 { format!("{display:.0} Hz  \u{b7}  {sync}") } else { sync.to_owned() },
-    ));
-    if has_audio {
+    if video {
+        info.push(Item(
+            "Display",
+            if display > 0.0 { format!("{display:.0} Hz  \u{b7}  {sync}") } else { sync.to_owned() },
+        ));
+    }
+    if has_audio && video {
         let avsync = float("avsync").unwrap_or(0.0) * 1000.0;
         info.push(Item("A/V offset", format!("{avsync:+.0} ms")));
     }
     let scale = text("scale").unwrap_or_default();
     let dscale = text("dscale").unwrap_or_default();
-    info.push(Item("Scaling", format!("up {scale}  \u{b7}  down {dscale}")));
+    if video {
+        info.push(Item("Scaling", format!("up {scale}  \u{b7}  down {dscale}")));
+    }
     let ahead = float("demuxer-cache-duration").unwrap_or(0.0);
     info.push(Item("Buffered", format!("{ahead:.1} s ahead")));
     if let Some(v) = text("mpv-version") {
