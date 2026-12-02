@@ -133,7 +133,7 @@ impl Thumbs {
             match start_mpv() {
                 Some(m) => {
                     let m = Arc::new(Mutex::new(m));
-                    let link = MpvLink::start(m.clone());
+                    let link = MpvLink::start_lite(m.clone());
                     self.mpv = Some((m, link));
                 }
                 None => {

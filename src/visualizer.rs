@@ -305,6 +305,11 @@ impl Source {
 
 // ── The bars ──────────────────────────────────────────────────────────────────
 
+/// The backdrop's meshes (grid and glow, vignette) and what they were made for
+/// (area, accent, centre height). Shared, so drawing them every frame doesn't
+/// copy every vertex.
+type Backdrop = (Rect, Color32, f32, std::sync::Arc<Mesh>, std::sync::Arc<Mesh>);
+
 /// The bars' heights (0…1), moved on every frame
 pub(crate) struct Bars {
     fft: Option<Arc<dyn RealToComplex<f32>>>,
@@ -328,7 +333,7 @@ pub(crate) struct Bars {
     reference: f32,
     pub(crate) state: State,
     /// The backdrop and vignette, built for one window size / accent / height
-    cache: Option<(Rect, Color32, f32, Mesh, Mesh)>,
+    cache: Option<Backdrop>,
     /// The floating details box (no cover, no bars): its top-left corner as a
     /// fraction of the room it has to move in, and its direction
     float_at: egui::Vec2,
@@ -503,7 +508,7 @@ impl Bars {
             splash::backdrop(&mut back, rect, accent, cy, 1.6);
             let mut vig = Mesh::default();
             splash::vignette(&mut vig, rect);
-            self.cache = Some((rect, accent, cy, back, vig));
+            self.cache = Some((rect, accent, cy, back.into(), vig.into()));
         }
         if let Some((_, _, _, back, _)) = &self.cache {
             p.add(egui::Shape::mesh(back.clone()));

@@ -74,10 +74,7 @@ pub(crate) fn draw_shortcuts(app: &mut FluentMediaPlayer, ctx: &egui::Context) {
             // Keep the player's clicks / drags away from the video behind
             ui.allocate_rect(screen, Sense::click_and_drag());
             let p = ui.painter().clone();
-            let r = 8.0;
-            glass::shadow(&p, rect, r, 1.0);
-            glass::fill(&p, rect, r, glass::MENU_BG, 1.0);
-            p.rect_stroke(rect.shrink(0.5), r, Stroke::new(1.0_f32, glass::edge(glass::BORDER)), egui::StrokeKind::Middle);
+            adjust::panel_frame(&p, rect);
             ui.interact(rect, ui.scope_id().with("panel"), Sense::click_and_drag());
 
             let text = Color32::from_rgb(240, 240, 240);
@@ -244,10 +241,7 @@ pub(crate) fn draw_menu_rows(
     // The menu's own background swallows clicks (so they don't reach the video)
     ui.allocate_rect(rect, Sense::click_and_drag());
     let p = ui.painter().clone();
-    let r = 8.0;
-    glass::shadow(&p, rect, r, 1.0);
-    glass::fill(&p, rect, r, glass::MENU_BG, 1.0);
-    p.rect_stroke(rect.shrink(0.5), r, Stroke::new(1.0_f32, glass::edge(glass::BORDER)), egui::StrokeKind::Middle);
+    adjust::panel_frame(&p, rect);
 
     let text = Color32::from_rgb(240, 240, 240);
     let dim = Color32::from_rgb(160, 160, 160);
@@ -317,8 +311,7 @@ pub(crate) fn draw_menu_rows(
                 }
                 p.text(pos2(text_x, cy), Align2::LEFT_CENTER, *label, font.clone(), text);
                 let c = pos2(rect.right() - MENU_PAD - 13.0, cy);
-                p.line_segment([c + vec2(-2.5, -4.5), c + vec2(2.0, 0.0)], Stroke::new(1.3_f32, text));
-                p.line_segment([c + vec2(2.0, 0.0), c + vec2(-2.5, 4.5)], Stroke::new(1.3_f32, text));
+                adjust::row_chevron(&p, c, text);
                 p.text(pos2(c.x - 14.0, cy), Align2::RIGHT_CENTER, *hint, small.clone(), dim);
                 if resp.hovered() {
                     hovered = Some(*key);

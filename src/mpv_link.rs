@@ -53,7 +53,7 @@ pub struct Snapshot {
     /// Chapters (start time in seconds, title), empty if the file has none
     pub chapters: Arc<Vec<(f64, String)>>,
     /// Video / audio details, only filled while the info overlay is open
-    pub info: Vec<InfoRow>,
+    pub info: Arc<Vec<InfoRow>>,
     /// The last link's details from yt-dlp (or why it failed), once known
     pub link_info: Option<Arc<crate::online::LinkInfo>>,
     /// What the picture is: a real video, a song's cover art, or nothing (a song
@@ -121,7 +121,7 @@ pub static RESTART: Mutex<(String, i64, i64, i64)> = Mutex::new((String::new(), 
 
 pub struct MpvLink {
     tx: mpsc::Sender<Job>,
-    state: Arc<Mutex<Snapshot>>,
+    state: Arc<Mutex<Arc<Snapshot>>>,
     want_info: Arc<AtomicBool>,
     want_devices: Arc<AtomicBool>,
 }
@@ -133,11 +133,22 @@ pub fn yn(b: bool) -> &'static str {
 
 impl MpvLink {
     pub fn start(mpv: Arc<Mutex<Mpv>>) -> Self {
+        Self::start_with(mpv, false)
+    }
+
+    /// For the seek-bar thumbnails' own mpv: its snapshot has only the position,
+    /// length and picture size (all the thumbnails read), and it isn't listened
+    /// to for PLAYBACK_RESTARTS / RESTART, which are the main player's
+    pub fn start_lite(mpv: Arc<Mutex<Mpv>>) -> Self {
+        Self::start_with(mpv, true)
+    }
+
+    fn start_with(mpv: Arc<Mutex<Mpv>>, lite: bool) -> Self {
         // mpv's events, on a thread of their own (only one thing is listened
         // for: a file's first picture being ready, see PLAYBACK_RESTARTS and
         // RESTART). mpv
         // takes calls from any thread, so this waits without holding the lock.
-        if let Ok(guard) = mpv.lock() {
+        if let Some(guard) = (!lite).then(|| mpv.lock().ok()).flatten() {
             // (mpv lives as long as the player: it's never dropped, the process
             // just ends)
             let events: &'static Mpv = unsafe { std::mem::transmute::<&Mpv, &'static Mpv>(&*guard) };
@@ -157,13 +168,13 @@ impl MpvLink {
             });
         }
         let (tx, rx) = mpsc::channel();
-        let state = Arc::new(Mutex::new(Snapshot::default()));
+        let state = Arc::new(Mutex::new(Arc::new(Snapshot::default())));
         let want_info = Arc::new(AtomicBool::new(false));
         let want_devices = Arc::new(AtomicBool::new(false));
         let (st, wi, wd) = (state.clone(), want_info.clone(), want_devices.clone());
         std::thread::Builder::new()
             .name("mpv-link".into())
-            .spawn(move || run(mpv, rx, st, wi, wd))
+            .spawn(move || run(mpv, rx, st, wi, wd, lite))
             .expect("could not start the mpv worker thread");
         Self { tx, state, want_info, want_devices }
     }
@@ -202,8 +213,9 @@ impl MpvLink {
         let _ = self.tx.send(Job::AudioDevice(name.to_owned()));
     }
 
-    /// The most recent state. Never waits for mpv.
-    pub fn snapshot(&self) -> Snapshot {
+    /// The most recent state. Never waits for mpv. (Shared, not copied: it's
+    /// read every frame and changes ten times a second.)
+    pub fn snapshot(&self) -> Arc<Snapshot> {
         self.state.lock().map(|s| s.clone()).unwrap_or_default()
     }
 }
@@ -212,7 +224,7 @@ impl MpvLink {
 /// (height / shrink ratio) into mpv's shaders, forcing a recompile per new size.
 const RESIZE_SETTINGS: [(&str, &str); 2] = [("dither-depth", "no"), ("correct-downscaling", "no")];
 
-fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Snapshot>>, want_info: Arc<AtomicBool>, want_devices: Arc<AtomicBool>) {
+fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Arc<Snapshot>>>, want_info: Arc<AtomicBool>, want_devices: Arc<AtomicBool>, lite: bool) {
     let mut resize_saved: Option<Vec<(String, String)>> = None;
     let mut dev = DeviceState::default();
     // Chapters are re-read only when the file or the chapter count changes
@@ -328,6 +340,23 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Snapshot>
             }
         }
 
+        // (the thumbnails' mpv: only what they read, not some 30 properties a tick)
+        if lite {
+            let s = Snapshot {
+                valid: true,
+                taken: Some(Instant::now()),
+                time_pos: m.get_property::<f64>("time-pos").unwrap_or(0.0),
+                duration: m.get_property::<f64>("duration").unwrap_or(0.0),
+                dwidth: m.get_property::<i64>("dwidth").unwrap_or(0),
+                dheight: m.get_property::<i64>("dheight").unwrap_or(0),
+                ..Snapshot::default()
+            };
+            drop(m);
+            if let Ok(mut st) = state.lock() {
+                *st = Arc::new(s);
+            }
+            continue;
+        }
         let mut s = Snapshot {
             valid: true,
             taken: Some(Instant::now()),
@@ -349,7 +378,7 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Snapshot>
                 .or_else(|| m.get_property::<f64>("estimated-vf-fps").ok())
                 .unwrap_or(0.0),
             chapters: chapters.clone(),
-            info: Vec::new(),
+            info: Arc::default(),
             path: String::new(),
             idle: m.get_property::<bool>("idle-active").unwrap_or(false),
             media_title: m.get_property::<String>("media-title").unwrap_or_default(),
@@ -367,9 +396,9 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Snapshot>
             album: m.get_property::<String>("metadata/by-key/album").unwrap_or_default(),
             // (MP3s and most others call it "date" ("2010" or "2010-03-07"), some
             // FLACs "year"; the first four-digit year in it)
-            year: ["date", "year", "originaldate"]
+            year: ["metadata/by-key/date", "metadata/by-key/year", "metadata/by-key/originaldate"]
                 .iter()
-                .find_map(|k| m.get_property::<String>(&format!("metadata/by-key/{k}")).ok().and_then(|d| year_in(&d)))
+                .find_map(|k| m.get_property::<String>(k).ok().and_then(|d| year_in(&d)))
                 .unwrap_or_default(),
             audio_codec: m.get_property::<String>("audio-codec-name").unwrap_or_default(),
             audio_rate: m.get_property::<i64>("audio-params/samplerate").unwrap_or(0),
@@ -384,12 +413,12 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Snapshot>
         if (showing || !dev.preferred.is_empty()) && dev.read_at.is_none_or(|t| t.elapsed() >= every) {
             dev.check(&m, true);
         }
-        dev.keep_audio_track(&m);
-        s.audio_devices = dev.list.clone();
         let key = (
             m.get_property::<String>("path").unwrap_or_default(),
             m.get_property::<i64>("chapter-list/count").unwrap_or(0),
         );
+        dev.keep_audio_track(&m, &key.0);
+        s.audio_devices = dev.list.clone();
         let path = key.0.clone();
         s.path = path.clone();
         if key != chapter_key {
@@ -463,18 +492,19 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Snapshot>
         }
         s.link_info = link_info.clone();
         if want_info.load(Ordering::Relaxed) {
-            s.info = read_info(&m);
+            let mut info = read_info(&m);
             if let Some(li) = link_info.as_ref().filter(|li| li.url == s.path && !li.rows.is_empty()) {
-                s.info.push(InfoRow::Section("Online"));
+                info.push(InfoRow::Section("Online"));
                 for (label, value) in &li.rows {
-                    s.info.push(InfoRow::Item(label, value.clone()));
+                    info.push(InfoRow::Item(label, value.clone()));
                 }
             }
+            s.info = Arc::new(info);
         }
         drop(m);
 
         if let Ok(mut st) = state.lock() {
-            *st = s;
+            *st = Arc::new(s);
         }
     }
 }
@@ -736,11 +766,13 @@ impl DeviceState {
     /// A device that goes away while it plays makes mpv drop the sound track
     /// (it can't open the device again). Once switched to the Windows default,
     /// the track is selected again.
-    fn keep_audio_track(&mut self, m: &Mpv) {
-        let path = m.get_property::<String>("path").unwrap_or_default();
+    fn keep_audio_track(&mut self, m: &Mpv, path: &str) {
         match m.get_property::<i64>("current-tracks/audio/id") {
             Ok(id) => {
-                self.track = Some((path, id));
+                // (copied only when it changes, not every tick)
+                if self.track.as_ref().is_none_or(|(p, i)| p != path || *i != id) {
+                    self.track = Some((path.to_owned(), id));
+                }
                 self.lost = false;
             }
             Err(_) => {

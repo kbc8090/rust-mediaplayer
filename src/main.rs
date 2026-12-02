@@ -35,22 +35,11 @@ unsafe extern "system" {
     fn GetProcAddress(hModule: *mut std::ffi::c_void, lpProcName: *const std::os::raw::c_char) -> *mut std::ffi::c_void;
 }
 
-#[link(name = "advapi32")]
-unsafe extern "system" {
-    fn RegGetValueW(
-        hkey: isize,
-        sub_key: *const u16,
-        value: *const u16,
-        flags: u32,
-        value_type: *mut u32,
-        data: *mut std::ffi::c_void,
-        data_len: *mut u32,
-    ) -> i32;
-}
+// (Windows calls the player shares with taskbar.rs, declared there)
+use taskbar::{wide, GetCurrentProcess, GetSystemMetrics, IsZoomed, RegGetValueW, ShowWindow};
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn GetCurrentProcess() -> isize;
     fn TerminateProcess(process: isize, exit_code: u32) -> i32;
     fn K32GetProcessMemoryInfo(process: isize, counters: *mut MemCounters, size: u32) -> i32;
     fn GetProcessTimes(process: isize, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
@@ -60,11 +49,8 @@ unsafe extern "system" {
 
 #[link(name = "user32")]
 unsafe extern "system" {
-    fn GetSystemMetrics(index: i32) -> i32;
     fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, kind: u32) -> i32;
-    fn IsZoomed(hwnd: isize) -> i32;
     fn IsWindowVisible(hwnd: isize) -> i32;
-    fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
 }
 
 thread_local! {
@@ -94,6 +80,14 @@ struct VideoTarget {
     tex: glow::NativeTexture,
     w: i32,
     h: i32,
+}
+
+impl VideoTarget {
+    /// Give its graphics memory back
+    unsafe fn free(&self, gl: &glow::Context) {
+        gl.delete_framebuffer(self.fbo);
+        gl.delete_texture(self.tex);
+    }
 }
 
 /// Show the video in the window's (x, y, w, h) pixels.
@@ -130,8 +124,7 @@ unsafe fn paint_video(gl: &glow::Context, rc: &mut RenderContext<'static>, x: i3
         let fits = t.as_ref().is_some_and(|v| v.w >= w && v.h >= h && v.w <= w + 512 && v.h <= h + 512);
         if !fits {
             if let Some(old) = t.take() {
-                gl.delete_framebuffer(old.fbo);
-                gl.delete_texture(old.tex);
+                old.free(gl);
             }
             if let Some(v) = make_target(gl, (w + 255) / 256 * 256, (h + 255) / 256 * 256) {
                 *t = Some(v);
@@ -177,8 +170,7 @@ unsafe fn paint_video(gl: &glow::Context, rc: &mut RenderContext<'static>, x: i3
         // (the picture's texture is done with: its memory back)
         PIC_TARGET.with(|p| {
             if let Some(old) = p.borrow_mut().take() {
-                gl.delete_framebuffer(old.t.fbo);
-                gl.delete_texture(old.t.tex);
+                old.t.free(gl);
             }
         });
         if VIDEO_STALE.with(|s| s.get()) {
@@ -254,8 +246,7 @@ unsafe fn paint_picture(gl: &glow::Context, rc: &mut RenderContext<'static>, are
         });
         if !fits {
             if let Some(old) = pt.take() {
-                gl.delete_framebuffer(old.t.fbo);
-                gl.delete_texture(old.t.tex);
+                old.t.free(gl);
             }
             *pt = Some(PicTarget { t: make_target(gl, cw.max(tw), ch.max(th))?, drawn: (0, 0), scale: 0.0, size: (0.0, 0.0), shown: None });
         }
@@ -464,8 +455,7 @@ unsafe fn grab_for_wallpaper(gl: &glow::Context, rc: &mut RenderContext<'static>
         let mut buf = vec![0u8; w as usize * h as usize * 4];
         gl.read_pixels(0, 0, w, h, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut buf)));
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-        gl.delete_framebuffer(t.fbo);
-        gl.delete_texture(t.tex);
+        t.free(gl);
         // top row first
         let row = w as usize * 4;
         let mut top_down = Vec::with_capacity(buf.len());
@@ -670,6 +660,15 @@ struct Holding {
     strict: bool,
 }
 
+impl Holding {
+    /// From now, until playback has (re)started more than `restarts` times (now's
+    /// count if None)
+    fn new(restarts: Option<u64>, strict: bool) -> Self {
+        let restarts = restarts.unwrap_or_else(|| mpv_link::PLAYBACK_RESTARTS.load(std::sync::atomic::Ordering::Relaxed));
+        Holding { since: std::time::Instant::now(), restarts, ready: None, strict }
+    }
+}
+
 /// The next / previous picture being opened ahead, while the button for it is
 /// held down (see step_press): which file, which way, which button, and how many
 /// times playback had (re)started then
@@ -717,7 +716,7 @@ struct FluentMediaPlayer {
     /// mpv sits on the last frame of a finished video
     eof: bool,
     /// Decoder / video lines from the mpv thread for the info overlay
-    mpv_info: Vec<InfoRow>,
+    mpv_info: Arc<Vec<InfoRow>>,
     render_ctx_initialized: bool,
     current_file: String,
     is_playing: bool,
@@ -738,6 +737,9 @@ struct FluentMediaPlayer {
     /// they're dropped); then the short animation after the drop (and when it
     /// started)
     pub(crate) drop_seen: Option<controls::DropPreview>,
+    /// What the files being dragged over the window were worked out to be, kept
+    /// while the same files are dragged (a folder is looked through on disk)
+    pub(crate) drop_cache: Option<(Vec<String>, Option<controls::DropPreview>)>,
     pub(crate) drop_anim: Option<(controls::DropPreview, std::time::Instant)>,
     /// The drag along the seek bar has seeked to keyframes only (an exact seek
     /// follows when it ends)
@@ -812,10 +814,9 @@ struct FluentMediaPlayer {
     /// Window size last frame, and the end of the current live-resize (if any)
     last_size: egui::Vec2,
     resize_until: Option<std::time::Instant>,
-    /// mpv settings saved while the live-resize ones are in use
     /// The live-resize settings are switched on
     resize_mode: bool,
-    /// Live-resize statistics: frames, summed / worst frame interval, worst mpv render (ms)
+    /// When the last frame was drawn (for ui_fps)
     last_frame: std::time::Instant,
     /// Window redraws per second (smoothed), for the info overlay
     ui_fps: f32,
@@ -827,7 +828,7 @@ struct FluentMediaPlayer {
     hwnd: isize,
     taskbar: Option<taskbar::Taskbar>,
     taskbar_tried: bool,
-    /// Volume / mute: last seen, last written, and when they last changed
+    /// The settings: last seen, last written, and when they last changed
     settings_last: Settings,
     settings_saved: Settings,
     settings_changed: std::time::Instant,
@@ -921,7 +922,7 @@ struct FluentMediaPlayer {
     autoplay: bool,
     /// mpv's end-of-file flag last frame (to notice the moment a video ends)
     snap_eof: bool,
-    /// The top-left menu is open, and where its button is
+    /// The top-left menu is open (where its button is: menu_anchor)
     main_menu: bool,
     /// The keyboard shortcuts panel is open
     show_keys: bool,
@@ -978,6 +979,9 @@ struct FluentMediaPlayer {
     pic_since: std::time::Instant,
     /// A picture's file size in bytes (a file on disk only), for the top bar
     pic_bytes: Option<u64>,
+    /// Whether the sound filters last sent include Normalize volume (it's left
+    /// out for songs, see normalize_now)
+    af_normalize: bool,
     /// Being dragged around (zoomed in past the window)
     pic_drag: bool,
     /// Gliding to a new zoom
@@ -1063,9 +1067,7 @@ trait Activated {
 
 impl Activated for egui::Response {
     fn activated(&self) -> bool {
-        self.clicked()
-            || (self.drag_stopped()
-                && self.ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| self.rect.contains(p)))
+        adjust::activated(self)
     }
 }
 
@@ -1214,7 +1216,7 @@ impl FluentMediaPlayer {
             hold_until: std::time::Instant::now(),
             seek_target: None,
             eof: false,
-            mpv_info: Vec::new(),
+            mpv_info: Arc::default(),
             render_ctx_initialized: false,
             current_file: String::new(),
             is_playing: false,
@@ -1230,6 +1232,7 @@ impl FluentMediaPlayer {
             drag_frac: None,
             start_at: None,
             drop_seen: None,
+            drop_cache: None,
             drop_anim: None,
             drag_rough: false,
             last_mouse_move: std::time::Instant::now(),
@@ -1248,7 +1251,7 @@ impl FluentMediaPlayer {
             play_order: Vec::new(),
             video_shown: false,
             scroll_accum: 0.0,
-            accent: system_accent(),
+            accent: system_accent(border_accent()),
             border_color: border_accent(),
             accent_checked: std::time::Instant::now(),
             volume_osd: None,
@@ -1357,6 +1360,7 @@ impl FluentMediaPlayer {
             heif: None,
             pic_since: std::time::Instant::now(),
             pic_bytes: None,
+            af_normalize: false,
             pic_drag: false,
             pic_glide: None,
             pic_opening: false,
@@ -1434,7 +1438,7 @@ impl FluentMediaPlayer {
     /// previous / next go through its entries; otherwise through the files of the
     /// same kind (videos / music / pictures) in the file's folder.
     fn open_file(&mut self, path: &str) {
-        self.window_for(if is_url(path) { Some(MediaKind::Video) } else { media_kind(path) });
+        self.window_for(opened_kind(path));
         self.zip_folder = false;
         if is_url(path) {
             self.open_url(path);
@@ -1581,7 +1585,7 @@ impl FluentMediaPlayer {
     /// The same, from its entry `at`
     fn start_playlist_at(&mut self, name: PathBuf, entries: Vec<PlaylistEntry>, selected: bool, at: usize) {
         let Some(first) = entries.get(at).map(|e| e.path.to_string_lossy().into_owned()) else { return };
-        self.window_for(if is_url(&first) { Some(MediaKind::Video) } else { media_kind(&first) });
+        self.window_for(opened_kind(&first));
         self.playlist = Some(name);
         self.playlist_selected = selected;
         self.playlist_shuffle = false;
@@ -1626,7 +1630,7 @@ impl FluentMediaPlayer {
                     return; // (another playlist was opened)
                 }
                 // (links, and files inside an archive: mpv reads them, not this)
-                if is_url(p) || is_archive_entry(p) {
+                if !on_disk(p) {
                     continue;
                 }
                 let visualizer::SongInfo { title, secs, .. } = visualizer::song_info(p);
@@ -1674,10 +1678,7 @@ impl FluentMediaPlayer {
         // (opened ahead already, while its button was held: mpv has it, or is on it)
         let preloaded = self.preload.take().filter(|p| p.path == path);
         if self.is_picture() && (self.hold.is_none() || preloaded.is_some()) {
-            let restarts = preloaded
-                .as_ref()
-                .map_or_else(|| mpv_link::PLAYBACK_RESTARTS.load(std::sync::atomic::Ordering::Relaxed), |p| p.restarts);
-            self.hold = Some(Holding { since: std::time::Instant::now(), restarts, ready: None, strict: false });
+            self.hold = Some(Holding::new(preloaded.as_ref().map(|p| p.restarts), false));
         }
         self.current_file = path.to_owned();
         self.has_file = true;
@@ -1693,15 +1694,11 @@ impl FluentMediaPlayer {
         self.pic_since = std::time::Instant::now();
         // (a picture on disk: its file size, once, for the top bar. Not inside an
         // archive, nor online.)
-        self.pic_bytes = (media_kind(path) == Some(MediaKind::Image) && !is_url(path) && !is_archive_entry(path))
+        self.pic_bytes = (media_kind(path) == Some(MediaKind::Image) && on_disk(path))
             .then(|| std::fs::metadata(path).ok().map(|m| m.len()))
             .flatten();
         self.pic_drag = false;
-        self.pic_glide = None;
-        self.pic_zoom = 0.0;
-        self.pic_pan = (0.0, 0.0);
-        self.pic_opening = true;
-        self.pic_opening_zoom = f64::NAN;
+        self.reset_picture_view();
         if self.rotation != 0 || self.mirror {
             self.rotation = 0;
             self.mirror = false;
@@ -1714,13 +1711,7 @@ impl FluentMediaPlayer {
         // for the previous one
         self.link.set("sid", "no");
         self.link.set("loop-file", if self.wants_loop() { "inf" } else { "no" });
-        // Denoise starts off for every file, until its size is known (see update);
-        // a picture that may be see-through is laid onto grey (see needs_flatten).
-        // Both before it's opened: its first drawing is already right.
-        self.denoise_ok = false;
-        self.flatten = needs_flatten(path);
-        self.heif = heif_grid_turn(path).map(|t| (path.to_owned(), t));
-        self.apply_vf();
+        self.prepare_filters(path);
         // Read-ahead. A file on disk is read in an instant, so mpv keeps only a few
         // seconds of it (little memory). A link gets mpv's network cache: it reads
         // well ahead and pauses to catch up if the connection stalls. (Without it a
@@ -1769,7 +1760,7 @@ impl FluentMediaPlayer {
         self.heatmap = None;
         self.live = false;
         self.video_kind = VideoKind::Unknown;
-        if media_kind(path) == Some(MediaKind::Music) && !is_url(path) && !is_archive_entry(path) {
+        if media_kind(path) == Some(MediaKind::Music) && on_disk(path) {
             let (slot, p, ctx) = (self.song_info.clone(), path.to_owned(), self.egui_ctx.clone());
             let _ = std::thread::Builder::new().name("song info".into()).spawn(move || {
                 let info = visualizer::song_info(&p);
@@ -1861,7 +1852,7 @@ impl FluentMediaPlayer {
     fn set_sort(&mut self, by: SortBy, desc: bool) {
         self.sort_by = by;
         self.sort_desc = desc;
-        if self.playlist.is_none() && self.has_file && !self.zip_folder && !is_url(&self.current_file) && !is_archive_entry(&self.current_file) {
+        if self.playlist.is_none() && self.has_file && !self.zip_folder && on_disk(&self.current_file) {
             let current = self.current_file.clone();
             self.start_folder_scan(&current);
         }
@@ -1953,6 +1944,7 @@ impl FluentMediaPlayer {
             }
             // (kept in step so a later rebuild has the same values)
             self.last_af = a.af_chain(self.normalize_now(), true);
+            self.af_normalize = self.normalize_now();
         } else {
             self.apply_af(false);
         }
@@ -1962,13 +1954,7 @@ impl FluentMediaPlayer {
     fn apply_vf(&mut self) {
         let turn = self.heif.as_ref().map_or(0, |(_, t)| t + self.rotation as i64);
         let chain = self.adjust.vf_chain(self.mirror, self.denoise_ok, self.flatten, turn);
-        if chain != self.last_vf {
-            match &chain {
-                Some(c) => self.link.command("vf", &["set", c]),
-                None => self.link.command("vf", &["clr", ""]),
-            }
-            self.last_vf = chain;
-        }
+        send_chain(&self.link, "vf", chain, &mut self.last_vf, false);
     }
 
     /// Color temperature, Vibrance and Sharpen: an mpv user shader on the GPU.
@@ -2012,14 +1998,9 @@ impl FluentMediaPlayer {
 
     /// Sound filters (equalizer, night mode, normalizer, …) as one filter chain
     fn apply_af(&mut self, force: bool) {
-        let chain = self.adjust.af_chain(self.normalize_now(), true);
-        if force || chain != self.last_af {
-            match &chain {
-                Some(c) => self.link.command("af", &["set", c]),
-                None => self.link.command("af", &["clr", ""]),
-            }
-            self.last_af = chain;
-        }
+        self.af_normalize = self.normalize_now();
+        let chain = self.adjust.af_chain(self.af_normalize, true);
+        send_chain(&self.link, "af", chain, &mut self.last_af, force);
     }
 
     /// Smooth motion: show frames in step with the monitor's refresh, blending
@@ -2056,11 +2037,7 @@ impl FluentMediaPlayer {
             // Back to the view it opened at (its own size if that's smaller than
             // fitting the window, else fitting), worked out once mpv has the turned
             // picture's size (see opening_view)
-            self.pic_glide = None;
-            self.pic_zoom = 0.0;
-            self.pic_pan = (0.0, 0.0);
-            self.pic_opening = true;
-            self.pic_opening_zoom = f64::NAN;
+            self.reset_picture_view();
         }
         self.apply_view();
     }
@@ -2086,6 +2063,16 @@ impl FluentMediaPlayer {
         self.heif.as_ref().filter(|(p, _)| p == path).map_or(0, |(_, t)| *t)
     }
 
+    /// Back to the view a picture opens at: no zoom or pan, and its opening view
+    /// (fitted, or its own size if smaller) worked out again (see opening_view)
+    fn reset_picture_view(&mut self) {
+        self.pic_glide = None;
+        self.pic_zoom = 0.0;
+        self.pic_pan = (0.0, 0.0);
+        self.pic_opening = true;
+        self.pic_opening_zoom = f64::NAN;
+    }
+
     /// The picture's size as shown, turned by the file's own rotation and by R
     pub(crate) fn picture_size(&self) -> Option<(f64, f64)> {
         let (w, h) = self.pic_size;
@@ -2109,12 +2096,12 @@ impl FluentMediaPlayer {
         Some((ww / w).min(wh / h)).filter(|s| *s > 0.0)
     }
 
-    /// The zoom in percent of the picture's own size ("62%"), once its size is known
     /// A picture's file size, for the top bar (see pic_bytes)
     pub(crate) fn picture_bytes(&self) -> Option<u64> {
         self.pic_bytes
     }
 
+    /// The zoom in percent of the picture's own size ("62%"), once its size is known
     pub(crate) fn picture_percent(&self) -> Option<f64> {
         Some(self.fit_scale()? * self.pic_zoom.exp2() * 100.0)
     }
@@ -2135,15 +2122,15 @@ impl FluentMediaPlayer {
         Some(Rect::from_center_size(c, vec2(sw as f32, sh as f32)))
     }
 
-    /// How the picture shows this frame (see PicFrame): the one just left while
-    /// the next file opens; this one from its own texture once mpv has it showing
-    /// and its size is known; until then as mpv draws it
     /// mpv has said this file is showing (see mpv_link::RESTART)
     fn restarted_here(&self) -> bool {
         mpv_link::RESTART.lock().unwrap_or_else(|e| e.into_inner()).0 == self.current_file
     }
 
-    /// (`area`: where the video goes)
+    /// How the picture shows this frame (see PicFrame): the one just left while
+    /// the next file opens; this one from its own texture once mpv has it showing
+    /// and its size is known; until then as mpv draws it (`area`: where the video
+    /// goes)
     fn pic_frame(&self, area: Rect) -> PicFrame {
         if self.hold.is_some() || self.preload.is_some() {
             return PicFrame::Keep;
@@ -2422,14 +2409,14 @@ impl FluentMediaPlayer {
             // The picture as it was stays up until mpv has drawn it turned or
             // mirrored and said its new size (it starts "playing" it again): else
             // for a moment the new picture was drawn in the old one's shape
-            let restarts = mpv_link::PLAYBACK_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
-            self.hold = Some(Holding { since: std::time::Instant::now(), restarts, ready: None, strict: true });
+            self.hold = Some(Holding::new(None, true));
             // A JPEG shows only its first frame (see picture_options), and mpv turns
             // or mirrors a picture by decoding it again, which that rules out: it's
             // opened again instead
             let path = self.current_file.clone();
-            if picture_options(&path).contains("frames=1") {
-                self.link.command("loadfile", &[&path, "replace", "-1", picture_options(&path)]);
+            let options = picture_options(&path);
+            if options.contains("frames=1") {
+                self.link.command("loadfile", &[&path, "replace", "-1", options]);
             }
         }
     }
@@ -2508,7 +2495,6 @@ impl FluentMediaPlayer {
         }
     }
 
-    /// Remember the window geometry, then end the process at once
     /// The playlist panel and the "Up next" card
     fn draw_playlist(&mut self, ctx: &egui::Context) {
         // Titles / lengths found since the last frame
@@ -2728,6 +2714,8 @@ impl FluentMediaPlayer {
         visualizer::song_format(&self.current_file, &self.song_codec, u32::try_from(self.song_rate).ok(), info.as_ref(), self.song_kbps_live)
     }
 
+    /// Save what's unsaved (window, settings, Picture & Sound), then end the
+    /// process at once
     fn quit(&mut self) -> ! {
         if self.win_state != self.win_saved {
             save_window_state(self.win_kind, &self.win_state);
@@ -2827,7 +2815,7 @@ impl FluentMediaPlayer {
     /// focal length, and whether where it was taken is saved in it
     fn picture_info(&mut self) -> Vec<InfoRow> {
         let path = self.current_file.clone();
-        let local = !is_url(&path) && !is_archive_entry(&path);
+        let local = on_disk(&path);
         // (the photo's details: read once per picture, on another thread)
         if self.photo_asked != path {
             self.photo_asked = path.clone();
@@ -2857,7 +2845,8 @@ impl FluentMediaPlayer {
         if let Some((w, h)) = self.picture_size() {
             rows.push(InfoRow::Item("Size", format!("{w:.0} \u{d7} {h:.0}  \u{b7}  {:.1} MP", w * h / 1e6)));
         }
-        if let Some(len) = local.then(|| std::fs::metadata(&path).ok()).flatten().map(|m| m.len()) {
+        // (read once when it was opened: not from the disk every frame)
+        if let Some(len) = self.pic_bytes {
             rows.push(InfoRow::Item("File size", file_size_text(len)));
         }
         let details = self.photo.lock().ok().and_then(|s| s.as_ref().filter(|(p, _)| *p == path).and_then(|(_, d)| d.clone()));
@@ -2878,7 +2867,7 @@ impl FluentMediaPlayer {
     /// The picture can be made the wallpaper: a file here (not a link, or a
     /// file inside an archive)
     pub(crate) fn can_set_wallpaper(&self) -> bool {
-        self.is_picture() && !is_url(&self.current_file) && !is_archive_entry(&self.current_file)
+        self.is_picture() && on_disk(&self.current_file)
     }
 
     fn set_mute(&mut self, mute: bool) {
@@ -2989,11 +2978,8 @@ impl FluentMediaPlayer {
         }
         let restarts = mpv_link::PLAYBACK_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
         // (its filters as it will have them, see load_entry)
-        self.denoise_ok = false;
-        self.flatten = needs_flatten(&path);
-        self.heif = heif_grid_turn(&path).map(|t| (path.clone(), t));
-        self.apply_vf();
-        self.link.command("loadfile", &[&path, "replace", "-1", picture_options(&path)]);
+        self.prepare_filters(&path);
+        self.load_picture(&path);
         self.preload = Some(Preload { path, delta, source, restarts });
         // (this frame too: the picture was already set to be drawn from mpv)
         PIC_FRAME.with(|p| p.set(PicFrame::Keep));
@@ -3020,14 +3006,26 @@ impl FluentMediaPlayer {
         if self.preload.take().is_none() {
             return;
         }
-        let restarts = mpv_link::PLAYBACK_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
-        self.hold = Some(Holding { since: std::time::Instant::now(), restarts, ready: None, strict: true });
+        self.hold = Some(Holding::new(None, true));
         let path = self.current_file.clone();
+        self.prepare_filters(&path);
+        self.load_picture(&path);
+    }
+
+    /// The video filters as the file at `path` will have them, set before it's
+    /// opened so its first drawing is already right: denoise off until its size is
+    /// known (see update), a picture that may be see-through laid onto grey (see
+    /// needs_flatten), a HEIC / AVIF grid photo turned (see heif_grid_turn)
+    fn prepare_filters(&mut self, path: &str) {
         self.denoise_ok = false;
-        self.flatten = needs_flatten(&path);
-        self.heif = heif_grid_turn(&path).map(|t| (path.clone(), t));
+        self.flatten = needs_flatten(path);
+        self.heif = heif_grid_turn(path).map(|t| (path.to_owned(), t));
         self.apply_vf();
-        self.link.command("loadfile", &[&path, "replace", "-1", picture_options(&path)]);
+    }
+
+    /// Open the picture at `path` in mpv, in place of what it has
+    fn load_picture(&self, path: &str) {
+        self.link.command("loadfile", &[path, "replace", "-1", picture_options(path)]);
     }
 
     /// Skip with the keys / taskbar buttons, and show "+5 sec" (adding up quick repeats
@@ -3114,8 +3112,7 @@ impl FluentMediaPlayer {
                             let mut s = s.borrow_mut();
                             if s.as_ref().is_none_or(|sp| sp.t.w != w || sp.t.h != h) {
                                 if let Some(old) = s.take() {
-                                    gl.delete_framebuffer(old.t.fbo);
-                                    gl.delete_texture(old.t.tex);
+                                    old.t.free(gl);
                                 }
                                 let Some(t) = make_target(gl, w, h) else { return };
                                 *s = Some(SplashPicture { t, key: (0, 0, Color32::TRANSPARENT) });
@@ -3308,16 +3305,20 @@ impl FluentMediaPlayer {
         // the size and the file together, never another picture's size for a
         // moment as the regular readings can have it
         if self.is_picture() {
-            let r = mpv_link::RESTART.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if r.0 == self.current_file && r.1 > 0 && r.2 > 0 {
+            // (compared under the lock, so the path isn't copied every frame)
+            let (here, w, h, turn) = {
+                let r = mpv_link::RESTART.lock().unwrap_or_else(|e| e.into_inner());
+                (r.0 == self.current_file, r.1, r.2, r.3)
+            };
+            if here && w > 0 && h > 0 {
                 // (a grid photo whose turn mpv now does itself, should a newer mpv
                 // learn to: not turned a second time here)
-                if r.3 != 0 && self.heif.as_ref().is_some_and(|(p, t)| *p == r.0 && *t != 0) {
-                    self.heif = Some((r.0.clone(), 0));
+                if turn != 0 && self.heif.as_ref().is_some_and(|(p, t)| *p == self.current_file && *t != 0) {
+                    self.heif = Some((self.current_file.clone(), 0));
                     self.apply_vf();
                 }
-                self.pic_size = (r.1 as f64, r.2 as f64);
-                self.pic_turn = r.3 + self.heif_turn_of(&r.0);
+                self.pic_size = (w as f64, h as f64);
+                self.pic_turn = turn + self.heif_turn_of(&self.current_file);
             }
         }
         if let Some(mut h) = self.hold {
@@ -3350,7 +3351,7 @@ impl FluentMediaPlayer {
                     .filter_map(|i| self.folder_files.get(i).cloned())
                     .filter(|p| {
                         let s = p.to_string_lossy();
-                        !is_url(&s) && !is_archive_entry(&s)
+                        on_disk(&s)
                     })
                     .collect();
                 // (each picture's read-ahead stops as soon as there's a newer one:
@@ -3486,8 +3487,10 @@ impl FluentMediaPlayer {
             }
             self.update_smooth();
             // (a song after a video or the other way round: Normalize volume
-            // off or back on; nothing is sent while the chain stays the same)
-            self.apply_af(false);
+            // off or back on. Only then: the chain isn't rebuilt every frame.)
+            if self.normalize_now() != self.af_normalize {
+                self.apply_af(false);
+            }
             // Denoise only up to 1080p, counted in pixels (so a 1080x1920 phone
             // video counts too); larger videos play without it. (Sizes still
             // from the previous file, just after switching, don't count.)
@@ -3559,8 +3562,8 @@ impl FluentMediaPlayer {
             } else if self.is_playing {
                 self.time_pos += dt * self.speed;
             }
-            self.mpv_info = snap.info;
-            self.chapters = snap.chapters;
+            self.mpv_info = snap.info.clone();
+            self.chapters = snap.chapters.clone();
             // A video just ended: go on to the next one in the folder if wanted
             // (a playlist always plays on)
             let play_on = self.autoplay || self.playlist.is_some();
@@ -3732,8 +3735,9 @@ impl FluentMediaPlayer {
 
         // Follow the Windows accent colour (changes with wallpaper / Settings)
         if self.accent_checked.elapsed() > std::time::Duration::from_secs(2) {
-            self.accent = system_accent();
+            // (the registry read once for both)
             self.border_color = border_accent();
+            self.accent = system_accent(self.border_color);
             self.accent_borders = accent_borders_on();
             self.accent_checked = std::time::Instant::now();
         }
@@ -4703,22 +4707,30 @@ fn hit_edge(p: Pos2, screen: Rect) -> Option<(egui::viewport::ResizeDirection, e
     None
 }
 
-// ── Windows accent colour ─────────────────────────────────────────────────────
+/// Send mpv a filter chain ("vf" or "af") if it differs from the `last` one sent
+/// (or `force`), and remember it
+fn send_chain(link: &MpvLink, which: &str, chain: Option<String>, last: &mut Option<String>, force: bool) {
+    if force || chain != *last {
+        match &chain {
+            Some(c) => link.command(which, &["set", c]),
+            None => link.command(which, &["clr", ""]),
+        }
+        *last = chain;
+    }
+}
+
 /// The JPEG a converted wallpaper is saved as. In the settings folder: Windows
 /// keeps going back to the file (e.g. when the screen size changes), so not
 /// somewhere temporary. Two names used in turn, so Windows never sees the file
 /// it's showing change under the same name; the other is deleted once set.
 fn wallpaper_path() -> Option<PathBuf> {
-    let dir = settings_path()?.parent()?.to_path_buf();
+    let dir = settings_dir()?;
     let _ = std::fs::create_dir_all(&dir);
     let first = dir.join("wallpaper-1.jpg");
     Some(if first.is_file() { dir.join("wallpaper-2.jpg") } else { first })
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
+// ── Windows accent colour ─────────────────────────────────────────────────────
 /// Where Segoe Fluent Icons may be: the registry's font lists (all users', then
 /// this user's: any entry named "Segoe Fluent Icons…", as installing it by hand
 /// names it "Segoe Fluent Icons Regular (TrueType)", in a file of its own name),
@@ -4822,8 +4834,8 @@ fn reg_dword(sub_key: &str, value: &str) -> Option<u32> {
 /// items): halfway between Windows' calm title-bar accent (the window border's
 /// colour) and a fully vivid version of it, so it stands out on the dark control
 /// bar without glaring.
-fn system_accent() -> Color32 {
-    let c = border_accent();
+fn system_accent(border: Color32) -> Color32 {
+    let c = border;
     let (h, s, v) = rgb_to_hsv(c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0);
     // The vivid end: more saturated, near full brightness (genuinely grey accents stay grey)
     let s_vivid = if s < 0.12 { s } else { (s * 1.25).clamp(0.65, 1.0) };

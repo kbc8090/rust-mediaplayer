@@ -272,7 +272,7 @@ pub(crate) fn has_ext(path: &str, exts: &[&str]) -> bool {
 /// Adjust::vf_chain), like mirroring.
 pub(crate) fn heif_grid_turn(path: &str) -> Option<i64> {
     use std::io::{Read, Seek, SeekFrom};
-    if !has_ext(path, &["heic", "heif", "hif", "avif"]) || is_url(path) || is_archive_entry(path) {
+    if !has_ext(path, &["heic", "heif", "hif", "avif"]) || !on_disk(path) {
         return None;
     }
     let mut f = std::fs::File::open(path).ok()?;
@@ -412,7 +412,7 @@ fn heif_meta_grid_turn(meta: &[u8]) -> Option<i64> {
 pub(crate) fn may_have_alpha(path: &str) -> bool {
     use std::io::Read;
     let png = has_ext(path, &["png"]);
-    if !(png || has_ext(path, &["webp"])) || is_url(path) || is_archive_entry(path) {
+    if !(png || has_ext(path, &["webp"])) || !on_disk(path) {
         return true;
     }
     let Ok(file) = std::fs::File::open(path) else { return true };
@@ -488,6 +488,17 @@ pub(crate) const ARCHIVE_EXTS: &[&str] = &["zip", "rar", "7z"];
 
 pub(crate) fn is_archive_file(path: &str) -> bool {
     has_ext(path, ARCHIVE_EXTS) && !is_archive_entry(path)
+}
+
+/// A file on this PC's disks: not online, nor inside an archive
+pub(crate) fn on_disk(path: &str) -> bool {
+    !is_url(path) && !is_archive_entry(path)
+}
+
+/// The kind a file counts as when opened, for which window placement it gets:
+/// a link is a video (whatever its address ends in), anything else by its type
+pub(crate) fn opened_kind(path: &str) -> Option<MediaKind> {
+    if is_url(path) { Some(MediaKind::Video) } else { media_kind(path) }
 }
 
 /// A file inside an archive ("archive://…|/…")

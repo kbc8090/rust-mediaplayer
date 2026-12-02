@@ -163,8 +163,8 @@ unsafe extern "system" {
     fn RedrawWindow(hwnd: isize, update_rect: *const c_void, update_region: isize, flags: u32) -> i32;
     fn CreateIconIndirect(info: *const IconInfo) -> isize;
     fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
-    fn IsZoomed(hwnd: isize) -> i32;
-    fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+    pub(crate) fn IsZoomed(hwnd: isize) -> i32;
+    pub(crate) fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
     fn GetWindowRect(hwnd: isize, rect: *mut RectI) -> i32;
     fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
     fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
@@ -378,7 +378,7 @@ unsafe fn method(this: *mut c_void, slot: usize) -> *const c_void {
     *vtable.add(slot)
 }
 
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
@@ -1197,7 +1197,7 @@ const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0800;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn GetCurrentProcess() -> isize;
+    pub(crate) fn GetCurrentProcess() -> isize;
 }
 
 /// Put the player itself in a job that Windows ends along with the player:
@@ -1677,16 +1677,7 @@ fn make_icon(g: Glyph) -> Option<isize> {
         px[3] = (a * 255.0).round() as u8;
     }
 
-    unsafe {
-        let color = CreateBitmap(N as i32, N as i32, 1, 32, bgra.as_ptr() as *const c_void);
-        let mask_bits = [0_u8; N * N / 8];
-        let mask = CreateBitmap(N as i32, N as i32, 1, 1, mask_bits.as_ptr() as *const c_void);
-        let info = IconInfo { is_icon: 1, x_hotspot: 0, y_hotspot: 0, mask, color };
-        let icon = CreateIconIndirect(&info);
-        DeleteObject(color);
-        DeleteObject(mask);
-        (icon != 0).then_some(icon)
-    }
+    bgra_icon(N, N, &bgra, None)
 }
 
 // ── Explorer's order for files opened / dropped together ──────────────────────
@@ -2061,7 +2052,7 @@ mod hand {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn SetCursor(cursor: isize) -> isize;
-    fn GetSystemMetrics(index: i32) -> i32;
+    pub(crate) fn GetSystemMetrics(index: i32) -> i32;
     fn LoadCursorW(instance: isize, name: *const u16) -> isize;
 }
 
@@ -2112,6 +2103,14 @@ fn hand_cursor(which: u8) -> Option<isize> {
 
 /// A cursor from a PNG (as base64 text), its point in the middle of the palm
 fn make_cursor(png_base64: &str) -> Option<isize> {
+    let (w, h, bgra) = png_bgra(png_base64)?;
+    // (the point: the middle of the palm, which is in the middle of the image)
+    bgra_icon(w, h, &bgra, Some(((w / 2) as u32, (h / 2 + h / 32) as u32)))
+}
+
+/// A PNG written out as text (base64): its size, and its pixels in the order
+/// Windows' bitmaps take them (blue, green, red, alpha)
+fn png_bgra(png_base64: &str) -> Option<(usize, usize, Vec<u8>)> {
     let png = base64_decode(png_base64)?;
     let img = eframe::icon_data::from_png_bytes(&png).ok()?;
     let (w, h) = (img.width as usize, img.height as usize);
@@ -2119,16 +2118,22 @@ fn make_cursor(png_base64: &str) -> Option<isize> {
     for (i, px) in img.rgba.chunks_exact(4).enumerate() {
         bgra[i * 4..i * 4 + 4].copy_from_slice(&[px[2], px[1], px[0], px[3]]);
     }
+    Some((w, h, bgra))
+}
+
+/// A Windows icon from `w` × `h` BGRA pixels, or a cursor with its point at
+/// `cursor_point`
+fn bgra_icon(w: usize, h: usize, bgra: &[u8], cursor_point: Option<(u32, u32)>) -> Option<isize> {
     unsafe {
         let color = CreateBitmap(w as i32, h as i32, 1, 32, bgra.as_ptr() as *const c_void);
         let mask_bits = vec![0_u8; w.div_ceil(16) * 2 * h];
         let mask = CreateBitmap(w as i32, h as i32, 1, 1, mask_bits.as_ptr() as *const c_void);
-        // (the point: the middle of the palm, which is in the middle of the image)
-        let info = IconInfo { is_icon: 0, x_hotspot: (w / 2) as u32, y_hotspot: (h / 2 + h / 32) as u32, mask, color };
-        let cursor = CreateIconIndirect(&info);
+        let (x_hotspot, y_hotspot) = cursor_point.unwrap_or((0, 0));
+        let info = IconInfo { is_icon: cursor_point.is_none() as i32, x_hotspot, y_hotspot, mask, color };
+        let icon = CreateIconIndirect(&info);
         DeleteObject(color);
         DeleteObject(mask);
-        (cursor != 0).then_some(cursor)
+        (icon != 0).then_some(icon)
     }
 }
 
@@ -2172,7 +2177,7 @@ unsafe extern "system" {
 }
 #[link(name = "advapi32")]
 unsafe extern "system" {
-    fn RegGetValueW(key: isize, sub_key: *const u16, value: *const u16, flags: u32, kind: *mut u32, data: *mut c_void, len: *mut u32) -> i32;
+    pub(crate) fn RegGetValueW(key: isize, sub_key: *const u16, value: *const u16, flags: u32, kind: *mut u32, data: *mut c_void, len: *mut u32) -> i32;
 }
 
 /// The window's icon (title, Alt+Tab, the taskbar button unless the player is
@@ -2505,23 +2510,8 @@ mod badge {
 
 /// An icon from a PNG written out as text
 fn make_icon_png(png_base64: &str) -> Option<isize> {
-    let png = base64_decode(png_base64)?;
-    let img = eframe::icon_data::from_png_bytes(&png).ok()?;
-    let (w, h) = (img.width as usize, img.height as usize);
-    let mut bgra = vec![0_u8; w * h * 4];
-    for (i, px) in img.rgba.chunks_exact(4).enumerate() {
-        bgra[i * 4..i * 4 + 4].copy_from_slice(&[px[2], px[1], px[0], px[3]]);
-    }
-    unsafe {
-        let color = CreateBitmap(w as i32, h as i32, 1, 32, bgra.as_ptr() as *const c_void);
-        let mask_bits = vec![0_u8; w.div_ceil(16) * 2 * h];
-        let mask = CreateBitmap(w as i32, h as i32, 1, 1, mask_bits.as_ptr() as *const c_void);
-        let info = IconInfo { is_icon: 1, x_hotspot: 0, y_hotspot: 0, mask, color };
-        let icon = CreateIconIndirect(&info);
-        DeleteObject(color);
-        DeleteObject(mask);
-        (icon != 0).then_some(icon)
-    }
+    let (w, h, bgra) = png_bgra(png_base64)?;
+    bgra_icon(w, h, &bgra, None)
 }
 
 /// Tell the window where the mouse is, as if it had just moved there (a mouse

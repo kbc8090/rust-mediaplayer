@@ -97,8 +97,7 @@ pub(crate) fn hit_area(ui: &mut egui::Ui, centre: Pos2, area: Rect, id: &str, ti
         // drags starting on a button must not move the window (see the window buttons)
         Sense::click_and_drag(),
     );
-    let inside = ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| r.rect.contains(p));
-    let pressed = r.is_pointer_button_down_on() && inside;
+    let pressed = adjust::pressed(&r);
     if r.hovered() || pressed {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         // hover, and a little brighter while the mouse button is held on it
@@ -171,7 +170,11 @@ pub(crate) fn draw_tooltip(ctx: &egui::Context, anchor: Rect, text: &str, above:
 /// The tooltip look, frosted glass when that's on in the menu: button tips, and
 /// the seek bar's time and chapter boxes
 pub(crate) fn tip_frame(p: &egui::Painter, rect: Rect, alpha: f32) {
-    let r = TIP_R;
+    glass_box(p, rect, TIP_R, alpha);
+}
+
+/// The tooltips' frosted box, shadow and hairline edge, with corners of radius `r`
+fn glass_box(p: &egui::Painter, rect: Rect, r: f32, alpha: f32) {
     glass::shadow(p, rect, r, alpha * 0.6);
     glass::fill(p, rect, r, glass::MENU_BG.gamma_multiply(0.96), alpha);
     let edge = glass::edge(glass::BORDER);
@@ -1374,11 +1377,7 @@ pub(crate) fn draw_osd(
 /// The pop-ups' box: frosted glass like the tooltips (with their shadow and
 /// hairline edge), rounder corners
 fn osd_frame(p: &egui::Painter, rect: Rect, alpha: f32) {
-    const R: f32 = 8.0;
-    glass::shadow(p, rect, R, alpha * 0.6);
-    glass::fill(p, rect, R, glass::MENU_BG.gamma_multiply(0.96), alpha);
-    let edge = glass::edge(glass::BORDER);
-    p.rect_stroke(rect.shrink(0.5), R, Stroke::new(1.0_f32, edge.gamma_multiply(alpha)), egui::StrokeKind::Middle);
+    glass_box(p, rect, 8.0, alpha);
 }
 
 /// A pop-up's slim bar, filled to `frac` in the accent colour, its top at `top`
@@ -1701,7 +1700,25 @@ pub(crate) fn draw_drop_overlay(app: &mut FluentMediaPlayer, ctx: &egui::Context
         [p] if is_archive_file(p) => Some(app.peek_archive(p)),
         _ => None,
     };
-    if let Some(d) = drop_preview(&paths, inside.as_ref()) {
+    // (worked out once per set of files dragged, not every frame: a folder's is
+    // read from the disk. An archive's changes as it's looked into, and costs
+    // nothing: peek_archive keeps what it found.)
+    if paths.is_empty() {
+        app.drop_cache = None;
+    }
+    let preview = if inside.is_some() {
+        drop_preview(&paths, inside.as_ref())
+    } else {
+        match &app.drop_cache {
+            Some((p, d)) if *p == paths => d.clone(),
+            _ => {
+                let d = drop_preview(&paths, None);
+                app.drop_cache = Some((paths.clone(), d.clone()));
+                d
+            }
+        }
+    };
+    if let Some(d) = preview {
         paint_drop(ctx, app.accent, &d, None);
         app.drop_seen = Some(d);
         return;

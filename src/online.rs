@@ -191,7 +191,6 @@ impl Online {
 
     /// Our lines for settings.txt
     pub(crate) fn settings_lines(&self) -> Vec<String> {
-        let yn = |b: bool| if b { "yes" } else { "no" };
         vec![
             format!("online_codec={}", self.codec_key()),
             format!(
@@ -210,8 +209,9 @@ impl Online {
 
 /// A link for yt-dlp rather than a file on disk
 pub(crate) fn is_url(s: &str) -> bool {
-    let l = s.trim_start().to_ascii_lowercase();
-    l.starts_with("http://") || l.starts_with("https://") || l.starts_with("ytdl://")
+    // (called several times a frame: compared in place, no lowercased copy)
+    let s = s.trim_start().as_bytes();
+    ["http://", "https://", "ytdl://"].iter().any(|p| s.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p.as_bytes())))
 }
 
 /// A pasted / typed link, with "https://" added when it was left off
@@ -259,19 +259,27 @@ pub(crate) enum UpdateOutcome {
 }
 
 /// Run `yt-dlp -U` and wait for it (call on a thread of its own)
+/// A command for a helper program (yt-dlp, ffmpeg, taskkill) that runs without a
+/// console window flashing up
+fn hidden_command(exe: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut cmd = std::process::Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
 pub(crate) fn update_ytdlp() -> UpdateOutcome {
     let Some(exe) = ytdlp_path() else { return UpdateOutcome::Failed };
-    let mut cmd = std::process::Command::new(exe);
+    let mut cmd = hidden_command(exe);
     cmd.arg("-U")
         .env("PYTHONIOENCODING", "utf-8")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flashing up
-    }
     let Ok(out) = cmd.output() else { return UpdateOutcome::Failed };
     let text = String::from_utf8_lossy(&out.stdout);
     if text.contains("Updated yt-dlp to") {
@@ -893,15 +901,10 @@ impl SaveRun {
             return;
         }
         // (no group: end yt-dlp and what it started by process id)
-        let mut cmd = std::process::Command::new("taskkill");
+        let mut cmd = hidden_command("taskkill");
         cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
         let _ = cmd.status();
     }
 }
@@ -1053,17 +1056,12 @@ impl SaveJob {
 fn run_ytdlp(exe: &Path, args: &[std::ffi::OsString], run: &Arc<SaveRun>, set: &dyn Fn(SaveStage)) -> Attempt {
     use std::io::BufRead;
     use std::sync::atomic::Ordering;
-    let mut cmd = std::process::Command::new(exe);
+    let mut cmd = hidden_command(exe);
     cmd.args(args)
         .env("PYTHONIOENCODING", "utf-8")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
     let failed = |why: &str| Attempt { saved: None, file: None, error: Some(why.to_owned()) };
     if run.cancelled() {
         return failed("Cancelled");
@@ -1579,16 +1577,11 @@ impl SaveJob {
 fn run_ffmpeg_cut(exe: &Path, args: &[std::ffi::OsString], run: &SaveRun, length: f64, set: &dyn Fn(SaveStage)) -> Result<(), String> {
     use std::io::BufRead;
     use std::sync::atomic::Ordering;
-    let mut cmd = std::process::Command::new(exe);
+    let mut cmd = hidden_command(exe);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
     if run.cancelled() {
         return Err("Cancelled".to_owned());
     }

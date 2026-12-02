@@ -18,18 +18,31 @@ impl WinState {
     pub(crate) const DEFAULT: WinState = WinState { x: 0.0, y: 0.0, w: 960.0, h: 540.0, ppp: 1.0, maximized: false };
 }
 
+/// The player's folder for settings and the like: %APPDATA%\rust-mediaplayer
+pub(crate) fn settings_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("rust-mediaplayer"))
+}
+
 /// Picture & sound settings (one "name=value" per line)
 pub(crate) fn adjust_path() -> PathBuf {
-    settings_path().map_or_else(|| PathBuf::from("adjust.txt"), |p| p.with_file_name("adjust.txt"))
+    settings_dir().map_or_else(|| PathBuf::from("adjust.txt"), |d| d.join("adjust.txt"))
 }
 
 /// Where the picture shader files go (see `apply_shader`)
 pub(crate) fn shader_dir() -> Option<PathBuf> {
-    settings_path().and_then(|p| p.parent().map(|d| d.join("shaders")))
+    settings_dir().map(|d| d.join("shaders"))
 }
 
 pub(crate) fn settings_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("rust-mediaplayer").join("settings.txt"))
+    settings_dir().map(|d| d.join("settings.txt"))
+}
+
+/// Write one of the player's files, making its folder first if need be
+pub(crate) fn write_file(path: &Path, text: impl AsRef<[u8]>) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, text);
 }
 
 /// What's remembered between runs (besides window position)
@@ -68,6 +81,33 @@ pub(crate) struct Settings {
     pub(crate) playlist_summary: bool,
     /// Online video panel (formats asked of yt-dlp)
     pub(crate) online: Online,
+}
+
+/// First run, and anything missing from the file: 80 % volume, snapping, frosted
+/// glass and the right-click menu on, everything else off
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            volume: 80,
+            muted: false,
+            repeat: false,
+            on_top: false,
+            hwdec: 0,
+            autoplay: false,
+            sort_by: SortBy::Name,
+            sort_desc: false,
+            snap: true,
+            multi: false,
+            normalize: false,
+            border: false,
+            hq: false,
+            glass: true,
+            right_click_menu: true,
+            playlist_replay: false,
+            playlist_summary: false,
+            online: Online::default(),
+        }
+    }
 }
 
 /// Order of the files that previous / next step through, like Explorer's "Sort by"
@@ -111,17 +151,14 @@ impl SortBy {
 }
 
 pub(crate) fn save_settings(st: &Settings) {
-    let Some(path) = settings_path() else { return };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    if let Some(path) = settings_path() {
+        write_file(&path, settings_text(st));
     }
-    let _ = std::fs::write(path, settings_text(st));
 }
 
 /// settings.txt: one `name=value` per line, so settings can be added or removed
 /// later without shifting the others
 pub(crate) fn settings_text(st: &Settings) -> String {
-    let yn = |b: bool| if b { "yes" } else { "no" };
     [
         format!("volume={}", st.volume),
         format!("muted={}", yn(st.muted)),
@@ -159,26 +196,7 @@ pub(crate) fn parse_settings(text: &str) -> Settings {
     if !text.trim().is_empty() && !text.contains('=') {
         return parse_old_settings(text);
     }
-    let mut st = Settings {
-        volume: 80,
-        muted: false,
-        repeat: false,
-        on_top: false,
-        hwdec: 0,
-        autoplay: false,
-        sort_by: SortBy::Name,
-        sort_desc: false,
-        snap: true,
-        multi: false,
-        normalize: false,
-        border: false,
-        hq: false,
-        glass: true,
-        right_click_menu: true,
-        playlist_replay: false,
-        playlist_summary: false,
-        online: Online::default(),
-    };
+    let mut st = Settings::default();
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else { continue };
         let (key, value) = (key.trim(), value.trim());
@@ -252,10 +270,7 @@ pub(crate) fn parse_old_settings(text: &str) -> Settings {
         border,
         hq,
         glass,
-        right_click_menu: true,
-        playlist_replay: false,
-        playlist_summary: false,
-        online: Online::default(),
+        ..Settings::default()
     }
 }
 
@@ -267,23 +282,18 @@ pub(crate) fn state_path(kind: MediaKind) -> Option<PathBuf> {
         MediaKind::Image => "window-picture.txt",
         MediaKind::Music => "window-music.txt",
     };
-    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("rust-mediaplayer").join(name))
+    settings_dir().map(|d| d.join(name))
 }
 
 /// The kind of the file the player was started with (videos when none)
 pub(crate) fn start_kind() -> MediaKind {
-    std::env::args().skip(1).find_map(|a| if is_url(&a) { Some(MediaKind::Video) } else { media_kind(&a) }).unwrap_or(MediaKind::Video)
+    std::env::args().skip(1).find_map(|a| opened_kind(&a)).unwrap_or(MediaKind::Video)
 }
 
 pub(crate) fn save_window_state(kind: MediaKind, s: &WinState) {
-    let Some(path) = state_path(kind) else { return };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    if let Some(path) = state_path(kind) {
+        write_file(&path, format!("{} {} {} {} {} {}", s.x, s.y, s.w, s.h, s.ppp, s.maximized as u8));
     }
-    let _ = std::fs::write(
-        path,
-        format!("{} {} {} {} {} {}", s.x, s.y, s.w, s.h, s.ppp, s.maximized as u8),
-    );
 }
 
 /// The saved state, if it exists and the window would still be on a connected monitor

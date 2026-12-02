@@ -224,10 +224,7 @@ impl Adjust {
             b(self.keep_pitch), self.music.key(), self.vis_style.key(), b(self.eq_on), self.preamp, eq.join(","),
             self.audio_device, self.audio_device_name,
         );
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(path, text);
+        crate::settings::write_file(path, text);
     }
 
     fn reset_picture(&mut self) {
@@ -559,9 +556,19 @@ pub fn disc(p: &egui::Painter, centre: Pos2, r: f32, color: Color32) {
     p.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
 }
 
+/// The mouse button is held on the item, with the pointer still on it
+pub fn pressed(resp: &egui::Response) -> bool {
+    resp.is_pointer_button_down_on() && resp.ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| resp.rect.contains(p))
+}
+
+/// A row's "opens more" chevron (›), centred on `c`
+pub fn row_chevron(p: &egui::Painter, c: Pos2, col: Color32) {
+    p.line_segment([c + vec2(-2.5, -4.5), c + vec2(2.0, 0.0)], Stroke::new(1.3_f32, col));
+    p.line_segment([c + vec2(2.0, 0.0), c + vec2(-2.5, 4.5)], Stroke::new(1.3_f32, col));
+}
+
 pub fn state_fill(resp: &egui::Response) -> Option<Color32> {
-    let inside = resp.ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| resp.rect.contains(p));
-    if resp.is_pointer_button_down_on() && inside {
+    if pressed(resp) {
         Some(PRESS)
     } else if resp.hovered() {
         Some(HOVER)
@@ -589,7 +596,7 @@ fn pointer_on(ui: &egui::Ui, r: Rect) -> bool {
     ui.rect_contains_pointer(r) && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| p.x < r.right() && p.y < r.bottom())
 }
 
-fn panel_frame(p: &egui::Painter, rect: Rect) {
+pub(crate) fn panel_frame(p: &egui::Painter, rect: Rect) {
     let r = 8.0;
     glass::shadow(p, rect, r, 1.0);
     glass::fill(p, rect, r, BG, 1.0);
@@ -640,9 +647,8 @@ fn header_with(ui: &mut egui::Ui, p: &egui::Painter, rect: Rect, title: &str, id
 /// A key cap button ("−" / "+") with its label at `size`; returns true when clicked
 fn cap_sized(ui: &mut egui::Ui, p: &egui::Painter, rect: Rect, label: &str, id: egui::Id, size: f32) -> bool {
     let resp = ui.interact(rect, id, Sense::click_and_drag());
-    let inside = resp.ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| rect.contains(p));
-    let pressed = resp.is_pointer_button_down_on() && inside;
-    let fill = if pressed {
+    let held = pressed(&resp);
+    let fill = if held {
         Color32::from_rgb(112, 112, 114)
     } else if resp.hovered() {
         Color32::from_rgb(82, 82, 84)
@@ -657,7 +663,7 @@ fn cap_sized(ui: &mut egui::Ui, p: &egui::Painter, rect: Rect, label: &str, id: 
         2.0,
         CAP_EDGE,
     );
-    let off = if pressed { 0.5 } else { -0.5 };
+    let off = if held { 0.5 } else { -0.5 };
     p.text(rect.center() + vec2(0.0, off), Align2::CENTER_CENTER, label, semibold(size), TEXT);
     activated(&resp)
 }
@@ -1031,8 +1037,7 @@ pub fn draw_panel(ctx: &egui::Context, ui_state: &mut AdjustUi, a: &mut Adjust, 
                         }
                         p.text(pos2(r.right() - 26.0, r.center().y), Align2::RIGHT_CENTER, label, font, col);
                         let c = pos2(r.right() - 14.0, r.center().y);
-                        p.line_segment([c + vec2(-2.5, -4.5), c + vec2(2.0, 0.0)], Stroke::new(1.3_f32, TEXT));
-                        p.line_segment([c + vec2(2.0, 0.0), c + vec2(-2.5, 4.5)], Stroke::new(1.3_f32, TEXT));
+                        row_chevron(&p, c, TEXT);
                         if activated(&resp) {
                             ui_state.dev_open = !ui_state.dev_open;
                         }
@@ -1118,8 +1123,7 @@ pub fn draw_panel(ctx: &egui::Context, ui_state: &mut AdjustUi, a: &mut Adjust, 
                         p.text(pos2(r.right() - 26.0, r.center().y), Align2::RIGHT_CENTER, state, FontId::proportional(VALUE_SIZE), col);
                         // chevron
                         let c = pos2(r.right() - 14.0, r.center().y);
-                        p.line_segment([c + vec2(-2.5, -4.5), c + vec2(2.0, 0.0)], Stroke::new(1.3_f32, TEXT));
-                        p.line_segment([c + vec2(2.0, 0.0), c + vec2(-2.5, 4.5)], Stroke::new(1.3_f32, TEXT));
+                        row_chevron(&p, c, TEXT);
                         if activated(&resp) {
                             open_eq = true;
                         }
@@ -1541,8 +1545,7 @@ pub fn draw_online(ctx: &egui::Context, ui_state: &mut AdjustUi, o: &mut crate::
         name(&p, r, "Audio language");
         let c = pos2(r.right() - 14.0, r.center().y);
         p.text(pos2(r.right() - 26.0, r.center().y), Align2::RIGHT_CENTER, o.language_name(), FontId::proportional(VALUE_SIZE), Color32::from_rgb(220, 220, 220));
-        p.line_segment([c + vec2(-2.5, -4.5), c + vec2(2.0, 0.0)], Stroke::new(1.3_f32, TEXT));
-        p.line_segment([c + vec2(2.0, 0.0), c + vec2(-2.5, 4.5)], Stroke::new(1.3_f32, TEXT));
+        row_chevron(&p, c, TEXT);
         if activated(&resp) {
             ui_state.lang_open = !ui_state.lang_open;
             ui_state.lang_scroll = ui_state.lang_open;
@@ -1621,10 +1624,9 @@ pub fn draw_online(ctx: &egui::Context, ui_state: &mut AdjustUi, o: &mut crate::
 #[allow(clippy::too_many_arguments)]
 fn accent_button(ui: &mut egui::Ui, p: &egui::Painter, r: Rect, label: &str, id: egui::Id, enabled: bool, accent: Color32) -> bool {
     let resp = ui.interact(r, id, Sense::click_and_drag());
-    let inside = ui.ctx().input(|i| i.pointer.latest_pos()).is_some_and(|q| r.contains(q));
     let fill = if !enabled {
         accent.gamma_multiply(0.35)
-    } else if resp.is_pointer_button_down_on() && inside {
+    } else if pressed(&resp) {
         accent.gamma_multiply(0.8)
     } else if resp.hovered() {
         accent.gamma_multiply(0.9)
@@ -1787,12 +1789,6 @@ pub enum SaveCardAction {
     ShowInFolder,
 }
 
-/// One line of text cut to `width` with "…"
-fn elided(p: &egui::Painter, text: &str, font: FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
-    job.wrap = egui::text::TextWrapping { max_width: width, max_rows: 1, break_anywhere: true, overflow_character: Some('\u{2026}') };
-    p.layout_job(job)
-}
 
 /// A small card in the top right while a link is being saved: what's happening,
 /// the video's title, and a progress bar; once saved, "Show in folder". `alpha`
@@ -1869,12 +1865,12 @@ pub fn draw_save_card(ctx: &egui::Context, title: &str, stage: &crate::online::S
         }
 
         // The video's title
-        let g = elided(&p, title, FontId::proportional(13.0), Color32::from_rgb(222, 222, 222), w - 32.0);
+        let g = crate::controls::elide(&p, title, FontId::proportional(13.0), Color32::from_rgb(222, 222, 222), w - 32.0);
         p.galley(pos2(left, rect.top() + 38.0), g, Color32::from_rgb(222, 222, 222));
 
         // What's happening / the file's name / why it failed
         let col = if matches!(stage, SaveStage::Failed(_)) { Color32::from_rgb(232, 150, 140) } else { DIM };
-        let g = elided(&p, &detail, FontId::proportional(12.0), col, w - 32.0);
+        let g = crate::controls::elide(&p, &detail, FontId::proportional(12.0), col, w - 32.0);
         p.galley(pos2(left, rect.top() + 67.0 - g.size().y / 2.0), g, col);
 
         // A separator, then the button for this stage
@@ -2088,15 +2084,6 @@ pub enum PlaylistAction {
     Open,
 }
 
-/// "4:03", "1:02:03"
-fn clock(secs: f64) -> String {
-    let s = secs.max(0.0).round() as u64;
-    if s >= 3600 {
-        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
-    } else {
-        format!("{}:{:02}", s / 60, s % 60)
-    }
-}
 
 /// The playing row's progress: a lighter fill up to `frac`, ending in a bright
 /// thin "spark" line with a soft glow behind it
@@ -2292,7 +2279,7 @@ pub fn draw_playlist(
         let title_w = p.layout_no_wrap(title.to_owned(), semibold(14.5), TEXT).size().x;
         let total: Option<f64> = rows.iter().map(|r| r.secs).sum();
         if let Some(t) = total {
-            let count = clock(t);
+            let count = crate::fmt_time(t.round());
             let count_x = title_x + title_w + 9.0;
             if count_x + p.layout_no_wrap(count.clone(), FontId::proportional(11.5), DIM).size().x <= sr.left() - 6.0 {
                 p.text(pos2(count_x, cy + 0.5), Align2::LEFT_CENTER, count, FontId::proportional(11.5), DIM);
@@ -2347,7 +2334,7 @@ pub fn draw_playlist(
                         let num_col = if played { Color32::from_rgb(96, 98, 106) } else { Color32::from_rgb(125, 128, 138) };
                         p.text(pos2(num_r, r.center().y), Align2::RIGHT_CENTER, (i + 1).to_string(), FontId::proportional(11.0), num_col);
                     }
-                    let len = row.secs.map(clock).unwrap_or_default();
+                    let len = row.secs.map(|t| crate::fmt_time(t.round())).unwrap_or_default();
                     let len_w = if len.is_empty() { 0.0 } else { p.layout_no_wrap(len.clone(), FontId::proportional(11.5), DIM).size().x + 10.0 };
                     if !len.is_empty() {
                         let len_col = if played { Color32::from_rgb(112, 114, 122) } else { DIM };
@@ -2436,7 +2423,7 @@ pub fn draw_playlist_summary(ctx: &egui::Context, ui_state: &mut AdjustUi, rows:
             }
             let num_r = r.left() + 22.0;
             p.text(pos2(num_r, r.center().y), Align2::RIGHT_CENTER, (i + 1).to_string(), FontId::proportional(11.0), Color32::from_rgb(125, 128, 138));
-            let len = rows[i].secs.map(clock).unwrap_or_default();
+            let len = rows[i].secs.map(|t| crate::fmt_time(t.round())).unwrap_or_default();
             let len_w = if len.is_empty() { 0.0 } else { p.layout_no_wrap(len.clone(), FontId::proportional(11.5), DIM).size().x + 10.0 };
             if !len.is_empty() {
                 p.text(pos2(r.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, len, FontId::proportional(11.5), DIM);
@@ -2454,11 +2441,7 @@ pub fn draw_playlist_summary(ctx: &egui::Context, ui_state: &mut AdjustUi, rows:
         if let Some(c) = state_fill(&resp) {
             p.rect_filled(r, 5.0, c);
         }
-        let link = Color32::from_rgb(
-            accent.r() / 4 * 3 + 64,
-            accent.g() / 4 * 3 + 64,
-            accent.b() / 4 * 3 + 64,
-        );
+        let link = accent_text(accent);
         p.text(pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, format!("All {} {noun}\u{2026}", rows.len()), FontId::proportional(11.5), link);
         if activated(&resp) {
             action = PlaylistAction::Open;
