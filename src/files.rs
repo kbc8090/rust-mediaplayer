@@ -260,9 +260,17 @@ pub(crate) fn has_ext(path: &str, exts: &[&str]) -> bool {
         .is_some_and(|e| exts.iter().any(|x| x.eq_ignore_ascii_case(e)))
 }
 
+/// How a HEIC / AVIF grid photo asks to be shown: mirrored left-right first
+/// (`mirror`), then turned `turn` degrees clockwise (0, 90, 180, 270)
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub(crate) struct GridView {
+    pub(crate) turn: i64,
+    pub(crate) mirror: bool,
+}
+
 /// A HEIC / HEIF / AVIF whose main picture is a grid of tiles (every iPhone
-/// photo: 4032×3024 as 48 tiles of 512×512): how far it asks to be turned,
-/// in degrees clockwise (0, 90, 180, 270). None for any other file.
+/// photo: 4032×3024 as 48 tiles of 512×512): how it asks to be turned and
+/// mirrored (its "irot" / "imir"). None for any other file.
 ///
 /// mpv puts such a grid back together itself, but doesn't turn it: FFmpeg
 /// hands over the turn with the grid as a whole, where mpv doesn't look, so an
@@ -270,7 +278,7 @@ pub(crate) fn has_ext(path: &str, exts: &[&str]) -> bool {
 /// reach it: that turns each tile, and the step joining them drops it. So for
 /// these the player turns the joined picture in the video filters (see
 /// Adjust::vf_chain), like mirroring.
-pub(crate) fn heif_grid_turn(path: &str) -> Option<i64> {
+pub(crate) fn heif_grid_turn(path: &str) -> Option<GridView> {
     use std::io::{Read, Seek, SeekFrom};
     if !has_ext(path, &["heic", "heif", "hif", "avif"]) || !on_disk(path) {
         return None;
@@ -313,7 +321,7 @@ pub(crate) fn heif_grid_turn(path: &str) -> Option<i64> {
 }
 
 /// heif_grid_turn, from the "meta" box's contents
-fn heif_meta_grid_turn(meta: &[u8]) -> Option<i64> {
+fn heif_meta_grid_turn(meta: &[u8]) -> Option<GridView> {
     let be16 = |b: &[u8], i: usize| -> Option<u32> { Some(u16::from_be_bytes(b.get(i..i + 2)?.try_into().ok()?) as u32) };
     let be32 = |b: &[u8], i: usize| -> Option<u32> { Some(u32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?)) };
     // The boxes in `b` (each: type, contents)
@@ -366,13 +374,15 @@ fn heif_meta_grid_turn(meta: &[u8]) -> Option<i64> {
         return None;
     }
 
-    // Its properties: an "irot" among them is the turn (anticlockwise quarters)
+    // Its properties, in the order they apply: "irot" turns it (anticlockwise
+    // quarters), "imir" mirrors it (axis 1: left-right, 0: top-bottom, as FFmpeg
+    // and libheif read it). Kept as "mirror first, then turn clockwise".
     let iprp_r = off(find(&top, b"iprp")?);
     let iprp = &meta[iprp_r.clone()];
     let inner = boxes(iprp);
     let ipco = find(&inner, b"ipco")?;
     let props = boxes(&iprp[ipco.clone()]);
-    let mut turn = 0;
+    let mut view = GridView::default();
     for (t, r) in &inner {
         if t != b"ipma" {
             continue;
@@ -391,16 +401,23 @@ fn heif_meta_grid_turn(meta: &[u8]) -> Option<i64> {
                 i += if flags & 1 != 0 { 2 } else { 1 };
                 if id == primary && index > 0 {
                     if let Some((t, r)) = props.get(index as usize - 1) {
+                        let first = *iprp[ipco.clone()].get(r.start)?;
                         if t == b"irot" {
-                            let quarters = (*iprp[ipco.clone()].get(r.start)? & 3) as i64;
-                            turn = (360 - quarters * 90) % 360;
+                            let quarters = (first & 3) as i64;
+                            view.turn = (view.turn + 360 - quarters * 90) % 360;
+                        } else if t == b"imir" {
+                            // (a mirror after a turn: mirrored first, the turn
+                            // the other way; top-bottom is left-right and a half turn)
+                            let back = (360 - view.turn) % 360;
+                            view.turn = if first & 1 == 1 { back } else { (back + 180) % 360 };
+                            view.mirror = !view.mirror;
                         }
                     }
                 }
             }
         }
     }
-    Some(turn)
+    Some(view)
 }
 
 /// Whether a picture reaches mpv's drawing with a transparency channel, as far

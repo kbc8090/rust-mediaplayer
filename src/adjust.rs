@@ -1160,6 +1160,11 @@ fn draw_device_list(ctx: &egui::Context, ui_state: &mut AdjustUi, a: &mut Adjust
     let missing_name = if a.audio_device_name.is_empty() { "Not connected".to_owned() } else { format!("{} (not connected)", a.audio_device_name) };
     if missing {
         items.push((a.audio_device.clone(), missing_name));
+    } else if !a.audio_device.is_empty() && devices.is_empty() {
+        // (the list not read yet, just after the Sound tab opened: the chosen one
+        // under its remembered name meanwhile, so it doesn't seem to be gone)
+        let name = if a.audio_device_name.is_empty() { "Chosen device".to_owned() } else { a.audio_device_name.clone() };
+        items.push((a.audio_device.clone(), name));
     }
     let font = FontId::proportional(13.0);
     let widest = items.iter().map(|(_, s)| ctx.fonts_mut(|f| f.layout_no_wrap(s.clone(), font.clone(), TEXT).size().x)).fold(0.0, f32::max);

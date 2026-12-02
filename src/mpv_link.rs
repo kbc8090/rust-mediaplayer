@@ -148,6 +148,17 @@ impl MpvLink {
         // for: a file's first picture being ready, see PLAYBACK_RESTARTS and
         // RESTART). mpv
         // takes calls from any thread, so this waits without holding the lock.
+        // (the thumbnails' mpv: its events aren't wanted, and with nothing
+        // reading them its queue would fill and overflow)
+        if lite {
+            if let Ok(m) = mpv.lock() {
+                // (each on its own: libmpv2's disable_all_events stops at the
+                // first number this mpv doesn't have)
+                for id in 2..32_u32 {
+                    let _ = m.disable_event(id as _);
+                }
+            }
+        }
         if let Some(guard) = (!lite).then(|| mpv.lock().ok()).flatten() {
             // (mpv lives as long as the player: it's never dropped, the process
             // just ends)
@@ -286,8 +297,11 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Arc<Snaps
                         // (the chosen sound device unplugged since the last check:
                         // the Windows default, before the file opens. Opened on a
                         // device that isn't there, a song would stop at once.)
+                        // (the list as last read, if that was within the last second:
+                        // stepping through a folder doesn't ask Windows again per file)
                         if !dev.preferred.is_empty() {
-                            dev.check(&m, true);
+                            let fresh = dev.read_at.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+                            dev.check(&m, !fresh);
                         }
                         quick_until = Some(Instant::now() + Duration::from_millis(1500));
                         // Forget yt-dlp's answer about the last link: opening the same

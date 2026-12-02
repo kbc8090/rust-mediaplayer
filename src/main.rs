@@ -432,19 +432,32 @@ thread_local! {
 /// with "advanced control" on, which the player doesn't use, so it saved the
 /// decoder's copy instead, without mpv's turns or HDR toning.)
 struct WallpaperGrab {
-    /// Size to draw it at (the picture's own, turned; smaller only if it's huge)
-    w: i32,
-    h: i32,
-    /// The picture's pixels (RGBA, top row first), or None if it couldn't be drawn
-    reply: std::sync::mpsc::Sender<Option<Vec<u8>>>,
+    /// The picture's pixels (RGBA, top row first) and size, or None if it
+    /// couldn't be drawn
+    reply: std::sync::mpsc::Sender<Option<(Vec<u8>, u16, u16)>>,
 }
 
 static WALLPAPER_GRAB: Mutex<Option<WallpaperGrab>> = Mutex::new(None);
+/// A wallpaper is being made (a second click meanwhile is ignored)
+static WALLPAPER_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Draw the picture for a wallpaper, if one was asked for (see WallpaperGrab)
+/// Draw the picture for a wallpaper, if one was asked for (see WallpaperGrab).
+/// Only once the picture is showing as it is now (PicFrame::View): just after R
+/// or mirroring, mpv is still making the new one, and its old frame drawn in the
+/// new shape came out squashed; the request waits for it meanwhile.
 unsafe fn grab_for_wallpaper(gl: &glow::Context, rc: &mut RenderContext<'static>) {
+    let PicFrame::View(v) = PIC_FRAME.with(|p| p.get()) else { return };
     let Some(req) = WALLPAPER_GRAB.lock().ok().and_then(|mut g| g.take()) else { return };
-    let (w, h) = (req.w, req.h);
+    // Its own size as shown; smaller only past what the graphics card takes, or
+    // 50 megapixels
+    let (pw, ph) = (v.size.0.max(1.0), v.size.1.max(1.0));
+    let max = MAX_TEX.with(|m| m.get()).max(4096) as f32;
+    let s = (max / pw).min(max / ph).min((50.0e6 / (pw * ph)).sqrt()).min(1.0);
+    let (w, h) = (((pw * s).round() as i32).max(1), ((ph * s).round() as i32).max(1));
+    if w > u16::MAX as i32 || h > u16::MAX as i32 {
+        let _ = req.reply.send(None);
+        return;
+    }
     let pixels = make_target(gl, w, h).map(|t| {
         // (drawn as the picture's own texture is, see paint_picture: then the
         // texture's first row is the picture's bottom row)
@@ -462,7 +475,7 @@ unsafe fn grab_for_wallpaper(gl: &glow::Context, rc: &mut RenderContext<'static>
         for r in buf.chunks_exact(row).rev() {
             top_down.extend_from_slice(r);
         }
-        top_down
+        (top_down, w as u16, h as u16)
     });
     let _ = req.reply.send(pixels);
 }
@@ -971,10 +984,10 @@ struct FluentMediaPlayer {
     /// The picture's size in pixels, and the turn the file itself asks for
     pic_size: (f64, f64),
     pic_turn: i64,
-    /// A HEIC / AVIF grid photo opened (or opening): its path and the turn it
-    /// asks for. Its turning, the file's and R's, is done in the video filters
-    /// (see files::heif_grid_turn).
-    heif: Option<(String, i64)>,
+    /// A HEIC / AVIF grid photo opened (or opening): its path, and the turn and
+    /// mirroring it asks for. Its turning and mirroring, the file's and the
+    /// player's, are done in the video filters (see files::heif_grid_turn).
+    heif: Option<(String, GridView)>,
     /// When this file was opened
     pic_since: std::time::Instant,
     /// A picture's file size in bytes (a file on disk only), for the top bar
@@ -1952,8 +1965,11 @@ impl FluentMediaPlayer {
 
     /// Picture filters plus mirroring, as one filter chain
     fn apply_vf(&mut self) {
-        let turn = self.heif.as_ref().map_or(0, |(_, t)| t + self.rotation as i64);
-        let chain = self.adjust.vf_chain(self.mirror, self.denoise_ok, self.flatten, turn);
+        // (a grid photo: the file's own mirroring and turn as well as the player's)
+        let grid = self.heif.as_ref().map(|(_, v)| *v);
+        let turn = grid.map_or(0, |v| v.turn + self.rotation as i64);
+        let mirror = self.mirror != grid.is_some_and(|v| v.mirror);
+        let chain = self.adjust.vf_chain(mirror, self.denoise_ok, self.flatten, turn);
         send_chain(&self.link, "vf", chain, &mut self.last_vf, false);
     }
 
@@ -2060,7 +2076,7 @@ impl FluentMediaPlayer {
     /// The turn a HEIC / AVIF grid photo at `path` asks for, done in the video
     /// filters (0 for anything else: mpv turns those itself, see pic_turn)
     fn heif_turn_of(&self, path: &str) -> i64 {
-        self.heif.as_ref().filter(|(p, _)| p == path).map_or(0, |(_, t)| *t)
+        self.heif.as_ref().filter(|(p, _)| p == path).map_or(0, |(_, v)| v.turn)
     }
 
     /// Back to the view a picture opens at: no zoom or pan, and its opening view
@@ -2311,6 +2327,10 @@ impl FluentMediaPlayer {
     /// full size as it's shown and saved as a JPEG in the settings folder. (Not
     /// by the bundled ffmpeg.exe: it's built without decoders, see build.yaml.)
     pub(crate) fn set_wallpaper(&mut self) {
+        // (one at a time: a second click while one is being made is ignored)
+        if WALLPAPER_BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         let path = self.current_file.clone();
         // (a phone photo held upright: turned by the file itself, which Windows
         // doesn't do for a wallpaper)
@@ -2318,70 +2338,57 @@ impl FluentMediaPlayer {
             let r = mpv_link::RESTART.lock().unwrap_or_else(|e| e.into_inner());
             if r.0 == path { r.3 } else { 0 }
         };
+        // Picture & Sound changes how the picture looks: the wallpaper is made as
+        // shown then, a JPG too
+        let a = &self.adjust;
+        let adjusted = a.gpu_colour().iter().any(|(_, v)| *v != 0) || a.shader_key().is_some() || a.deband || (a.denoise > 0 && self.denoise_ok);
         // A JPG as it is: handed to Windows untouched. Anything else (PNG, WebP,
-        // AVIF, JXL, HEIC, GIF, ...), or turned or mirrored: mpv draws the picture
-        // at its full size as it's shown (see WallpaperGrab), and that's saved as
-        // a JPEG for Windows. (A 12-megapixel photo as a PNG is over 20 MB, and
-        // Windows 10 shows a PNG that big as a black wallpaper; as a JPEG it takes
-        // it. It saves every wallpaper as a JPEG of its own anyway.)
-        let as_is = has_ext(&path, &["jpg", "jpeg", "jfif"]) && self.rotation == 0 && !self.mirror && file_turn == 0;
+        // AVIF, JXL, HEIC, GIF, ...), or turned, mirrored or adjusted: mpv draws
+        // the picture at its full size as it's shown (see WallpaperGrab), and
+        // that's saved as a JPEG for Windows. (A 12-megapixel photo as a PNG is
+        // over 20 MB, and Windows 10 shows a PNG that big as a black wallpaper; as
+        // a JPEG it takes it. It saves every wallpaper as a JPEG of its own anyway.)
+        let as_is = has_ext(&path, &["jpg", "jpeg", "jfif"]) && self.rotation == 0 && !self.mirror && file_turn == 0 && !adjusted;
         let (slot, ctx) = (self.wallpaper_result.clone(), self.egui_ctx.clone());
-        let fail = |slot: &Arc<Mutex<Option<Result<(), String>>>>, why: &str| {
-            if let Ok(mut s) = slot.lock() {
-                *s = Some(Err(why.to_owned()));
-            }
-        };
-        let grab = if as_is {
-            None
-        } else {
-            let (Some((pw, ph)), Some(jpg)) = (self.picture_size(), wallpaper_path()) else {
-                fail(&slot, "The picture isn't ready yet.");
-                return;
-            };
-            // Its own size; smaller only past what the graphics card takes, or
-            // 50 megapixels
-            let max = MAX_TEX.with(|m| m.get()).max(4096) as f64;
-            let s = (max / pw).min(max / ph).min((50.0e6 / (pw * ph)).sqrt()).min(1.0);
-            let (w, h) = (((pw * s).round() as i32).max(1), ((ph * s).round() as i32).max(1));
-            if w > u16::MAX as i32 || h > u16::MAX as i32 {
-                fail(&slot, "The picture is too big.");
-                return;
-            }
+        let grab = (!as_is).then(|| {
             let (tx, rx) = std::sync::mpsc::channel();
             if let Ok(mut g) = WALLPAPER_GRAB.lock() {
-                *g = Some(WallpaperGrab { w, h, reply: tx });
+                *g = Some(WallpaperGrab { reply: tx });
             }
             ctx.request_repaint();
-            Some((rx, w, h, jpg))
-        };
-        let _ = std::thread::Builder::new().name("wallpaper".into()).spawn(move || {
+            rx
+        });
+        let started = std::thread::Builder::new().name("wallpaper".into()).spawn(move || {
             let result = match grab {
                 None => {
                     if taskbar::set_wallpaper(&path) { Ok(()) } else { Err("Windows didn't take it.".to_owned()) }
                 }
-                Some((rx, w, h, jpg)) => match rx.recv_timeout(std::time::Duration::from_secs(10)) {
-                    Ok(Some(rgba)) => {
-                        let saved = jpeg_encoder::Encoder::new_file(&jpg, 95).and_then(|mut enc| {
-                            enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
-                            enc.encode(&rgba, w as u16, h as u16, jpeg_encoder::ColorType::Rgba)
-                        });
-                        if saved.is_err() {
-                            Err("The picture couldn't be saved for the wallpaper.".to_owned())
-                        } else if taskbar::set_wallpaper(&jpg.to_string_lossy()) {
-                            // (the one set before, and older names: gone)
-                            if let Some(dir) = jpg.parent() {
-                                for old in ["wallpaper-1.jpg", "wallpaper-2.jpg", "wallpaper-1.png", "wallpaper-2.png", "wallpaper.png", "wallpaper-saving.png"] {
-                                    let f = dir.join(old);
-                                    if f != jpg {
-                                        let _ = std::fs::remove_file(f);
+                Some(rx) => match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                    Ok(Some((rgba, w, h))) => match wallpaper_path() {
+                        None => Err("No settings folder to save it in.".to_owned()),
+                        Some(jpg) => {
+                            let saved = jpeg_encoder::Encoder::new_file(&jpg, 95).and_then(|mut enc| {
+                                enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
+                                enc.encode(&rgba, w, h, jpeg_encoder::ColorType::Rgba)
+                            });
+                            if saved.is_err() {
+                                Err("The picture couldn't be saved for the wallpaper.".to_owned())
+                            } else if taskbar::set_wallpaper(&jpg.to_string_lossy()) {
+                                // (the one set before, and older names: gone)
+                                if let Some(dir) = jpg.parent() {
+                                    for old in ["wallpaper-1.jpg", "wallpaper-2.jpg", "wallpaper-1.png", "wallpaper-2.png", "wallpaper.png", "wallpaper-saving.png"] {
+                                        let f = dir.join(old);
+                                        if f != jpg {
+                                            let _ = std::fs::remove_file(f);
+                                        }
                                     }
                                 }
+                                Ok(())
+                            } else {
+                                Err("Windows didn't take it.".to_owned())
                             }
-                            Ok(())
-                        } else {
-                            Err("Windows didn't take it.".to_owned())
                         }
-                    }
+                    },
                     _ => {
                         // (not drawn after all: nothing left waiting for the next drawing)
                         if let Ok(mut g) = WALLPAPER_GRAB.lock() {
@@ -2394,8 +2401,15 @@ impl FluentMediaPlayer {
             if let Ok(mut s) = slot.lock() {
                 *s = Some(result);
             }
+            WALLPAPER_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
             ctx.request_repaint();
         });
+        if started.is_err() {
+            if let Ok(mut g) = WALLPAPER_GRAB.lock() {
+                *g = None;
+            }
+            WALLPAPER_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     /// Send rotation / mirroring to mpv (and the thumbnail player, so previews match)
@@ -3313,8 +3327,8 @@ impl FluentMediaPlayer {
             if here && w > 0 && h > 0 {
                 // (a grid photo whose turn mpv now does itself, should a newer mpv
                 // learn to: not turned a second time here)
-                if turn != 0 && self.heif.as_ref().is_some_and(|(p, t)| *p == self.current_file && *t != 0) {
-                    self.heif = Some((self.current_file.clone(), 0));
+                if turn != 0 && self.heif.as_ref().is_some_and(|(p, v)| *p == self.current_file && v.turn != 0) {
+                    self.heif = Some((self.current_file.clone(), GridView::default()));
                     self.apply_vf();
                 }
                 self.pic_size = (w as f64, h as f64);
