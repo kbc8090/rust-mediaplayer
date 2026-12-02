@@ -95,8 +95,19 @@ eframe/egui 0.37 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
 
 - "Set as wallpaper": JPG/PNG/BMP/TIFF go to Windows untouched. Anything else
   (WebP, AVIF, JXL, HEIC, GIF), or a picture turned / mirrored (by the player
-  or by the file itself), is saved by mpv (`screenshot-to-file … video`: full
-  size, as shown) to `wallpaper-1.png` / `wallpaper-2.png` in the settings
-  folder, used in turn. Not the temp folder: Windows goes back to the file.
-  The bundled ffmpeg.exe can't do it (no decoders). Not yet confirmed on
-  Kyle's PC whether mpv's copy includes a turn made in the player.
+  or by the file itself), is saved by mpv (`screenshot-to-file … video` with
+  `screenshot-sw=yes`: the decoded picture after the video filters, full size,
+  no GPU) to `wallpaper-1.png` / `wallpaper-2.png` in the settings folder,
+  used in turn. Not the temp folder: Windows goes back to the file. mpv's copy
+  isn't turned by video-rotate / the file's own turn, so the player turns the
+  PNG itself (`turn_png`). The GPU screenshot (without `screenshot-sw`) gave
+  Kyle a black wallpaper. The bundled ffmpeg.exe can't do it (no decoders).
+
+## HEIC / AVIF grid photos (every iPhone photo)
+
+- The main picture is a grid of tiles. mpv joins them (an xstack graph) but
+  ignores the grid's turn (FFmpeg puts it on the stream group, mpv only reads
+  streams), and video-rotate is lost in the join. So for these the player
+  reads the turn from the file (`files::heif_grid_turn`) and does it, and R's
+  turns, in the video filters (`transpose`, after `hflip`), with video-rotate 0.
+  Should mpv ever turn them itself (RESTART reports a turn), the player stops.

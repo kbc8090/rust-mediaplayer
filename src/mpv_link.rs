@@ -206,9 +206,10 @@ impl MpvLink {
     }
 
     /// Save the picture showing to `path` (a .png): the decoded picture at its own
-    /// size, as the player shows it (turned, mirrored), not the window's view of
-    /// it. Wait on the answer away from the UI thread: mpv saves it through the
-    /// drawing, so the UI must keep drawing meanwhile.
+    /// size, after the video filters (mirrored, a grid photo turned), but not
+    /// turned by mpv's video-rotate or the file's own turn, nor with Picture &
+    /// Sound's colour changes: it's taken straight from the decoder, not through
+    /// the GPU (see the Job). Wait on the answer away from the UI thread.
     pub fn screenshot(&self, path: &str) -> mpsc::Receiver<bool> {
         let (tx, rx) = mpsc::channel();
         let _ = self.tx.send(Job::Screenshot(path.to_owned(), tx));
@@ -330,6 +331,10 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Snapshot>
                     // (8 bits a colour: a 10-bit HEIC / AVIF would otherwise make
                     // a 16-bit PNG, which the desktop gains nothing from)
                     let _ = m.set_property("screenshot-high-bit-depth", "no");
+                    // (taken from the decoded picture, not drawn by the GPU: that
+                    // way runs on the UI's drawing, with whatever state egui and
+                    // the graphics driver leave, and a wallpaper came out black)
+                    let _ = m.set_property("screenshot-sw", "yes");
                     let ok = m.command("screenshot-to-file", &[&path, "video"]).is_ok();
                     let _ = reply.send(ok);
                 }

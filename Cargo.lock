@@ -2009,6 +2009,7 @@ dependencies = [
  "eframe",
  "egui_glow",
  "libmpv2",
+ "png",
  "raw-window-handle",
  "realfft",
  "serde_json",

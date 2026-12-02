@@ -270,7 +270,10 @@ impl Adjust {
     /// another size). Without it, it's drawn as a JPEG's colours are. The
     /// picture is unchanged (where it's solid, to the bit); see-through parts
     /// show the grey around them, as they did.
-    pub fn vf_chain(&self, mirror: bool, denoise_ok: bool, flatten: bool) -> Option<String> {
+    /// `turn`: degrees clockwise to turn it here, after mirroring (only a HEIC /
+    /// AVIF grid photo, see files::heif_grid_turn; everything else is turned by
+    /// mpv's video-rotate)
+    pub fn vf_chain(&self, mirror: bool, denoise_ok: bool, flatten: bool, turn: i64) -> Option<String> {
         let mut f: Vec<String> = Vec::new();
         if flatten {
             f.push(format!(
@@ -285,6 +288,12 @@ impl Adjust {
         }
         if mirror {
             f.push("hflip".to_owned());
+        }
+        match turn.rem_euclid(360) {
+            90 => f.push("transpose=clock".to_owned()),
+            180 => f.push("hflip,vflip".to_owned()),
+            270 => f.push("transpose=cclock".to_owned()),
+            _ => {}
         }
         (!f.is_empty()).then(|| format!("lavfi=[{}]", f.join(",")))
     }

@@ -926,6 +926,10 @@ struct FluentMediaPlayer {
     /// The picture's size in pixels, and the turn the file itself asks for
     pic_size: (f64, f64),
     pic_turn: i64,
+    /// A HEIC / AVIF grid photo opened (or opening): its path and the turn it
+    /// asks for. Its turning, the file's and R's, is done in the video filters
+    /// (see files::heif_grid_turn).
+    heif: Option<(String, i64)>,
     /// When this file was opened
     pic_since: std::time::Instant,
     /// A picture's file size in bytes (a file on disk only), for the top bar
@@ -1306,6 +1310,7 @@ impl FluentMediaPlayer {
             pic_pan: (0.0, 0.0),
             pic_size: (0.0, 0.0),
             pic_turn: 0,
+            heif: None,
             pic_since: std::time::Instant::now(),
             pic_bytes: None,
             pic_drag: false,
@@ -1670,6 +1675,7 @@ impl FluentMediaPlayer {
         // Both before it's opened: its first drawing is already right.
         self.denoise_ok = false;
         self.flatten = needs_flatten(path);
+        self.heif = heif_grid_turn(path).map(|t| (path.to_owned(), t));
         self.apply_vf();
         // Read-ahead. A file on disk is read in an instant, so mpv keeps only a few
         // seconds of it (little memory). A link gets mpv's network cache: it reads
@@ -1910,7 +1916,8 @@ impl FluentMediaPlayer {
 
     /// Picture filters plus mirroring, as one filter chain
     fn apply_vf(&mut self) {
-        let chain = self.adjust.vf_chain(self.mirror, self.denoise_ok, self.flatten);
+        let turn = self.heif.as_ref().map_or(0, |(_, t)| t + self.rotation as i64);
+        let chain = self.adjust.vf_chain(self.mirror, self.denoise_ok, self.flatten, turn);
         if chain != self.last_vf {
             match &chain {
                 Some(c) => self.link.command("vf", &["set", c]),
@@ -2027,6 +2034,12 @@ impl FluentMediaPlayer {
     /// A picture is showing (picture mode: zoom tools in place of the controls)
     pub(crate) fn is_picture(&self) -> bool {
         self.has_file && media_kind(&self.current_file) == Some(MediaKind::Image)
+    }
+
+    /// The turn a HEIC / AVIF grid photo at `path` asks for, done in the video
+    /// filters (0 for anything else: mpv turns those itself, see pic_turn)
+    fn heif_turn_of(&self, path: &str) -> i64 {
+        self.heif.as_ref().filter(|(p, _)| p == path).map_or(0, |(_, t)| *t)
     }
 
     /// The picture's size as shown, turned by the file's own rotation and by R
@@ -2281,6 +2294,14 @@ impl FluentMediaPlayer {
             && self.rotation == 0
             && !self.mirror
             && file_turn == 0;
+        // mpv's copy comes mirrored (and a HEIC / AVIF grid photo turned: both are
+        // done in its video filters), but not turned by mpv: that turn is done to
+        // the PNG here (the file's own, then R's; after mirroring, as shown)
+        let turn = if self.heif.as_ref().is_some_and(|(p, _)| *p == path) {
+            0
+        } else {
+            (file_turn + self.rotation as i64).rem_euclid(360)
+        };
         let (slot, ctx) = (self.wallpaper_result.clone(), self.egui_ctx.clone());
         let shot = if as_is {
             None
@@ -2305,7 +2326,7 @@ impl FluentMediaPlayer {
                     if taskbar::set_wallpaper(&path) { Ok(()) } else { Err("Windows didn't take it.".to_owned()) }
                 }
                 Some((out, rx)) => match rx.recv_timeout(std::time::Duration::from_secs(20)) {
-                    Ok(true) if out.is_file() => {
+                    Ok(true) if out.is_file() && (turn == 0 || turn_png(&out, turn).is_ok()) => {
                         if taskbar::set_wallpaper(&out.to_string_lossy()) {
                             // (the one set before, and the old single name: gone)
                             if let Some(dir) = out.parent() {
@@ -2333,8 +2354,9 @@ impl FluentMediaPlayer {
 
     /// Send rotation / mirroring to mpv (and the thumbnail player, so previews match)
     fn apply_view(&mut self) {
-        // video-rotate adds to any rotation the file itself asks for (phone videos)
-        self.link.set("video-rotate", self.rotation);
+        // video-rotate adds to any rotation the file itself asks for (phone videos).
+        // (A HEIC / AVIF grid photo: turned in the video filters instead.)
+        self.link.set("video-rotate", if self.heif.is_some() { 0 } else { self.rotation });
         self.apply_vf();
         self.thumbs.set_view(self.rotation, self.mirror);
         if self.is_picture() {
@@ -2910,6 +2932,7 @@ impl FluentMediaPlayer {
         // (its filters as it will have them, see load_entry)
         self.denoise_ok = false;
         self.flatten = needs_flatten(&path);
+        self.heif = heif_grid_turn(&path).map(|t| (path.clone(), t));
         self.apply_vf();
         self.link.command("loadfile", &[&path, "replace", "-1", picture_options(&path)]);
         self.preload = Some(Preload { path, delta, source, restarts });
@@ -2943,6 +2966,7 @@ impl FluentMediaPlayer {
         let path = self.current_file.clone();
         self.denoise_ok = false;
         self.flatten = needs_flatten(&path);
+        self.heif = heif_grid_turn(&path).map(|t| (path.clone(), t));
         self.apply_vf();
         self.link.command("loadfile", &[&path, "replace", "-1", picture_options(&path)]);
     }
@@ -3227,8 +3251,14 @@ impl FluentMediaPlayer {
         if self.is_picture() {
             let r = mpv_link::RESTART.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if r.0 == self.current_file && r.1 > 0 && r.2 > 0 {
+                // (a grid photo whose turn mpv now does itself, should a newer mpv
+                // learn to: not turned a second time here)
+                if r.3 != 0 && self.heif.as_ref().is_some_and(|(p, t)| *p == r.0 && *t != 0) {
+                    self.heif = Some((r.0.clone(), 0));
+                    self.apply_vf();
+                }
                 self.pic_size = (r.1 as f64, r.2 as f64);
-                self.pic_turn = r.3;
+                self.pic_turn = r.3 + self.heif_turn_of(&r.0);
             }
         }
         if let Some(mut h) = self.hold {
@@ -3411,7 +3441,7 @@ impl FluentMediaPlayer {
             let late = self.pic_size == (0.0, 0.0) && self.pic_since.elapsed().as_secs_f32() > 0.5;
             if same_file && snap.width > 0 && snap.height > 0 && self.is_picture() && late {
                 self.pic_size = (snap.width as f64, snap.height as f64);
-                self.pic_turn = snap.rotate;
+                self.pic_turn = snap.rotate + self.heif_turn_of(&snap.path);
             }
             let pixels = if same_file { snap.dwidth.max(0) * snap.dheight.max(0) } else { 0 };
             let ok = pixels > 0 && pixels <= 1920 * 1088;
@@ -4615,6 +4645,44 @@ fn hit_edge(p: Pos2, screen: Rect) -> Option<(egui::viewport::ResizeDirection, e
 }
 
 // ── Windows accent colour ─────────────────────────────────────────────────────
+/// Turn the PNG at `path` `turn` degrees clockwise (90, 180 or 270), in place
+fn turn_png(path: &Path, turn: i64) -> Result<(), String> {
+    let err = |e: &dyn std::fmt::Display| e.to_string();
+    let file = std::fs::File::open(path).map_err(|e| err(&e))?;
+    // (no 64 MB cap: a 48-megapixel photo is about 150 MB of pixels)
+    let mut dec = png::Decoder::new_with_limits(std::io::BufReader::new(file), png::Limits { bytes: 2 << 30 });
+    dec.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = dec.read_info().map_err(|e| err(&e))?;
+    let mut buf = vec![0u8; reader.output_buffer_size().ok_or("too big")?];
+    let info = reader.next_frame(&mut buf).map_err(|e| err(&e))?;
+    let (w, h) = (info.width as usize, info.height as usize);
+    let bpp = info.color_type.samples();
+    let line = info.line_size;
+    let (nw, nh) = if turn % 180 == 90 { (h, w) } else { (w, h) };
+    let mut out = vec![0u8; nw * nh * bpp];
+    for y in 0..h {
+        for x in 0..w {
+            let (nx, ny) = match turn {
+                90 => (h - 1 - y, x),
+                180 => (w - 1 - x, h - 1 - y),
+                270 => (y, w - 1 - x),
+                _ => (x, y),
+            };
+            let s = y * line + x * bpp;
+            let d = (ny * nw + nx) * bpp;
+            out[d..d + bpp].copy_from_slice(&buf[s..s + bpp]);
+        }
+    }
+    drop(reader);
+    let file = std::fs::File::create(path).map_err(|e| err(&e))?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), nw as u32, nh as u32);
+    enc.set_color(info.color_type);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().map_err(|e| err(&e))?;
+    writer.write_image_data(&out).map_err(|e| err(&e))?;
+    writer.finish().map_err(|e| err(&e))
+}
+
 /// Where a converted wallpaper is saved: in the settings folder (Windows keeps
 /// going back to the file, e.g. when the screen size changes, so not somewhere
 /// temporary). Two names, used in turn, so Windows never sees the file it's

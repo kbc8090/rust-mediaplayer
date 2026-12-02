@@ -260,6 +260,149 @@ pub(crate) fn has_ext(path: &str, exts: &[&str]) -> bool {
         .is_some_and(|e| exts.iter().any(|x| x.eq_ignore_ascii_case(e)))
 }
 
+/// A HEIC / HEIF / AVIF whose main picture is a grid of tiles (every iPhone
+/// photo: 4032×3024 as 48 tiles of 512×512): how far it asks to be turned,
+/// in degrees clockwise (0, 90, 180, 270). None for any other file.
+///
+/// mpv puts such a grid back together itself, but doesn't turn it: FFmpeg
+/// hands over the turn with the grid as a whole, where mpv doesn't look, so an
+/// upright photo showed on its side. Nor does mpv's own turning (video-rotate)
+/// reach it: that turns each tile, and the step joining them drops it. So for
+/// these the player turns the joined picture in the video filters (see
+/// Adjust::vf_chain), like mirroring.
+pub(crate) fn heif_grid_turn(path: &str) -> Option<i64> {
+    use std::io::{Read, Seek, SeekFrom};
+    if !has_ext(path, &["heic", "heif", "hif", "avif"]) || is_url(path) || is_archive_entry(path) {
+        return None;
+    }
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    // The top-level boxes, to the "meta" box (at the start in phone photos)
+    let mut at = 0u64;
+    let meta = loop {
+        if at + 8 > len {
+            return None;
+        }
+        f.seek(SeekFrom::Start(at)).ok()?;
+        let mut h = [0u8; 16];
+        f.read_exact(&mut h[..8]).ok()?;
+        let mut size = u32::from_be_bytes(h[..4].try_into().ok()?) as u64;
+        let mut head = 8;
+        if size == 1 {
+            f.read_exact(&mut h[8..16]).ok()?;
+            size = u64::from_be_bytes(h[8..16].try_into().ok()?);
+            head = 16;
+        } else if size == 0 {
+            size = len - at;
+        }
+        if size < head {
+            return None;
+        }
+        if &h[4..8] == b"meta" {
+            // (a few kB in practice; anything huge isn't what's wanted)
+            if size > 4 << 20 {
+                return None;
+            }
+            let mut body = vec![0u8; (size - head) as usize];
+            f.read_exact(&mut body).ok()?;
+            break body;
+        }
+        at += size;
+    };
+    heif_meta_grid_turn(&meta)
+}
+
+/// heif_grid_turn, from the "meta" box's contents
+fn heif_meta_grid_turn(meta: &[u8]) -> Option<i64> {
+    let be16 = |b: &[u8], i: usize| -> Option<u32> { Some(u16::from_be_bytes(b.get(i..i + 2)?.try_into().ok()?) as u32) };
+    let be32 = |b: &[u8], i: usize| -> Option<u32> { Some(u32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?)) };
+    // The boxes in `b` (each: type, contents)
+    let boxes = |b: &'_ [u8]| -> Vec<([u8; 4], std::ops::Range<usize>)> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 8 <= b.len() {
+            let Some(size) = be32(b, i) else { break };
+            let size = size as usize;
+            if size < 8 || i + size > b.len() {
+                break;
+            }
+            let mut t = [0u8; 4];
+            t.copy_from_slice(&b[i + 4..i + 8]);
+            out.push((t, i + 8..i + size));
+            i += size;
+        }
+        out
+    };
+    // (meta is a "full box": 4 bytes of version and flags first)
+    let top = boxes(meta.get(4..)?);
+    let find = |list: &[([u8; 4], std::ops::Range<usize>)], name: &[u8; 4]| list.iter().find(|(t, _)| t == name).map(|(_, r)| r.clone());
+    let off = |r: std::ops::Range<usize>| r.start + 4..r.end + 4;
+
+    // The main picture's item number
+    let pitm = &meta[off(find(&top, b"pitm")?)];
+    let primary = if pitm.first()? == &0 { be16(pitm, 4)? } else { be32(pitm, 4)? };
+
+    // Its type, from the item list: a grid (or overlay) of tiles?
+    let iinf = &meta[off(find(&top, b"iinf")?)];
+    let entries_at = if iinf.first()? == &0 { 6 } else { 8 };
+    let mut kind = None;
+    for (t, r) in boxes(iinf.get(entries_at..)?) {
+        if &t != b"infe" {
+            continue;
+        }
+        let e = &iinf[entries_at..][r];
+        match e.first()? {
+            2 | 3 => {
+                let (id, ty_at) = if *e.first()? == 2 { (be16(e, 4)?, 8) } else { (be32(e, 4)?, 10) };
+                if id == primary {
+                    kind = e.get(ty_at..ty_at + 4).map(|k| k.to_vec());
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !matches!(kind.as_deref(), Some(b"grid") | Some(b"iovl")) {
+        return None;
+    }
+
+    // Its properties: an "irot" among them is the turn (anticlockwise quarters)
+    let iprp_r = off(find(&top, b"iprp")?);
+    let iprp = &meta[iprp_r.clone()];
+    let inner = boxes(iprp);
+    let ipco = find(&inner, b"ipco")?;
+    let props = boxes(&iprp[ipco.clone()]);
+    let mut turn = 0;
+    for (t, r) in &inner {
+        if t != b"ipma" {
+            continue;
+        }
+        let m = &iprp[r.clone()];
+        let (version, flags) = (*m.first()?, be32(m, 0)? & 0xFF_FFFF);
+        let count = be32(m, 4)?;
+        let mut i = 8;
+        for _ in 0..count {
+            let id = if version < 1 { be16(m, i)? } else { be32(m, i)? };
+            i += if version < 1 { 2 } else { 4 };
+            let n = *m.get(i)? as usize;
+            i += 1;
+            for _ in 0..n {
+                let index = if flags & 1 != 0 { be16(m, i)? & 0x7FFF } else { (*m.get(i)? & 0x7F) as u32 };
+                i += if flags & 1 != 0 { 2 } else { 1 };
+                if id == primary && index > 0 {
+                    if let Some((t, r)) = props.get(index as usize - 1) {
+                        if t == b"irot" {
+                            let quarters = (*iprp[ipco.clone()].get(r.start)? & 3) as i64;
+                            turn = (360 - quarters * 90) % 360;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(turn)
+}
+
 /// Whether a picture reaches mpv's drawing with a transparency channel, as far
 /// as its first bytes tell (a PNG or WebP's header). Not whether it looks
 /// see-through: an all-solid RGBA PNG has the channel all the same, and mpv
