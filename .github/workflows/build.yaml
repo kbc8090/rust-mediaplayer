@@ -368,7 +368,10 @@ jobs:
 
       # The same package as a release, always at one link:
       # https://github.com/kbc8090/rust-mediaplayer/releases/download/latest/RustMediaPlayer-windows.zip
-      # (replaced by each build of main; the numbered releases are left alone)
+      # (updated by each build of main; the numbered releases are left alone).
+      # One release kept and updated in place: deleting and re-creating it on
+      # every build left it missing from the Releases page's list, and the link
+      # briefly broken while it happened.
       - name: Publish as the Latest Release
         if: github.ref == 'refs/heads/main'
         shell: bash
@@ -376,8 +379,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           (cd target/bundle && 7z a -tzip ../../RustMediaPlayer-windows.zip . > /dev/null)
-          gh release delete latest --yes --cleanup-tag || true
-          gh release create latest RustMediaPlayer-windows.zip \
-            --title "Latest build" \
-            --target "$GITHUB_SHA" \
-            --notes "Built from $(git log -1 --format='%h: %s' "$GITHUB_SHA") on $(date -u '+%Y-%m-%d %H:%M UTC')."
+          notes="Built from $(git log -1 --format='%h: %s' "$GITHUB_SHA") on $(date -u '+%Y-%m-%d %H:%M UTC')."
+          # The tag moved to this build's commit
+          git tag -f latest "$GITHUB_SHA"
+          git push -f origin refs/tags/latest
+          if gh release view latest > /dev/null 2>&1; then
+            gh release upload latest RustMediaPlayer-windows.zip --clobber
+            gh release edit latest --title "Latest build" --notes "$notes" --latest
+          else
+            gh release create latest RustMediaPlayer-windows.zip --title "Latest build" --target "$GITHUB_SHA" --notes "$notes" --latest
+          fi

@@ -630,7 +630,8 @@ pub(crate) fn draw_speed_menu(app: &mut FluentMediaPlayer, ctx: &egui::Context) 
 /// Decoder / video details (toggle with I) — shows whether hardware decoding is active
 /// The info overlay (Tab): a frosted panel like the menus, with sections, bold
 /// labels and a value column
-pub(crate) fn draw_info_overlay(ctx: &egui::Context, rows: &[InfoRow], alpha: f32) {
+/// (`video`: a video is open, so the footer mentions H, the decoding method)
+pub(crate) fn draw_info_overlay(ctx: &egui::Context, rows: &[InfoRow], alpha: f32, video: bool) {
     if rows.is_empty() {
         return;
     }
@@ -665,7 +666,7 @@ pub(crate) fn draw_info_overlay(ctx: &egui::Context, rows: &[InfoRow], alpha: f3
         *w = w.max(value_now);
         *w
     });
-    let footer = "Tab to close  \u{b7}  H for the next decoding method";
+    let footer = if video { "Tab to close  \u{b7}  H for the next decoding method" } else { "Tab to close" };
     let width = (PAD_X * 2.0 + label_w + COL_GAP + value_w).max(width_of(footer, &foot_font) + PAD_X * 2.0).ceil();
     let content_h: f32 = rows
         .iter()

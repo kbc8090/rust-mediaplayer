@@ -4459,7 +4459,7 @@ impl FluentMediaPlayer {
         let info_visible = self.show_info && self.has_file && !self.mpv_info.is_empty();
         let info_t = ctx.animate_bool_with_time(egui::Id::unique("info_fade"), info_visible, 0.12);
         if info_t > 0.0 {
-            draw_info_overlay(ctx, &self.info_rows, info_t);
+            draw_info_overlay(ctx, &self.info_rows, info_t, !self.is_picture() && !self.is_music());
             if info_visible {
                 ctx.request_repaint_after(std::time::Duration::from_millis(500));
             }
