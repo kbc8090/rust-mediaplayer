@@ -632,11 +632,6 @@ pub(crate) fn draw_speed_menu(app: &mut FluentMediaPlayer, ctx: &egui::Context) 
 /// labels and a value column
 /// (`video`: a video is open, so the footer mentions H, the decoding method;
 /// `file`: the file it's about, see the value column's width)
-/// The height of one line of text in `font`
-fn line_height(p: &egui::Painter, font: &FontId) -> f32 {
-    p.layout_no_wrap("Ag".to_owned(), font.clone(), Color32::WHITE).size().y
-}
-
 pub(crate) fn draw_info_overlay(ctx: &egui::Context, rows: &[InfoRow], alpha: f32, video: bool, file: &str) {
     if rows.is_empty() {
         return;
@@ -647,8 +642,6 @@ pub(crate) fn draw_info_overlay(ctx: &egui::Context, rows: &[InfoRow], alpha: f3
     const HEAD_H: f32 = 26.0;
     const COL_GAP: f32 = 18.0;
     const FOOT_H: f32 = 30.0;
-    /// The widest a value goes; longer ones (a long file name) wrap onto more lines
-    const VALUE_MAX: f32 = 380.0;
     let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("info_osd")));
     let label_font = FontId::new(13.0, FontFamily::Name("semibold".into()));
     let value_font = FontId::proportional(13.0);
@@ -662,23 +655,13 @@ pub(crate) fn draw_info_overlay(ctx: &egui::Context, rows: &[InfoRow], alpha: f3
         .iter()
         .filter_map(|r| if let InfoRow::Item(l, _) = r { Some(width_of(l, &label_font)) } else { None })
         .fold(0.0_f32, f32::max);
-    // Each value laid out, wrapped past VALUE_MAX (anywhere: a long file name
-    // often has no spaces to break at)
-    let galleys: Vec<Option<std::sync::Arc<egui::Galley>>> = rows
-        .iter()
-        .map(|r| match r {
-            InfoRow::Item(_, v) => {
-                let mut job = egui::text::LayoutJob::simple(v.clone(), value_font.clone(), value_col, VALUE_MAX);
-                job.wrap.break_anywhere = true;
-                Some(p.layout_job(job))
-            }
-            InfoRow::Section(_) => None,
-        })
-        .collect();
     // The value column only ever grows while the panel shows one file: numbers
     // changing width every refresh would otherwise make the whole panel twitch.
     // Another file starts afresh (one long name kept it wide for all after it).
-    let value_now = galleys.iter().flatten().map(|g| g.size().x).fold(0.0_f32, f32::max);
+    let value_now = rows
+        .iter()
+        .filter_map(|r| if let InfoRow::Item(_, v) = r { Some(width_of(v, &value_font)) } else { None })
+        .fold(0.0_f32, f32::max);
     let id = egui::Id::unique("info_value_w");
     let file_key = {
         use std::hash::{Hash, Hasher};
@@ -695,9 +678,6 @@ pub(crate) fn draw_info_overlay(ctx: &egui::Context, rows: &[InfoRow], alpha: f3
         *w = w.max(value_now);
         *w
     });
-    // (a row as tall as its value's lines, at least ROW_H)
-    let line_h = line_height(&p, &value_font);
-    let row_h = |g: &Option<std::sync::Arc<egui::Galley>>| g.as_ref().map_or(ROW_H, |g| ROW_H + (g.size().y - line_h).max(0.0));
     let footer = if video { "Tab to close  \u{b7}  H for the next decoding method" } else { "Tab to close" };
     let width = (PAD_X * 2.0 + label_w + COL_GAP + value_w).max(width_of(footer, &foot_font) + PAD_X * 2.0).ceil();
     let content_h: f32 = rows
@@ -706,7 +686,7 @@ pub(crate) fn draw_info_overlay(ctx: &egui::Context, rows: &[InfoRow], alpha: f3
         .map(|(i, r)| match r {
             InfoRow::Section(_) if i == 0 => HEAD_H - 6.0,
             InfoRow::Section(_) => HEAD_H,
-            InfoRow::Item(..) => row_h(&galleys[i]),
+            InfoRow::Item(..) => ROW_H,
         })
         .sum();
     let screen = ctx.viewport_rect();
@@ -733,14 +713,11 @@ pub(crate) fn draw_info_overlay(ctx: &egui::Context, rows: &[InfoRow], alpha: f3
                 p.text(pos2(x, y + h - 9.0), Align2::LEFT_CENTER, name.to_uppercase(), head_font.clone(), dim);
                 y += h;
             }
-            InfoRow::Item(label, _) => {
+            InfoRow::Item(label, value) => {
                 let cy = y + ROW_H / 2.0;
                 p.text(pos2(x, cy), Align2::LEFT_CENTER, *label, label_font.clone(), label_col);
-                // (its first line level with the label; more lines below)
-                if let Some(g) = &galleys[i] {
-                    p.galley(pos2(vx, cy - line_h / 2.0), g.clone(), value_col);
-                }
-                y += row_h(&galleys[i]);
+                p.text(pos2(vx, cy), Align2::LEFT_CENTER, value, value_font.clone(), value_col);
+                y += ROW_H;
             }
         }
     }
