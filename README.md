@@ -4,9 +4,10 @@
 
 # Rust Media Player
 
-**A fast, good-looking video and music player for Windows, built on mpv.**
+**A fast, good-looking video, music and picture player for Windows, built on mpv.**
 
-Plays just about anything: local files, YouTube and other sites, music with a live visualizer.
+Plays just about anything: local files, YouTube and other sites, music with a live visualizer,
+and pictures with smooth zoom.
 No clutter, no history, no telemetry.
 
 [![Build](https://github.com/kbc8090/rust-mediaplayer/actions/workflows/build.yaml/badge.svg)](https://github.com/kbc8090/rust-mediaplayer/actions/workflows/build.yaml)
@@ -21,9 +22,9 @@ No clutter, no history, no telemetry.
 
 ## Highlights
 
-- **Plays nearly everything.** Videos, music and pictures, through [mpv](https://mpv.io) and its
-  hardware decoding: MP4, MKV, AVI, WebM, MP3, FLAC, AAC, Opus, JPG, PNG, GIF, M3U playlists
-  and more.
+- **Plays nearly everything.** Videos, music and pictures, through [mpv](https://mpv.io): MP4,
+  MKV, AVI, WebM, MP3, FLAC, AAC, Opus, JPG, PNG, GIF, WebP, AVIF, HEIC, M3U playlists and more.
+  Even straight out of **.zip, .rar and .7z** archives, without unpacking them.
 - **Online video.** Paste a YouTube (or other site) link and it plays, using
   [yt-dlp](https://github.com/yt-dlp/yt-dlp). Pick the quality, codec and audio language, save the
   video, or save just a clip of it. Live streams show as **● Live**.
@@ -33,6 +34,8 @@ No clutter, no history, no telemetry.
 - **Playlists that keep up.** Open or drop a handful of files and they become a playlist in the
   same order Explorer shows them. A slide-out panel shows each song's progress, with
   shuffle and replay.
+- **A proper picture viewer.** Smooth zoom and panning, fit or actual size, rotate, mirror,
+  set as wallpaper, and arrows to step through the folder.
 - **Looks like it belongs on Windows 11.** A frameless window with your Windows accent colour,
   frosted-glass menus, snapping to screen edges, and controls on the taskbar thumbnail.
 
@@ -49,6 +52,10 @@ No clutter, no history, no telemetry.
 - **Picture & Sound** (`E`): brightness, contrast, colour temperature, sharpening, denoising,
   debanding, deinterlacing, smooth motion and high-quality upscaling
 - Frame-by-frame stepping (`D` / `F`), rotating, mirroring, playback speed and subtitles
+- Hardware decoding when you want it (`H`). It's off by default: software decoding starts files
+  faster and avoids some graphics drivers' glitches
+- Skipping with `←` / `→` shows how far you jumped, where you are and how long the video is
+  (`+5 sec | 1:02 / 3:21`)
 - **Save clip as**: mark a start and end on the seek bar and save just that part of any video,
   local or online
 
@@ -64,7 +71,24 @@ No clutter, no history, no telemetry.
 - **Bars, Wave or Circle** visualizers, drawn from the music itself (low CPU, no GPU-heavy effects)
 - **Album art** screen with the cover, or a slowly drifting details card when a song has none
 - The song's details from its tags, and its format and bitrate in the title bar
-- A **10-band equalizer**, volume normalizing, night mode, dialogue boost, crossfeed and more
+- A **10-band equalizer**, night mode, dialogue boost, crossfeed and more. (Normalize volume
+  evens out videos only: songs keep their own loud and quiet parts.)
+- **Choose where the sound plays** (speakers, TV, headphones) in Picture & Sound. If that device
+  isn't connected, the Windows default plays instead.
+
+## Pictures
+
+<!-- A photo open with the picture toolbar showing at the bottom and the mouse
+     over the right-hand arrow, so the arrow shows. -->
+<img src="docs/pictures.png" width="860" alt="A photo open, with the picture toolbar and the next-picture arrow">
+
+- A floating toolbar: previous / next, zoom, **fit to window**, **actual size (1:1)**, rotate,
+  mirror, set as wallpaper and full screen
+- **Smooth zoom** with the mouse wheel, and drag to move around a zoomed picture
+- Step through the folder with `←` / `→` or the arrows at the window's sides
+- Small pictures open at their own size instead of being blown up; double-click a picture to
+  switch between fitting the window and its own size
+- Phone photos open whole and the right way up
 
 ## Playlists
 
@@ -74,6 +98,8 @@ No clutter, no history, no telemetry.
 
 - Select several files in Explorer and press **Open**, or drag them in: they play as a playlist,
   in Explorer's order
+- Drop a **folder** to play everything in it, or an **archive** (.zip, .rar, .7z) to play what's
+  inside. One with several kinds of files asks which to play.
 - `.m3u` playlists, shuffle, "replay when it ends", and a small **Up next** card
 - The playing song's row fills as it plays
 
@@ -105,21 +131,23 @@ and a small FFmpeg for saving clips. Nothing is installed.
 |---|---|---|---|---|
 | `Space` | Play / pause | | `Ctrl+O` | Open file |
 | `←` `→` | Back / forward 5 seconds | | `Ctrl+U` | Open URL |
-| `↑` `↓` / wheel | Volume | | `Ctrl+V` | Play a copied link |
+| `←` `→` (pictures) | Previous / next picture | | `Ctrl+V` | Play a copied link |
+| `↑` `↓` / wheel | Volume (pictures: wheel zooms) | | | |
 | `M` | Mute | | `Ctrl+S` | Save video (online videos) |
 | `P` / `N` | Previous / next file | | `Ctrl+Shift+S` | Save clip |
 | `D` / `F` | Previous / next frame | | `[` `]` | Clip start / end at the playhead |
 | `Enter` / double-click | Full screen | | `Z` | Zoom the seek bar around the clip |
 | `Esc` | Leave full screen / close menu | | `E` | Picture & Sound |
 | `R` | Rotate 90° | | `L` | Playlist |
-| Right-click | Main menu | | `Tab` | Video info |
+| Right-click | Main menu (on a song in the playlist: seek it) | | `Tab` | Video info |
 | Media keys | Play / pause, next, previous | | `H` | Next decoding method |
 
 ## Privacy
 
 - No recent-files list and no watch history: nothing about what you play is saved.
 - No telemetry, accounts or ads.
-- Settings are plain text files in `%APPDATA%\rust-mediaplayer`. Delete the folder and the
+- Settings are plain text files in `%APPDATA%\rust-mediaplayer` (including where the window
+  goes, remembered separately for videos, pictures and music). Delete the folder and the
   player starts fresh.
 - The only network access is what you ask for: opening an online link (through yt-dlp), and
   fetching a newer yt-dlp when a link fails because the site has changed.
