@@ -1607,7 +1607,7 @@ fn gradient_text(p: &egui::Painter, centre: Pos2, text: &str, font: FontId, colo
     let w = g.size().x.max(1.0);
     // (a galley's vertices are relative to it, their texture coordinates in
     // font-atlas pixels: the same conversion egui makes when it draws text)
-    let [tw, th] = p.ctx().fonts(|f| f.font_image_size());
+    let [tw, th] = p.ctx().fonts(|f| f.font_image_resolution());
     let uv_scale = vec2(1.0 / tw as f32, 1.0 / th as f32);
     for row in &g.rows {
         let mut m = row.visuals.mesh.clone();

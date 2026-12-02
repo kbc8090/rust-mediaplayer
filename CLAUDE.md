@@ -1,7 +1,7 @@
 # Notes for Claude
 
 Rust Media Player: a Windows video, music and picture player. Rust,
-eframe/egui 0.37 (OpenGL, "glow"; winit 0.30) for the window and controls, libmpv
+eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmpv
 (libmpv2 crate 7.x) for decoding and drawing the video. The owner is Kyle.
 
 ## Working with Kyle
@@ -77,7 +77,11 @@ eframe/egui 0.37 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   Symphonia can't decode Opus) while one plays, current + next only. Spotify's
   own API needs Premium since Feb 2026 (Kyle has none); DRM rules out its audio.
 
-## egui 0.37: kept looking and behaving as under 0.27 (moved Nov 2026)
+## egui 0.37 / 0.38: kept looking and behaving as under 0.27 (moved Nov 2026)
+
+- 0.38 (Dec 2026) needed only a rename (`font_image_resolution`). It no longer
+  redraws when the window is moved (the position is read on the next frame:
+  saving it still works); single-line TextEdits are centred and pixel-snapped.
 
 - `crate::white_alpha` / `crate::rgba_unmultiplied` instead of
   `Color32::from_white_alpha` / `from_rgba_unmultiplied`: 0.37's are far
