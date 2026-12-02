@@ -116,6 +116,7 @@ unsafe fn paint_video(gl: &glow::Context, rc: &mut RenderContext<'static>, x: i3
     if new_frame {
         PIC_NEW.with(|p| p.set(true));
     }
+    grab_for_wallpaper(gl, rc);
     let frame = PIC_FRAME.with(|p| p.get());
     if let PicFrame::View(v) = frame {
         if let Some(drew) = paint_picture(gl, rc, (x, y, w, h), v) {
@@ -431,6 +432,49 @@ thread_local! {
     static WIN_FRAMES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The graphics card's largest texture (0: not asked yet)
     static MAX_TEX: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+/// A picture drawn at full size for "Set as wallpaper", asked for by
+/// set_wallpaper and done by paint_video on the next drawing: mpv draws it there
+/// as it's shown (turned, mirrored, HDR toned down, Picture & Sound's colours).
+/// (mpv's own screenshot command can't: with the render API it only draws one
+/// with "advanced control" on, which the player doesn't use, so it saved the
+/// decoder's copy instead, without mpv's turns or HDR toning.)
+struct WallpaperGrab {
+    /// Size to draw it at (the picture's own, turned; smaller only if it's huge)
+    w: i32,
+    h: i32,
+    /// The picture's pixels (RGBA, top row first), or None if it couldn't be drawn
+    reply: std::sync::mpsc::Sender<Option<Vec<u8>>>,
+}
+
+static WALLPAPER_GRAB: Mutex<Option<WallpaperGrab>> = Mutex::new(None);
+
+/// Draw the picture for a wallpaper, if one was asked for (see WallpaperGrab)
+unsafe fn grab_for_wallpaper(gl: &glow::Context, rc: &mut RenderContext<'static>) {
+    let Some(req) = WALLPAPER_GRAB.lock().ok().and_then(|mut g| g.take()) else { return };
+    let (w, h) = (req.w, req.h);
+    let pixels = make_target(gl, w, h).map(|t| {
+        // (drawn as the picture's own texture is, see paint_picture: then the
+        // texture's first row is the picture's bottom row)
+        gl.disable(glow::SCISSOR_TEST);
+        let _ = rc.render::<*mut std::os::raw::c_void>(t.fbo.0.get() as i32, w, h, true);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.fbo));
+        gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+        let mut buf = vec![0u8; w as usize * h as usize * 4];
+        gl.read_pixels(0, 0, w, h, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut buf)));
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        gl.delete_framebuffer(t.fbo);
+        gl.delete_texture(t.tex);
+        // top row first
+        let row = w as usize * 4;
+        let mut top_down = Vec::with_capacity(buf.len());
+        for r in buf.chunks_exact(row).rev() {
+            top_down.extend_from_slice(r);
+        }
+        top_down
+    });
+    let _ = req.reply.send(pixels);
 }
 
 /// End the process immediately, without running any DLL or runtime shutdown code.
@@ -2276,9 +2320,9 @@ impl FluentMediaPlayer {
     }
 
     /// Make the picture the desktop wallpaper, at full quality. A JPG goes to
-    /// Windows as it is; anything else (or turned / mirrored) is saved by mpv as
-    /// a PNG, as it's shown, and made a JPEG in the settings folder. (Not by the
-    /// bundled ffmpeg.exe: it's built without decoders, see build.yaml.)
+    /// Windows as it is; anything else (or turned / mirrored) is drawn by mpv at
+    /// full size as it's shown and saved as a JPEG in the settings folder. (Not
+    /// by the bundled ffmpeg.exe: it's built without decoders, see build.yaml.)
     pub(crate) fn set_wallpaper(&mut self) {
         let path = self.current_file.clone();
         // (a phone photo held upright: turned by the file itself, which Windows
@@ -2288,75 +2332,77 @@ impl FluentMediaPlayer {
             if r.0 == path { r.3 } else { 0 }
         };
         // A JPG as it is: handed to Windows untouched. Anything else (PNG, WebP,
-        // AVIF, JXL, HEIC, GIF, ...), or turned or mirrored: mpv saves the picture
-        // as it's shown, at its full size, as a PNG, which is made a JPEG for
-        // Windows. (A 12-megapixel photo as a PNG is over 20 MB, and Windows 10
-        // shows a PNG that big as a black wallpaper; the same as a JPEG it takes.
-        // It saves every wallpaper as a JPEG of its own anyway.)
-        let as_is = has_ext(&path, &["jpg", "jpeg", "jfif"])
-            && self.rotation == 0
-            && !self.mirror
-            && file_turn == 0;
-        // mpv's copy comes as shown, turned and mirrored. Only if mpv fell back to
-        // saving it straight from the decoder are mpv's turns missing (the file's
-        // own, R's; a HEIC / AVIF grid photo's are done in the filters, so there):
-        // then its shape is the wrong way round and it's turned here (90 or 270;
-        // a half turn can't be told apart, and that fallback is rare)
-        let turn = if self.heif.as_ref().is_some_and(|(p, _)| *p == path) {
-            0
-        } else {
-            (file_turn + self.rotation as i64).rem_euclid(360)
-        };
-        let shown = self.picture_size().map(|(w, h)| (w.round() as usize, h.round() as usize));
+        // AVIF, JXL, HEIC, GIF, ...), or turned or mirrored: mpv draws the picture
+        // at its full size as it's shown (see WallpaperGrab), and that's saved as
+        // a JPEG for Windows. (A 12-megapixel photo as a PNG is over 20 MB, and
+        // Windows 10 shows a PNG that big as a black wallpaper; as a JPEG it takes
+        // it. It saves every wallpaper as a JPEG of its own anyway.)
+        let as_is = has_ext(&path, &["jpg", "jpeg", "jfif"]) && self.rotation == 0 && !self.mirror && file_turn == 0;
         let (slot, ctx) = (self.wallpaper_result.clone(), self.egui_ctx.clone());
-        let shot = if as_is {
-            None
-        } else {
-            match wallpaper_paths() {
-                Some((png, jpg)) => {
-                    let _ = std::fs::remove_file(&png);
-                    let rx = self.link.screenshot(&png.to_string_lossy());
-                    Some((png, jpg, rx))
-                }
-                None => {
-                    if let Ok(mut s) = slot.lock() {
-                        *s = Some(Err("No settings folder to save it in.".to_owned()));
-                    }
-                    return;
-                }
+        let fail = |slot: &Arc<Mutex<Option<Result<(), String>>>>, why: &str| {
+            if let Ok(mut s) = slot.lock() {
+                *s = Some(Err(why.to_owned()));
             }
         };
+        let grab = if as_is {
+            None
+        } else {
+            let (Some((pw, ph)), Some(jpg)) = (self.picture_size(), wallpaper_path()) else {
+                fail(&slot, "The picture isn't ready yet.");
+                return;
+            };
+            // Its own size; smaller only past what the graphics card takes, or
+            // 50 megapixels
+            let max = MAX_TEX.with(|m| m.get()).max(4096) as f64;
+            let s = (max / pw).min(max / ph).min((50.0e6 / (pw * ph)).sqrt()).min(1.0);
+            let (w, h) = (((pw * s).round() as i32).max(1), ((ph * s).round() as i32).max(1));
+            if w > u16::MAX as i32 || h > u16::MAX as i32 {
+                fail(&slot, "The picture is too big.");
+                return;
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            if let Ok(mut g) = WALLPAPER_GRAB.lock() {
+                *g = Some(WallpaperGrab { w, h, reply: tx });
+            }
+            ctx.request_repaint();
+            Some((rx, w, h, jpg))
+        };
         let _ = std::thread::Builder::new().name("wallpaper".into()).spawn(move || {
-            let result = match shot {
+            let result = match grab {
                 None => {
                     if taskbar::set_wallpaper(&path) { Ok(()) } else { Err("Windows didn't take it.".to_owned()) }
                 }
-                Some((png, jpg, rx)) => {
-                    let made = match rx.recv_timeout(std::time::Duration::from_secs(20)) {
-                        Ok(true) if png.is_file() => png_to_jpeg(&png, &jpg, turn, shown),
-                        _ => Err("mpv didn't save it".to_owned()),
-                    };
-                    let _ = std::fs::remove_file(&png);
-                    match made {
-                        Ok(()) => {
-                            if taskbar::set_wallpaper(&jpg.to_string_lossy()) {
-                                // (the one set before, and older names: gone)
-                                if let Some(dir) = jpg.parent() {
-                                    for old in ["wallpaper-1.jpg", "wallpaper-2.jpg", "wallpaper-1.png", "wallpaper-2.png", "wallpaper.png"] {
-                                        let f = dir.join(old);
-                                        if f != jpg {
-                                            let _ = std::fs::remove_file(f);
-                                        }
+                Some((rx, w, h, jpg)) => match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                    Ok(Some(rgba)) => {
+                        let saved = jpeg_encoder::Encoder::new_file(&jpg, 95).and_then(|mut enc| {
+                            enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
+                            enc.encode(&rgba, w as u16, h as u16, jpeg_encoder::ColorType::Rgba)
+                        });
+                        if saved.is_err() {
+                            Err("The picture couldn't be saved for the wallpaper.".to_owned())
+                        } else if taskbar::set_wallpaper(&jpg.to_string_lossy()) {
+                            // (the one set before, and older names: gone)
+                            if let Some(dir) = jpg.parent() {
+                                for old in ["wallpaper-1.jpg", "wallpaper-2.jpg", "wallpaper-1.png", "wallpaper-2.png", "wallpaper.png", "wallpaper-saving.png"] {
+                                    let f = dir.join(old);
+                                    if f != jpg {
+                                        let _ = std::fs::remove_file(f);
                                     }
                                 }
-                                Ok(())
-                            } else {
-                                Err("Windows didn't take it.".to_owned())
                             }
+                            Ok(())
+                        } else {
+                            Err("Windows didn't take it.".to_owned())
                         }
-                        Err(_) => Err("The picture couldn't be saved for the wallpaper.".to_owned()),
                     }
-                }
+                    _ => {
+                        // (not drawn after all: nothing left waiting for the next drawing)
+                        if let Ok(mut g) = WALLPAPER_GRAB.lock() {
+                            *g = None;
+                        }
+                        Err("The picture couldn't be drawn for the wallpaper.".to_owned())
+                    }
+                },
             };
             if let Ok(mut s) = slot.lock() {
                 *s = Some(result);
@@ -4658,61 +4704,15 @@ fn hit_edge(p: Pos2, screen: Rect) -> Option<(egui::viewport::ResizeDirection, e
 }
 
 // ── Windows accent colour ─────────────────────────────────────────────────────
-/// The PNG mpv saved at `png`, written to `jpg` as a JPEG at quality 95 with
-/// full colour detail (no chroma subsampling). Turned `turn` degrees clockwise
-/// (90 or 270) only if it isn't the `shown` shape yet (see set_wallpaper).
-fn png_to_jpeg(png: &Path, jpg: &Path, turn: i64, shown: Option<(usize, usize)>) -> Result<(), String> {
-    let err = |e: &dyn std::fmt::Display| e.to_string();
-    let file = std::fs::File::open(png).map_err(|e| err(&e))?;
-    // (no 64 MB cap: a 48-megapixel photo is about 150 MB of pixels)
-    let mut dec = png::Decoder::new_with_limits(std::io::BufReader::new(file), png::Limits { bytes: 2 << 30 });
-    dec.set_transformations(png::Transformations::normalize_to_color8());
-    let mut reader = dec.read_info().map_err(|e| err(&e))?;
-    let mut buf = vec![0u8; reader.output_buffer_size().ok_or("too big")?];
-    let info = reader.next_frame(&mut buf).map_err(|e| err(&e))?;
-    let (w, h) = (info.width as usize, info.height as usize);
-    let (bpp, line) = (info.color_type.samples(), info.line_size);
-    let turn = if turn % 180 == 90 && shown.is_some_and(|s| s == (h, w) && s != (w, h)) { turn } else { 0 };
-    // As RGB (grey copied to all three; any transparency dropped: mpv has laid
-    // see-through pictures onto grey already)
-    let rgb_at = |x: usize, y: usize| -> [u8; 3] {
-        let p = &buf[y * line + x * bpp..];
-        if bpp >= 3 { [p[0], p[1], p[2]] } else { [p[0]; 3] }
-    };
-    let (nw, nh) = if turn % 180 == 90 { (h, w) } else { (w, h) };
-    if nw > u16::MAX as usize || nh > u16::MAX as usize {
-        return Err("too big for a JPEG".to_owned());
-    }
-    let mut out = vec![0u8; nw * nh * 3];
-    for y in 0..h {
-        for x in 0..w {
-            let (nx, ny) = match turn {
-                90 => (h - 1 - y, x),
-                180 => (w - 1 - x, h - 1 - y),
-                270 => (y, w - 1 - x),
-                _ => (x, y),
-            };
-            let d = (ny * nw + nx) * 3;
-            out[d..d + 3].copy_from_slice(&rgb_at(x, y));
-        }
-    }
-    drop(reader);
-    let mut enc = jpeg_encoder::Encoder::new_file(jpg, 95).map_err(|e| err(&e))?;
-    enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
-    enc.encode(&out, nw as u16, nh as u16, jpeg_encoder::ColorType::Rgb).map_err(|e| err(&e))
-}
-
-/// Where a converted wallpaper is made: mpv's PNG (deleted once it's made a
-/// JPEG), and the JPEG Windows is given. In the settings folder: Windows keeps
-/// going back to the file (e.g. when the screen size changes), so not somewhere
-/// temporary. Two JPEG names used in turn, so Windows never sees the file it's
-/// showing change under the same name; the other is deleted once set.
-fn wallpaper_paths() -> Option<(PathBuf, PathBuf)> {
+/// The JPEG a converted wallpaper is saved as. In the settings folder: Windows
+/// keeps going back to the file (e.g. when the screen size changes), so not
+/// somewhere temporary. Two names used in turn, so Windows never sees the file
+/// it's showing change under the same name; the other is deleted once set.
+fn wallpaper_path() -> Option<PathBuf> {
     let dir = settings_path()?.parent()?.to_path_buf();
     let _ = std::fs::create_dir_all(&dir);
     let first = dir.join("wallpaper-1.jpg");
-    let jpg = if first.is_file() { dir.join("wallpaper-2.jpg") } else { first };
-    Some((dir.join("wallpaper-saving.png"), jpg))
+    Some(if first.is_file() { dir.join("wallpaper-2.jpg") } else { first })
 }
 
 fn wide(s: &str) -> Vec<u16> {
