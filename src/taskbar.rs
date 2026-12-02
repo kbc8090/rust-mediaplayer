@@ -739,7 +739,13 @@ pub fn forward_to_running_instance(files: &[String], forward: bool) -> bool {
                 ptr: payload.as_ptr() as *const c_void,
             };
             let mut result = 0usize;
-            SendMessageTimeoutW(hwnd, WM_COPYDATA, 0, &cds as *const _ as isize, 0x2 /* SMTO_ABORTIFHUNG */, 3000, &mut result);
+            let sent = SendMessageTimeoutW(hwnd, WM_COPYDATA, 0, &cds as *const _ as isize, 0x2 /* SMTO_ABORTIFHUNG */, 3000, &mut result);
+            // Not taken (the other player busy or hung for 3 s, or gone): this
+            // launch plays it itself rather than exiting with nothing opened.
+            // (Its window answers 1 for a file it has taken.)
+            if sent == 0 || result != 1 {
+                return false;
+            }
         }
         if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, 9); // SW_RESTORE
@@ -1940,20 +1946,32 @@ unsafe extern "system" {
 }
 
 /// Make the picture at `path` (a file Windows can read: JPG, PNG, BMP, TIFF,
-/// GIF) the desktop wallpaper, filling the screen. Windows normally saves a JPG
-/// it's given again at about 85 % quality; asked for 100 here first.
+/// GIF) the desktop wallpaper, with the fit chosen in Windows' settings (Fill
+/// if none is). Windows normally saves a JPG it's given again at about 85 %
+/// quality; 100 is asked for if no quality is set.
 pub fn set_wallpaper(path: &str) -> bool {
     const HKCU: isize = 0x8000_0001_u32 as i32 as isize;
     const REG_SZ: u32 = 1;
     const REG_DWORD: u32 = 4;
     unsafe {
         let key = wide("Control Panel\\Desktop");
-        let quality: u32 = 100;
-        RegSetKeyValueW(HKCU, key.as_ptr(), wide("JPEGImportQuality").as_ptr(), REG_DWORD, &quality as *const u32 as *const c_void, 4);
-        // Fill: the screen covered, the picture's shape kept (cropped to fit)
-        for (name, value) in [("WallpaperStyle", "10"), ("TileWallpaper", "0")] {
-            let v = wide(value);
-            RegSetKeyValueW(HKCU, key.as_ptr(), wide(name).as_ptr(), REG_SZ, v.as_ptr() as *const c_void, (v.len() * 2) as u32);
+        // (only settings not chosen already: Windows' own "Choose a fit" (Fit,
+        // Center, Span, ...) and quality are left as they are)
+        let has = |name: &str| {
+            let mut len = 0u32;
+            RegGetValueW(HKCU, key.as_ptr(), wide(name).as_ptr(), 0x0000_ffff /* RRF_RT_ANY */, std::ptr::null_mut(), std::ptr::null_mut(), &mut len) == 0 && len > 2
+        };
+        if !has("JPEGImportQuality") {
+            let quality: u32 = 100;
+            RegSetKeyValueW(HKCU, key.as_ptr(), wide("JPEGImportQuality").as_ptr(), REG_DWORD, &quality as *const u32 as *const c_void, 4);
+        }
+        // No fit chosen yet: Fill (the screen covered, the picture's shape kept,
+        // cropped to fit)
+        if !has("WallpaperStyle") {
+            for (name, value) in [("WallpaperStyle", "10"), ("TileWallpaper", "0")] {
+                let v = wide(value);
+                RegSetKeyValueW(HKCU, key.as_ptr(), wide(name).as_ptr(), REG_SZ, v.as_ptr() as *const c_void, (v.len() * 2) as u32);
+            }
         }
         let mut file = wide(path);
         // SPI_SETDESKWALLPAPER; SPIF_UPDATEINIFILE | SPIF_SENDCHANGE (kept after a restart)
