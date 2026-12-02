@@ -23,7 +23,8 @@ No clutter, no history, no telemetry.
 ## Highlights
 
 - **Plays nearly everything.** Videos, music and pictures, through [mpv](https://mpv.io): MP4,
-  MKV, AVI, WebM, MP3, FLAC, AAC, Opus, JPG, PNG, GIF, WebP, AVIF, HEIC, M3U playlists and more.
+  MKV, AVI, WebM, MP3, FLAC, AAC, Opus, JPG, PNG, GIF, WebP, AVIF, HEIC, JPEG XL, M3U playlists and
+  more.
   Even straight out of **.zip, .rar and .7z** archives, without unpacking them.
 - **Online video.** Paste a YouTube (or other site) link and it plays, using
   [yt-dlp](https://github.com/yt-dlp/yt-dlp). Pick the quality, codec and audio language, save the
@@ -88,7 +89,11 @@ No clutter, no history, no telemetry.
 - Step through the folder with `←` / `→` or the arrows at the window's sides
 - Small pictures open at their own size instead of being blown up; double-click a picture to
   switch between fitting the window and its own size
-- Phone photos open whole and the right way up
+- Phone photos open whole and the right way up, iPhone HEIC photos included, and turn and
+  mirror like any other picture
+- **Set as wallpaper** works with any picture the player opens (HEIC, JPEG XL, WebP, AVIF, HDR
+  pictures and more). It's set exactly as you see it: turned, mirrored, with HDR brought down to
+  normal colours.
 
 ## Playlists
 
@@ -147,8 +152,9 @@ and a small FFmpeg for saving clips. Nothing is installed.
 - No recent-files list and no watch history: nothing about what you play is saved.
 - No telemetry, accounts or ads.
 - Settings are plain text files in `%APPDATA%\rust-mediaplayer` (including where the window
-  goes, remembered separately for videos, pictures and music). Delete the folder and the
-  player starts fresh.
+  goes, remembered separately for videos, pictures and music). The one other file there is a
+  converted wallpaper (`wallpaper-1.jpg` or `-2.jpg`), kept because Windows reads it back.
+  Delete the folder and the player starts fresh.
 - The only network access is what you ask for: opening an online link (through yt-dlp), and
   fetching a newer yt-dlp when a link fails because the site has changed.
 
