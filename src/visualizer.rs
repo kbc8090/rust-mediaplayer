@@ -16,6 +16,7 @@ use eframe::egui::{self, pos2, vec2, Color32, FontFamily, FontId, Mesh, Rect};
 use realfft::num_complex::Complex;
 use realfft::{RealFftPlanner, RealToComplex};
 use std::collections::VecDeque;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -86,7 +87,7 @@ impl Scope {
 
     /// Keep decoding `path` around `time` (called every frame while bars are shown)
     pub(crate) fn follow(&self, path: &str, time: f64) {
-        let mut w = self.shared.want.lock().unwrap();
+        let mut w = self.shared.want.lock().unwrap_or_else(|e| e.into_inner());
         let changed = w.path != path;
         if changed {
             w.path = path.to_owned();
@@ -100,7 +101,7 @@ impl Scope {
 
     /// Stop decoding (no song, or nothing shows bars)
     pub(crate) fn stop(&self) {
-        let mut w = self.shared.want.lock().unwrap();
+        let mut w = self.shared.want.lock().unwrap_or_else(|e| e.into_inner());
         if !w.path.is_empty() {
             w.path.clear();
             self.shared.wake.notify_one();
@@ -109,7 +110,7 @@ impl Scope {
 
     /// The song's state and sample rate
     fn status(&self, path: &str) -> (State, u32) {
-        let b = self.shared.buf.lock().unwrap();
+        let b = self.shared.buf.lock().unwrap_or_else(|e| e.into_inner());
         if b.path != path {
             return (State::Waiting, 0);
         }
@@ -118,7 +119,7 @@ impl Scope {
 
     /// `out.len()` samples centred on `time`; false if they aren't decoded (yet)
     fn read(&self, path: &str, time: f64, out: &mut [f32]) -> bool {
-        let b = self.shared.buf.lock().unwrap();
+        let b = self.shared.buf.lock().unwrap_or_else(|e| e.into_inner());
         if b.path != path || b.state != State::Ready || b.rate == 0 {
             return false;
         }
@@ -136,25 +137,30 @@ impl Scope {
 
 fn worker(sh: &Shared) {
     let mut src: Option<Source> = None;
+    // A song the decoder crashed on (not opened again until another song plays)
+    let mut broken = String::new();
     let mut mono = Vec::new();
     loop {
         // What to decode (sleep while nothing)
         let (path, time) = {
-            let mut w = sh.want.lock().unwrap();
+            let mut w = sh.want.lock().unwrap_or_else(|e| e.into_inner());
             while w.path.is_empty() {
+                broken.clear();
                 if src.take().is_some() {
-                    *sh.buf.lock().unwrap() = Buffer::default();
+                    *sh.buf.lock().unwrap_or_else(|e| e.into_inner()) = Buffer::default();
                 }
-                w = sh.wake.wait(w).unwrap();
+                w = sh.wake.wait(w).unwrap_or_else(|e| e.into_inner());
             }
             (w.path.clone(), w.time)
         };
 
         // A new song: open it
-        if src.as_ref().map(|s| s.path.as_str()) != Some(path.as_str()) {
+        if src.as_ref().map(|s| s.path.as_str()) != Some(path.as_str()) && broken != path {
             src = None;
-            let opened = Source::open(&path);
-            let mut b = sh.buf.lock().unwrap();
+            broken.clear();
+            // (Symphonia can panic on a damaged file: treat that as unreadable)
+            let opened = catch_unwind(|| Source::open(&path)).ok().flatten();
+            let mut b = sh.buf.lock().unwrap_or_else(|e| e.into_inner());
             *b = Buffer { path: path.clone(), ..Buffer::default() };
             match opened {
                 Some(s) => {
@@ -167,7 +173,7 @@ fn worker(sh: &Shared) {
         }
         let Some(s) = src.as_mut() else {
             // (can't read it: wait for the next song)
-            let w = sh.want.lock().unwrap();
+            let w = sh.want.lock().unwrap_or_else(|e| e.into_inner());
             let _ = sh.wake.wait_timeout(w, Duration::from_millis(500));
             continue;
         };
@@ -175,23 +181,31 @@ fn worker(sh: &Shared) {
         // What's decoded already
         let rate = s.rate as f64;
         let (start, end) = {
-            let b = sh.buf.lock().unwrap();
+            let b = sh.buf.lock().unwrap_or_else(|e| e.into_inner());
             (b.start, b.start + b.data.len() as f64 / rate)
         };
         let empty = end <= start;
         // The playing time jumped (a seek): start again from there
         if empty || time < start || time > end + 1.0 {
-            s.seek((time - 0.15).max(0.0));
-            sh.buf.lock().unwrap().data.clear();
+            if catch_unwind(AssertUnwindSafe(|| s.seek((time - 0.15).max(0.0)))).is_err() {
+                give_up(sh, &mut src, &mut broken, &path);
+                continue;
+            }
+            sh.buf.lock().unwrap_or_else(|e| e.into_inner()).data.clear();
         }
         let end = if empty || time < start || time > end + 1.0 { f64::MIN } else { end };
 
         if end < time + AHEAD {
             let mut got = false;
+            let mut failed = false;
             for _ in 0..8 {
-                let Some(t) = s.next(&mut mono) else { break };
+                let Ok(next) = catch_unwind(AssertUnwindSafe(|| s.next(&mut mono))) else {
+                    failed = true;
+                    break;
+                };
+                let Some(t) = next else { break };
                 got = true;
-                let mut b = sh.buf.lock().unwrap();
+                let mut b = sh.buf.lock().unwrap_or_else(|e| e.into_inner());
                 let expected = b.start + b.data.len() as f64 / rate;
                 // (the first packet, or a gap: begin the buffer here)
                 if b.data.is_empty() || (t - expected).abs() > 0.05 {
@@ -210,18 +224,30 @@ fn worker(sh: &Shared) {
                     break;
                 }
             }
-            if !got {
+            if failed {
+                give_up(sh, &mut src, &mut broken, &path);
+            } else if !got {
                 // (the end of the song, or a damaged part: try again shortly)
-                let w = sh.want.lock().unwrap();
+                let w = sh.want.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = sh.wake.wait_timeout(w, Duration::from_millis(50));
             }
         } else {
             // Enough decoded ahead: look again in a moment (sooner after a seek or a
             // new song, which wake this up)
-            let w = sh.want.lock().unwrap();
+            let w = sh.want.lock().unwrap_or_else(|e| e.into_inner());
             let _ = sh.wake.wait_timeout(w, Duration::from_millis(60));
         }
     }
+}
+
+/// The decoder crashed on `path`: show it as unreadable and don't open it again
+/// while it plays
+fn give_up(sh: &Shared, src: &mut Option<Source>, broken: &mut String, path: &str) {
+    *src = None;
+    path.clone_into(broken);
+    let mut b = sh.buf.lock().unwrap_or_else(|e| e.into_inner());
+    *b = Buffer { path: path.to_owned(), ..Buffer::default() };
+    b.state = State::Unsupported;
 }
 
 /// An open song, decoded to mono
@@ -1081,8 +1107,10 @@ fn mp3_is_vbr(path: &str) -> bool {
         (true, true) | (false, false) => 17,
         (false, true) => 9,
     };
+    // (a frame with a CRC has 2 more bytes before the side information)
+    let crc = if buf[at + 1] & 1 == 0 { 2 } else { 0 };
     let tag = |off: usize| buf.get(at + off..at + off + 4);
-    match tag(4 + side) {
+    match tag(4 + crc + side) {
         Some(b"Xing") => true,
         Some(b"Info") => false,
         _ => tag(36) == Some(b"VBRI"),
