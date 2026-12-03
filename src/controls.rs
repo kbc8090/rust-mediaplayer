@@ -642,6 +642,26 @@ fn draw_heatmap(p: &egui::Painter, h: &crate::online::Heatmap, ends: (f32, f32),
     p.add(egui::Shape::mesh(m));
 }
 
+/// Where to put `galley` so its letters (not its line box) are centred on `c`.
+/// For a short all-capitals tag ("FLAC") the line box has room for accents
+/// above and descenders below that it doesn't use: egui 0.38 places the letters
+/// 1.1 px lower in that box than 0.27 did (measured, Golos at 10.5 px), which
+/// left more space above "MP3" in its outline than below.
+pub(crate) fn ink_centred(galley: &egui::Galley, c: Pos2) -> Pos2 {
+    let (mut top, mut bottom) = (f32::MAX, f32::MIN);
+    for row in &galley.rows {
+        for g in &row.glyphs {
+            if g.uv_rect.size.y > 0.0 {
+                let y = row.pos.y + g.pos.y + g.uv_rect.offset.y;
+                top = top.min(y);
+                bottom = bottom.max(y + g.uv_rect.size.y);
+            }
+        }
+    }
+    let ink_mid = if top < bottom { (top + bottom) / 2.0 } else { galley.size().y / 2.0 };
+    pos2(c.x - galley.size().x / 2.0, c.y - ink_mid)
+}
+
 // ── Title bar (overlaid on the video) ─────────────────────────────────────────
 pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: f32) {
     let screen = ctx.viewport_rect();
@@ -747,7 +767,7 @@ pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: 
                     let left = right_limit - w;
                     let tr = Rect::from_min_size(pos2(left, y - tag_size.y / 2.0), tag_size);
                     p.rect_stroke(tr.shrink(0.5), 4.0, Stroke::new(1.0_f32, accent.gamma_multiply(0.6)), egui::StrokeKind::Middle);
-                    p.galley(tr.center() - tag.size() / 2.0, tag, accent);
+                    p.galley(ink_centred(&tag, tr.center()), tag, accent);
                     if g.size().x > 0.0 {
                         p.galley(pos2(tr.right() + 8.0, y - g.size().y / 2.0), g, Color32::from_rgb(141, 148, 166));
                     }
