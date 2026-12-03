@@ -793,8 +793,8 @@ pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: 
             }
             let clip = p.with_clip_rect(Rect::from_min_max(pos2(tx, 0.0), pos2(right_limit, TOP_H)));
             let font = FontId::new(14.5, FontFamily::Name("semibold".into()));
-            clip.text(pos2(tx + 1.0, y + 1.0), Align2::LEFT_CENTER, &title, font.clone(), black(170, t));
-            clip.text(pos2(tx, y), Align2::LEFT_CENTER, &title, font, white);
+            // (the name with the same soft glow as a picture's details under it)
+            glow_text(&clip, pos2(tx, y), &title, font, Color32::WHITE, t);
             // A picture: its size and its file's ("2560 × 1440 · 2.4 MB") on a line
             // of their own under the name, starting where it starts. Near-white with
             // a soft dark glow round the letters, so they read on a pale picture
@@ -804,7 +804,7 @@ pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: 
                 if let Some(len) = app.picture_bytes() {
                     size += &format!("  \u{b7}  {}", crate::file_size_text(len));
                 }
-                glow_text(&clip, pos2(tx, y + 16.0), &size, FontId::proportional(12.5), Color32::from_rgb(241, 241, 244), t);
+                glow_text(&clip, pos2(tx, y + 19.0), &size, FontId::proportional(12.5), Color32::from_rgb(241, 241, 244), t);
             }
 
             // Right: window buttons (not shown in fullscreen)
