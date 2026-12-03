@@ -76,12 +76,29 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   find *and* download the next song (AAC, format 140: the visualizer's
   Symphonia can't decode Opus) while one plays, current + next only. Spotify's
   own API needs Premium since Feb 2026 (Kyle has none); DRM rules out its audio.
+- **GIF / WebP:** always loop (`wants_loop`), also in a playlist (a still
+  picture never ends either). The picture bar's play / pause slides in to the
+  left (0.3 s; out in 0.16 s), with a highlight sliding over to it (Kyle's
+  pick, "C", after the claude.ai chat/code switch). From GIF to GIF it stays
+  open until mpv says whether the new one moves (`pic_animated_known`, at most
+  1.5 s); any other kind of picture closes it at once.
+- **Top bar text (Dec 2026):** the file name, the menu button's lines and, for
+  a picture, its "4096 × 2519 · 667 KB" on a line under the name (12.5 px,
+  near-white, aligned with the name) have a soft dark glow (`glow_text`,
+  `GLOW`), so they read on pale pictures. Tried and reverted: the picture's
+  kind / size on the right in an accent tag like a song's "MP3" (Kyle didn't
+  like it). Open, Kyle living with it first: no top fade for pictures, with
+  the window buttons glowing too (mocked up; he leaned "leave it").
+- **No crash.log:** the panic message box only (the no-log-file rule).
 
 ## egui 0.37 / 0.38: kept looking and behaving as under 0.27 (moved Nov 2026)
 
 - 0.38 (Dec 2026) needed only a rename (`font_image_resolution`). It no longer
   redraws when the window is moved (the position is read on the next frame:
   saving it still works); single-line TextEdits are centred and pixel-snapped.
+- 0.38 sets small text lower in its line box than 0.27 (Golos SemiBold 10.5 px:
+  1.1 px lower, measured with both versions). Capitals in an outline ("MP3")
+  are centred by their letters (`controls::ink_centred`), not the line box.
 
 - `crate::white_alpha` / `crate::rgba_unmultiplied` instead of
   `Color32::from_white_alpha` / `from_rgba_unmultiplied`: 0.37's are far
@@ -94,6 +111,21 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   per-frame work, e.g. the playlist moving on, needs them).
 - The winit drop shadow is turned off on the first frame (it costs a dark
   1 px line along the window's top).
+
+## Reviews already weighed (Dec 2026)
+
+An outside review listed many problems; checked against the code, most were
+wrong or deliberate, so don't redo them: the hwdec / denoise index panics
+(values are clamped on load), DRAG re-entrancy (nothing re-enters), the
+`&'static Mpv` transmute (libmpv's API is thread-safe and the Arc lives for the
+whole run), 8-bit shown for 10-bit (mpv's format names have no "le"), the +1 px
+full-screen height (stops an exclusive-fullscreen blink), painting while
+minimized, the 7 ms seek-bar redraws, TerminateProcess on exit, missing Drops
+for things that live as long as the process. Fixed from it: short-clip and
+early-boot panics, Space after seeking at the end, the full-screen seek drag,
+settings read once at startup, fonts read on their own thread (`Startup`).
+Left unless Kyle notices: settings `sync_all` on the UI thread, glass textures
+remade when two frosted panels of different sizes show together.
 
 ## Wallpaper
 
