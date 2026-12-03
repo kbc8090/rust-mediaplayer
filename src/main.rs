@@ -1110,8 +1110,10 @@ fn gl_proc_address(_ctx: &*mut std::ffi::c_void, name: &str) -> *mut std::ffi::c
 }
 
 impl FluentMediaPlayer {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let caption_font = install_fonts(&cc.egui_ctx);
+    fn new(cc: &eframe::CreationContext<'_>, startup: Startup) -> Self {
+        // (the fonts were read from disk while the window was being made, see main)
+        let (fonts, caption_font) = startup.fonts.join().unwrap_or_else(|_| read_fonts());
+        cc.egui_ctx.set_fonts(fonts);
         // (as egui 0.27 drew: shapes where they're put. Newer egui moves rectangles
         // and straight lines onto whole pixels, which would shift the player's
         // carefully placed 1 px edges by half a pixel and blur them)
@@ -1134,8 +1136,9 @@ impl FluentMediaPlayer {
             std::thread::sleep(std::time::Duration::from_secs(3));
             taskbar::register_file_types(VIDEO_EXTS, MUSIC_EXTS, IMAGE_EXTS);
         });
-        taskbar::set_snap(load_settings().snap);
-        let saved = load_window_state(start_kind()).unwrap_or(WinState::DEFAULT);
+        let st = startup.settings;
+        taskbar::set_snap(st.snap);
+        let saved = startup.window.unwrap_or(WinState::DEFAULT);
         // Maximized last time: the still-hidden window takes the screen's size
         // now, so it's drawn at that size before it first appears
         let start_place = if saved.maximized {
@@ -1146,16 +1149,10 @@ impl FluentMediaPlayer {
         } else {
             None
         };
-        let st = load_settings();
         let (volume, muted) = (st.volume as f64, st.muted);
         // A file passed on the command line: drag a video onto the .exe, double-click an
         // associated file, or "Open with". (Explorer passes the path as the first argument.)
-        let startup_files: Vec<String> = std::env::args_os()
-            .skip(1)
-            .map(PathBuf::from)
-            .filter(|p| p.is_file() || is_url(&p.to_string_lossy()))
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
+        let startup_files = startup.files;
         let startup_file = startup_files.first().cloned();
 
         // video-timing-offset = 0 stops mpv from blocking the UI thread inside
@@ -4690,7 +4687,9 @@ enum CaptionFont {
     None,
 }
 
-fn install_fonts(ctx: &egui::Context) -> CaptionFont {
+/// The fonts, read from disk (and the registry, for where Segoe Fluent Icons
+/// is). Done on another thread at startup, see main.
+fn read_fonts() -> (egui::FontDefinitions, CaptionFont) {
     let mut fonts = egui::FontDefinitions::default();
 
     // The exact icon font Windows draws its own title-bar buttons with
@@ -4765,8 +4764,17 @@ fn install_fonts(ctx: &egui::Context) -> CaptionFont {
         fonts.families.insert(FontFamily::Name("caption".into()), family);
     }
 
-    ctx.set_fonts(fonts);
-    caption
+    (fonts, caption)
+}
+
+/// What `main` has read before the window opens, handed to the player so
+/// nothing is read twice: the settings, the window's last place, the files on
+/// the command line, and the fonts (being read on another thread meanwhile)
+struct Startup {
+    settings: Settings,
+    window: Option<WinState>,
+    files: Vec<String>,
+    fonts: std::thread::JoinHandle<(egui::FontDefinitions, CaptionFont)>,
 }
 
 // ── Window edge resizing ──────────────────────────────────────────────────────
@@ -5046,9 +5054,13 @@ fn main() -> eframe::Result<()> {
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
     // (unless multiple windows are allowed in the menu)
-    if taskbar::forward_to_running_instance(&arg_files, !load_settings().multi) {
+    let settings = load_settings();
+    if taskbar::forward_to_running_instance(&arg_files, !settings.multi) {
         return Ok(());
     }
+    // The fonts (a few MB from Windows' font folder) are read on another thread,
+    // while libmpv loads and the window is made, rather than one after the other
+    let fonts = std::thread::Builder::new().name("fonts".into()).spawn(read_fonts).expect("a thread for the fonts");
 
     // libmpv is delay-loaded (see build.rs): load it now, before anything uses it,
     // so a missing DLL gets a clear message rather than a crash
@@ -5067,14 +5079,15 @@ fn main() -> eframe::Result<()> {
         .with_decorations(false)
         .with_drag_and_drop(true);
     // Reopen where (and how big) the window was last time
-    if let Some(w) = load_window_state(start_kind()) {
+    let window = load_window_state(start_kind());
+    if let Some(w) = window {
         viewport = viewport
             .with_inner_size([w.w.max(480.0), w.h.max(300.0)])
             .with_position([w.x, w.y]);
         // (maximized last time: see `start_place`; asking winit to start the
         // window maximized doesn't work while it's hidden)
     }
-    if load_settings().on_top {
+    if settings.on_top {
         viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnTop);
     }
     // Window / taskbar icon
@@ -5089,6 +5102,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Rust Media Player",
         options,
-        Box::new(|cc| Ok(Box::new(FluentMediaPlayer::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(FluentMediaPlayer::new(cc, Startup { settings, window, files: arg_files, fonts })))),
     )
 }
