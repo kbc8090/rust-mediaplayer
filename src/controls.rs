@@ -642,6 +642,23 @@ fn draw_heatmap(p: &egui::Painter, h: &crate::online::Heatmap, ends: (f32, f32),
     p.add(egui::Shape::mesh(m));
 }
 
+/// Text (left end at `at`, centred on its line) with a soft dark glow round its
+/// letters: copies of it in black a pixel or two away on every side, fainter
+/// further out, and a firmer one down and right like the title's shadow
+pub(crate) fn glow_text(p: &egui::Painter, at: Pos2, text: &str, font: FontId, color: Color32, t: f32) {
+    let g = p.layout_no_wrap(text.to_owned(), font, color.gamma_multiply(t));
+    let at = pos2(at.x, at.y - g.size().y / 2.0);
+    for (r, alpha) in [(2.0_f32, 26_u8), (1.0, 64)] {
+        for k in 0..8 {
+            let a = k as f32 * std::f32::consts::FRAC_PI_4;
+            let d = vec2(a.cos(), a.sin()) * r;
+            p.galley_with_override_text_color(at + d, g.clone(), black(alpha, t));
+        }
+    }
+    p.galley_with_override_text_color(at + vec2(1.0, 1.0), g.clone(), black(110, t));
+    p.galley(at, g, color.gamma_multiply(t));
+}
+
 /// Where to put `galley` so its letters (not its line box) are centred on `c`.
 /// For a short all-capitals tag ("FLAC") the line box has room for accents
 /// above and descenders below that it doesn't use: egui 0.38 places the letters
@@ -777,18 +794,17 @@ pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: 
             let clip = p.with_clip_rect(Rect::from_min_max(pos2(tx, 0.0), pos2(right_limit, TOP_H)));
             let font = FontId::new(14.5, FontFamily::Name("semibold".into()));
             clip.text(pos2(tx + 1.0, y + 1.0), Align2::LEFT_CENTER, &title, font.clone(), black(170, t));
-            let name = clip.text(pos2(tx, y), Align2::LEFT_CENTER, &title, font, white);
-            // A picture: its size after the name, and its file's ("— 2560 × 1440
-            // · 2.4 MB"), a little quieter
+            clip.text(pos2(tx, y), Align2::LEFT_CENTER, &title, font, white);
+            // A picture: its size and its file's ("2560 × 1440 · 2.4 MB") on a line
+            // of their own under the name, starting where it starts. Near-white with
+            // a soft dark glow round the letters, so they read on a pale picture
+            // (a white wall, a sky) as well as on a dark one.
             if let Some((w, h)) = app.picture_size().filter(|_| app.is_picture()) {
-                let mut size = format!("\u{2014}  {w:.0} \u{d7} {h:.0}");
+                let mut size = format!("{w:.0} \u{d7} {h:.0}");
                 if let Some(len) = app.picture_bytes() {
                     size += &format!("  \u{b7}  {}", crate::file_size_text(len));
                 }
-                let at = pos2(name.right() + 8.0, y);
-                let small = FontId::proportional(14.0);
-                clip.text(at + vec2(1.0, 1.0), Align2::LEFT_CENTER, &size, small.clone(), black(170, t));
-                clip.text(at, Align2::LEFT_CENTER, &size, small, Color32::from_rgb(200, 200, 208).gamma_multiply(t));
+                glow_text(&clip, pos2(tx, y + 16.0), &size, FontId::proportional(12.5), Color32::from_rgb(241, 241, 244), t);
             }
 
             // Right: window buttons (not shown in fullscreen)
