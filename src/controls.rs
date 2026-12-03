@@ -646,7 +646,7 @@ fn draw_heatmap(p: &egui::Painter, h: &crate::online::Heatmap, ends: (f32, f32),
 pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: f32) {
     let screen = ctx.viewport_rect();
     let bar = Rect::from_min_size(screen.min, vec2(screen.width(), TOP_H));
-    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    let maximized = app.is_maximized(ctx);
     let fullscreen = app.is_fullscreen;
     let title = if app.has_file { app.file_name() } else { "Rust Media Player".to_owned() };
     let white = Color32::WHITE.gamma_multiply(t);

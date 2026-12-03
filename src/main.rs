@@ -135,7 +135,12 @@ unsafe fn paint_video(gl: &glow::Context, rc: &mut RenderContext<'static>, x: i3
         // (egui switches it back on after this callback)
         gl.disable(glow::SCISSOR_TEST);
         let Some(v) = t.as_ref() else {
-            // No off-screen texture on this PC: draw straight into the window, as before
+            // No off-screen texture on this PC: draw straight into the window, as
+            // before. mpv draws from the window's corner, so only what fills the
+            // window from there (the video), not a song's cover in the middle.
+            if x != 0 || y != 0 {
+                return false;
+            }
             let _ = rc.render::<*mut std::os::raw::c_void>(0, w, h, true);
             return true;
         };
@@ -1618,6 +1623,9 @@ impl FluentMediaPlayer {
         self.folder_index = Some(at);
         if !playing_it {
             self.load_entry(&first);
+        } else {
+            // (it was opened alone, maybe looping for Repeat: a playlist plays on)
+            self.link.set("loop-file", if self.wants_loop() { "inf" } else { "no" });
         }
         self.scan_gen += 1; // a folder scan still running is no longer wanted
     }
@@ -2381,7 +2389,10 @@ impl FluentMediaPlayer {
                                 enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
                                 enc.encode(&rgba, w, h, jpeg_encoder::ColorType::Rgba)
                             });
+                            // (one not taken is deleted: else the next would go under
+                            // the name of the one Windows is showing, see wallpaper_path)
                             if saved.is_err() {
+                                let _ = std::fs::remove_file(&jpg);
                                 Err("The picture couldn't be saved for the wallpaper.".to_owned())
                             } else if taskbar::set_wallpaper(&jpg.to_string_lossy()) {
                                 // (the one set before, and older names: gone)
@@ -2395,6 +2406,7 @@ impl FluentMediaPlayer {
                                 }
                                 Ok(())
                             } else {
+                                let _ = std::fs::remove_file(&jpg);
                                 Err("Windows didn't take it.".to_owned())
                             }
                         }
@@ -2911,10 +2923,11 @@ impl FluentMediaPlayer {
         self.link.set("loop-file", if self.wants_loop() { "inf" } else { "no" });
     }
 
-    /// Repeat is on, or the file is a GIF (those always loop, like in a browser).
+    /// Repeat is on, or the file is a GIF or WebP (animated ones always loop, like
+    /// in a browser; a still one never ends anyway).
     /// Not in a playlist: that plays on (its button is the Playlist button then).
     fn wants_loop(&self) -> bool {
-        (self.repeat && self.playlist.is_none()) || has_ext(&self.current_file, &["gif"])
+        (self.repeat && self.playlist.is_none()) || has_ext(&self.current_file, &["gif", "webp"])
     }
 
     fn cycle_captions(&mut self) {
@@ -3001,8 +3014,13 @@ impl FluentMediaPlayer {
             return;
         }
         let restarts = mpv_link::PLAYBACK_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
-        // (its filters as it will have them, see load_entry)
+        // (its filters and turn as it will have them, see load_entry: not turned
+        // or mirrored like the one showing. A JPEG can't be turned again once
+        // opened, see apply_view.)
+        let (rotation, mirror) = (std::mem::take(&mut self.rotation), std::mem::take(&mut self.mirror));
         self.prepare_filters(&path);
+        (self.rotation, self.mirror) = (rotation, mirror);
+        self.link.set("video-rotate", 0);
         self.load_picture(&path);
         self.preload = Some(Preload { path, delta, source, restarts });
         // (this frame too: the picture was already set to be drawn from mpv)
@@ -3033,6 +3051,8 @@ impl FluentMediaPlayer {
         self.hold = Some(Holding::new(None, true));
         let path = self.current_file.clone();
         self.prepare_filters(&path);
+        // (its own turn back, see step_press)
+        self.link.set("video-rotate", if self.heif.is_some() { 0 } else { self.rotation });
         self.load_picture(&path);
     }
 
@@ -3061,7 +3081,10 @@ impl FluentMediaPlayer {
         // Count only what the jump really moved: near the start or end of the
         // video a 5 sec step can be shorter, and at the very start / end nothing
         let from = self.time_pos;
-        let to = (from + secs).clamp(0.0, self.duration.max(0.0));
+        // (no end to stop at when the length isn't known, or on a live stream,
+        // whose "length" is only what has been buffered so far)
+        let end = if self.live || self.duration <= 0.0 { f64::INFINITY } else { self.duration };
+        let to = (from + secs).clamp(0.0, end);
         let moved = to - from;
         // Pressed at (or within a moment of) the start / end: go there, but don't
         // add the tiny distance to the pop-up. (The video keeps playing between
@@ -3210,8 +3233,19 @@ impl FluentMediaPlayer {
     }
 
     pub(crate) fn toggle_maximize(&mut self, ctx: &egui::Context) {
-        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let maximized = self.is_maximized(ctx);
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+    }
+
+    /// The window is maximized: Windows' word for it (egui's own flag is
+    /// unreliable for a window without a frame, e.g. once Windows maximized it at
+    /// startup, see start_place)
+    pub(crate) fn is_maximized(&self, ctx: &egui::Context) -> bool {
+        if self.hwnd != 0 {
+            unsafe { IsZoomed(self.hwnd) != 0 }
+        } else {
+            ctx.input(|i| i.viewport().maximized.unwrap_or(false))
+        }
     }
 
     fn toggle_on_top(&mut self, ctx: &egui::Context) {
@@ -3715,7 +3749,12 @@ impl FluentMediaPlayer {
         // Several files opened from Explorer together have all arrived: they
         // become a selected playlist (like dropping them in together)
         if let Some(t) = self.arriving_last {
-            if t.elapsed() > std::time::Duration::from_millis(450) && self.render_ctx_initialized {
+            // (a playlist already started from Explorer's selection is only checked
+            // once the rest have had as long to come as `open_arriving` gives them:
+            // on a slow disk the other launches can be more than half a second
+            // apart, and checking sooner took the selection for just the first file)
+            let wait = if self.plan_unchecked { 2000 } else { 450 };
+            if t.elapsed() > std::time::Duration::from_millis(wait) && self.render_ctx_initialized {
                 self.arriving_last = None;
                 let mut files: Vec<PathBuf> = std::mem::take(&mut self.arriving).into_iter().filter(|s| is_media_file(s)).map(PathBuf::from).collect();
                 // Already started from Explorer's selection: only if the files that
@@ -4185,7 +4224,7 @@ impl FluentMediaPlayer {
         }
 
         // ── Resize from the window edges (we have no OS frame) ────────────────
-        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let maximized = self.is_maximized(ctx);
         let edge = if self.is_fullscreen || maximized {
             None
         } else {
@@ -4260,6 +4299,9 @@ impl FluentMediaPlayer {
                     self.scope.stop();
                 }
                 self.video_shown = false;
+                // (only a picture drawn below is shown from its own texture: a
+                // song's cover after a picture must not take the picture's place)
+                PIC_FRAME.with(|p| p.set(PicFrame::Off));
                 if !self.has_file {
                     self.draw_splash(ui, rect);
                 } else if music {
@@ -4966,15 +5008,11 @@ fn libmpv_loads() -> bool {
 }
 
 fn main() -> eframe::Result<()> {
-    // If anything ever panics, say so (and keep a log) instead of vanishing silently
+    // If anything ever panics, say so instead of vanishing silently. (No log file:
+    // the message box says what happened, and nothing about what was playing is
+    // left on disk.)
     std::panic::set_hook(Box::new(|info| {
         let msg = format!("{info}");
-        if let Some(path) = settings_path().map(|p| p.with_file_name("crash.log")) {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(&path, &msg);
-        }
         let text = wide(&format!("Rust Media Player hit an error and has to close:\n\n{msg}"));
         let title = wide("Rust Media Player");
         unsafe { MessageBoxW(0, text.as_ptr(), title.as_ptr(), 0x10 /* MB_ICONERROR */); }
