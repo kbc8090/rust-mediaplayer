@@ -1483,8 +1483,10 @@ impl ClipUi {
     /// Drag one end to `t` (the ends never cross; the view stays put)
     pub(crate) fn drag(&mut self, which: ClipEnd, t: f64, duration: f64) {
         match which {
-            ClipEnd::Start => self.start = t.clamp(0.0, self.end - 0.5),
-            ClipEnd::End => self.end = t.clamp(self.start + 0.5, duration),
+            // (min / max, not clamp: on a video under half a second long the
+            // limits cross, and clamp then stops the player)
+            ClipEnd::Start => self.start = t.min(self.end - 0.5).max(0.0),
+            ClipEnd::End => self.end = t.max(self.start + 0.5).min(duration),
         }
         self.dragging = Some(which);
     }

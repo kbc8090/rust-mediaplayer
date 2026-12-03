@@ -2780,6 +2780,11 @@ impl FluentMediaPlayer {
     fn seek_to(&mut self, secs: f64) {
         self.link.set("time-pos", secs);
         self.time_pos = secs;
+        // (sent back from the end: no longer finished, so Space plays on from
+        // here rather than starting over, even before mpv says so)
+        if secs < self.duration - 0.05 {
+            self.eof = false;
+        }
         self.seek_target = Some((secs, std::time::Instant::now()));
         self.touch();
     }
@@ -4089,7 +4094,9 @@ impl FluentMediaPlayer {
             let over_bottom = inp.pointer.is_some_and(|p| p.y > screen.bottom() - BOTTOM_H);
             let speed_menu = self.speed_menu;
             // (setting up a clip: its ends are on the seek bar, so it stays)
-            self.show_controls = speed_menu || list_open || self.clip.is_some() || (armed && over_bottom);
+            // (and while its seek bar is being dragged: the pointer can wander up
+            // off the bar, and the bar must be there to see the drag end)
+            self.show_controls = speed_menu || list_open || self.clip.is_some() || self.drag_frac.is_some() || (armed && over_bottom);
             self.show_top = self.main_menu || (armed && over_top);
         } else if settling {
             self.show_controls = true;

@@ -1353,7 +1353,8 @@ impl Taskbar {
                 hwnd,
                 icons,
                 buttons_added: false,
-                last_try: Instant::now() - Duration::from_secs(5),
+                // (checked: within 5 s of Windows starting, the clock is below 5 s)
+                last_try: Instant::now().checked_sub(Duration::from_secs(5)).unwrap_or_else(Instant::now),
                 last_status: None,
                 last_progress: (-1, 0),
                 badge: None,
