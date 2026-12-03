@@ -49,7 +49,7 @@ pub(crate) enum FolderPlan {
 
 pub(crate) fn folder_plan(dir: &Path, by: SortBy, desc: bool) -> FolderPlan {
     let mut lists: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_file() && is_playlist_file(&p.to_string_lossy())).collect())
+        .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| is_playlist_file(&p.to_string_lossy()) && p.is_file()).collect())
         .unwrap_or_default();
     lists.sort_by(|a, b| natural_cmp(&a.file_name().unwrap_or_default().to_string_lossy(), &b.file_name().unwrap_or_default().to_string_lossy()));
     if let Some(list) = lists.into_iter().next() {
@@ -239,13 +239,13 @@ pub(crate) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
+    // (byte by byte: a '%' that isn't followed by two hex digits stays as it is)
+    let hex = |c: Option<&u8>| c.and_then(|&c| (c as char).to_digit(16));
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+        if let (b'%', Some(h), Some(l)) = (b[i], hex(b.get(i + 1)), hex(b.get(i + 2))) {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+            continue;
         }
         out.push(b[i]);
         i += 1;
@@ -303,7 +303,7 @@ pub(crate) fn heif_grid_turn(path: &str) -> Option<GridView> {
         } else if size == 0 {
             size = len - at;
         }
-        if size < head {
+        if size < head || size > len - at {
             return None;
         }
         if &h[4..8] == b"meta" {
