@@ -1991,21 +1991,40 @@ pub(crate) fn draw_picture_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context,
     const ZOOM_W: f32 = 50.0;
     // The bar is centred as it is for any picture; an animated GIF / WebP's play /
     // pause (and a divider) is added to its left, so the other buttons stay
-    // where they always are
-    let animated = app.pic_animated;
-    let extra = if animated { BTN_STEP + SEP } else { 0.0 };
+    // where they always are. The bar opens out to the left for it (and closes
+    // again) over a moment, and as it opens a soft highlight slides from where
+    // its left end was over to the new button, then fades: there's a play
+    // button now.
+    // (while mpv hasn't said yet whether the next picture moves, it stays as it
+    // was: from GIF to GIF it doesn't close and open again)
+    let open_id = egui::Id::unique("pic_play_open");
+    let was_open = ctx.data(|d| d.get_temp::<bool>(open_id));
+    let decided = app.pic_animated_known || app.pic_since.elapsed().as_secs_f32() > 1.5;
+    let open = if decided { app.pic_animated } else { was_open.unwrap_or(app.pic_animated) };
+    ctx.data_mut(|d| d.insert_temp(open_id, open));
+    let now = ctx.input(|i| i.time);
+    let glow_id = egui::Id::unique("pic_play_glow");
+    if open && was_open == Some(false) {
+        ctx.data_mut(|d| d.insert_temp(glow_id, now));
+    }
+    let k = ctx.animate_bool_with_time_and_easing(egui::Id::unique("pic_play_k"), open, 0.3, egui::emath::easing::cubic_out);
+    let full = BTN_STEP + SEP;
+    let extra = full * k;
     let width = |wallpaper: bool| {
         PAD * 2.0 + BTN_STEP * 2.0 + SEP + BTN_STEP * 2.0 + ZOOM_W + SEP + BTN_STEP * 2.0 + SEP + BTN_STEP * if wallpaper { 3.0 } else { 2.0 } + SEP + BTN_STEP
     };
     // (an animated picture in the narrowest window: no room for everything, so
     // the wallpaper button is left out there)
-    let wallpaper = app.can_set_wallpaper() && width(true) + extra <= screen.width() - 8.0;
+    let wallpaper = app.can_set_wallpaper() && width(true) + if k > 0.0 { full } else { 0.0 } <= screen.width() - 8.0;
     let base_w = width(wallpaper);
     let h = 42.0;
     // (kept inside the window: an animated picture's bar is a little wider than
     // the narrowest window, so there it moves right rather than losing its left end)
+    // (its left end on a whole pixel; the rest of it doesn't move at all while
+    // it opens: `after` is where the buttons it always has start)
     let left = ((screen.center().x - base_w / 2.0).round() - extra).max(screen.left() + 4.0);
-    let rect = Rect::from_min_size(pos2(left, screen.bottom() - 12.0 - h), vec2(base_w + extra, h));
+    let after = left + extra + PAD;
+    let rect = Rect::from_min_max(pos2(left.round(), screen.bottom() - 12.0 - h), pos2(left + extra + base_w, screen.bottom() - 12.0));
 
     egui::Area::new(egui::Id::unique("picture_bar")).constrain(false).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
         // (its blank parts are like the picture behind: right-click for the menu)
@@ -2031,17 +2050,35 @@ pub(crate) fn draw_picture_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context,
         };
 
         // Play / pause an animated picture: the video player's own button
-        // (same icon and the same pause-to-play morph)
-        if animated {
+        // (same icon and the same pause-to-play morph). Shown only as far as
+        // the bar has opened for it, and fading in once it has room.
+        if k > 0.0 {
             let c = pos2(x + BTN_STEP / 2.0, y);
-            x += BTN_STEP;
-            if hit(ui, c, "pic_play", if app.is_playing { "Pause (Space)" } else { "Play (Space)" }, t).activated() {
-                app.toggle_play_pause();
+            // (the highlight: from the left end's old button to this one in the
+            // first half, then fading. Under the icons.)
+            const GLOW_SECS: f64 = 0.75;
+            let since = ctx.data(|d| d.get_temp::<f64>(glow_id)).map(|t0| now - t0);
+            if let Some(e) = since.filter(|e| (0.0..GLOW_SECS).contains(e)) {
+                let q = (e / GLOW_SECS) as f32;
+                let along = egui::emath::easing::cubic_out((q / 0.55).min(1.0));
+                let alpha = if q < 0.15 { q / 0.15 } else if q < 0.55 { 1.0 } else { 1.0 - (q - 0.55) / 0.45 };
+                let from = after + BTN_STEP / 2.0;
+                let gx = from + (c.x - from) * along;
+                p.rect_filled(Rect::from_center_size(pos2(gx, y), vec2(BTN_BOX, BTN_BOX)), 8.0, crate::white_alpha((10.0 * alpha * t) as u8));
+                ctx.request_repaint();
             }
-            icon_play_pause(&p, c, white, play_pause_morph(ctx, app.is_playing));
-            sep(&p, x + SEP / 2.0);
-            x += SEP;
+            if open && k > 0.6 {
+                if hit(ui, c, "pic_play", if app.is_playing { "Pause (Space)" } else { "Play (Space)" }, t).activated() {
+                    app.toggle_play_pause();
+                }
+            }
+            let shown = p.with_clip_rect(Rect::from_min_max(rect.min, pos2(after - PAD, rect.max.y)));
+            let fade = ((k - 0.35) / 0.65).clamp(0.0, 1.0);
+            icon_play_pause(&shown, c, white.gamma_multiply(fade), play_pause_morph(ctx, app.is_playing));
+            let sx = x + BTN_STEP + SEP / 2.0;
+            shown.line_segment([pos2(sx, y - 9.0), pos2(sx, y + 9.0)], Stroke::new(1.0_f32, crate::glass::BORDER.gamma_multiply(t * fade)));
         }
+        x = after;
 
         // Previous / next picture (greyed out at either end of the folder)
         for (delta, left) in [(-1_isize, true), (1, false)] {

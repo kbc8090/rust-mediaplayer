@@ -1000,6 +1000,10 @@ struct FluentMediaPlayer {
     /// The picture is animated (a GIF / WebP with more than one frame): the
     /// picture bar has a play / pause button
     pub(crate) pic_animated: bool,
+    /// Whether mpv has said yet if this picture is animated (until then the
+    /// picture bar keeps its play / pause button as it was for the last picture,
+    /// so going from GIF to GIF it doesn't close and open again)
+    pub(crate) pic_animated_known: bool,
     /// Whether the sound filters last sent include Normalize volume (it's left
     /// out for songs, see normalize_now)
     af_normalize: bool,
@@ -1382,6 +1386,7 @@ impl FluentMediaPlayer {
             pic_since: std::time::Instant::now(),
             pic_bytes: None,
             pic_animated: false,
+            pic_animated_known: true,
             af_normalize: false,
             pic_drag: false,
             pic_glide: None,
@@ -1697,6 +1702,7 @@ impl FluentMediaPlayer {
     fn load_entry(&mut self, path: &str) {
         self.archive_gen += 1; // (an archive still being read for another file: not wanted now)
         self.archive_choice = None;
+        let from_picture = self.is_picture();
         // Leaving a picture: it stays on screen as it is until the next file
         // shows (see PicFrame::Keep). (Already leaving one, quickly: the first
         // file to show after it will do, so going through quickly shows them.)
@@ -1720,6 +1726,8 @@ impl FluentMediaPlayer {
         // (a picture on disk: its file size, once, for the top bar. Not inside an
         // archive, nor online.)
         self.pic_animated = false;
+        // (after a video or song nothing to keep: decided, not animated until mpv says)
+        self.pic_animated_known = !from_picture;
         self.pic_bytes = (media_kind(path) == Some(MediaKind::Image) && on_disk(path))
             .then(|| std::fs::metadata(path).ok().map(|m| m.len()))
             .flatten();
@@ -3516,8 +3524,10 @@ impl FluentMediaPlayer {
                 let gif_with_length = has_ext(&self.current_file, &["gif", "webp"]) && snap.duration > 0.2 && snap.duration.is_finite();
                 if snap.frames > 1 || gif_with_length {
                     self.pic_animated = true;
+                    self.pic_animated_known = true;
                 } else if snap.frames == 1 {
                     self.pic_animated = false;
+                    self.pic_animated_known = true;
                 }
             }
             // (A link can turn into other addresses, e.g. a YouTube playlist into
