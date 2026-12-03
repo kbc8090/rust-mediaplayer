@@ -741,10 +741,12 @@ pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: 
             let mut right_limit = if fullscreen { screen.right() - 20.0 } else { screen.right() - WIN_BTN_W * 3.0 - 10.0 };
             let tx = TITLE_X;
 
-            // A song's format on the right, before the window buttons: an outlined
-            // "FLAC" tag in the accent colour, then quiet details (shorter, then
-            // left out, when the window is narrow; the title keeps 160 px)
-            if let Some((name, details)) = app.song_format() {
+            // A song's or a picture's format on the right, before the window
+            // buttons: an outlined "FLAC" / "JPEG" tag in the accent colour, then
+            // quiet details (shorter, then left out, when the window is narrow;
+            // the title keeps 160 px). Shadowed like the title, for a bright
+            // picture behind it.
+            if let Some((name, details)) = app.song_format().or_else(|| app.picture_format()) {
                 let accent = app.accent.gamma_multiply(t);
                 let tag_font = FontId::new(10.5, FontFamily::Name("semibold".into()));
                 let det_font = FontId::proportional(12.0);
@@ -767,9 +769,14 @@ pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: 
                     let left = right_limit - w;
                     let tr = Rect::from_min_size(pos2(left, y - tag_size.y / 2.0), tag_size);
                     p.rect_stroke(tr.shrink(0.5), 4.0, Stroke::new(1.0_f32, accent.gamma_multiply(0.6)), egui::StrokeKind::Middle);
-                    p.galley(ink_centred(&tag, tr.center()), tag, accent);
+                    let shadow = black(170, t);
+                    let at = ink_centred(&tag, tr.center());
+                    p.galley_with_override_text_color(at + vec2(1.0, 1.0), tag.clone(), shadow);
+                    p.galley(at, tag, accent);
                     if g.size().x > 0.0 {
-                        p.galley(pos2(tr.right() + 8.0, y - g.size().y / 2.0), g, Color32::from_rgb(141, 148, 166));
+                        let at = pos2(tr.right() + 8.0, y - g.size().y / 2.0);
+                        p.galley_with_override_text_color(at + vec2(1.0, 1.0), g.clone(), shadow);
+                        p.galley(at, g, Color32::from_rgb(141, 148, 166));
                     }
                     right_limit = left - 14.0;
                 }
@@ -777,19 +784,7 @@ pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: 
             let clip = p.with_clip_rect(Rect::from_min_max(pos2(tx, 0.0), pos2(right_limit, TOP_H)));
             let font = FontId::new(14.5, FontFamily::Name("semibold".into()));
             clip.text(pos2(tx + 1.0, y + 1.0), Align2::LEFT_CENTER, &title, font.clone(), black(170, t));
-            let name = clip.text(pos2(tx, y), Align2::LEFT_CENTER, &title, font, white);
-            // A picture: its size after the name, and its file's ("— 2560 × 1440
-            // · 2.4 MB"), a little quieter
-            if let Some((w, h)) = app.picture_size().filter(|_| app.is_picture()) {
-                let mut size = format!("\u{2014}  {w:.0} \u{d7} {h:.0}");
-                if let Some(len) = app.picture_bytes() {
-                    size += &format!("  \u{b7}  {}", crate::file_size_text(len));
-                }
-                let at = pos2(name.right() + 8.0, y);
-                let small = FontId::proportional(14.0);
-                clip.text(at + vec2(1.0, 1.0), Align2::LEFT_CENTER, &size, small.clone(), black(170, t));
-                clip.text(at, Align2::LEFT_CENTER, &size, small, Color32::from_rgb(200, 200, 208).gamma_multiply(t));
-            }
+            clip.text(pos2(tx, y), Align2::LEFT_CENTER, &title, font, white);
 
             // Right: window buttons (not shown in fullscreen)
             if !fullscreen {
