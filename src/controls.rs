@@ -1965,12 +1965,16 @@ pub(crate) fn draw_picture_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context,
         .or_else(|| ctx.data(|d| d.get_temp::<f64>(shown_id)))
         .map_or_else(|| "\u{2013}".to_owned(), |z| format!("{z:.0}%"));
 
-    // Laid out left to right: ‹ › | − 62% + | fit 1:1 | rotate mirror wallpaper | full screen
+    // Laid out left to right: (play / pause |) ‹ › | − 62% + | fit 1:1 | rotate mirror wallpaper | full screen
     const PAD: f32 = 8.0;
     const SEP: f32 = 17.0;
     const ZOOM_W: f32 = 50.0;
     let wallpaper = app.can_set_wallpaper();
-    let w = PAD * 2.0 + BTN_STEP * 2.0 + SEP + BTN_STEP * 2.0 + ZOOM_W + SEP + BTN_STEP * 2.0 + SEP + BTN_STEP * if wallpaper { 3.0 } else { 2.0 } + SEP + BTN_STEP;
+    // (an animated GIF / WebP: play / pause first, then a divider)
+    let animated = app.pic_animated;
+    let w = PAD * 2.0
+        + if animated { BTN_STEP + SEP } else { 0.0 }
+        + BTN_STEP * 2.0 + SEP + BTN_STEP * 2.0 + ZOOM_W + SEP + BTN_STEP * 2.0 + SEP + BTN_STEP * if wallpaper { 3.0 } else { 2.0 } + SEP + BTN_STEP;
     let h = 42.0;
     let rect = Rect::from_min_size(pos2((screen.center().x - w / 2.0).round(), screen.bottom() - 12.0 - h), vec2(w, h));
 
@@ -1996,6 +2000,19 @@ pub(crate) fn draw_picture_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context,
             *x += BTN_STEP;
             (hit(ui, c, id, tip, t).activated(), c)
         };
+
+        // Play / pause an animated picture: the video player's own button
+        // (same icon and the same pause-to-play morph)
+        if animated {
+            let c = pos2(x + BTN_STEP / 2.0, y);
+            x += BTN_STEP;
+            if hit(ui, c, "pic_play", if app.is_playing { "Pause (Space)" } else { "Play (Space)" }, t).activated() {
+                app.toggle_play_pause();
+            }
+            icon_play_pause(&p, c, white, play_pause_morph(ctx, app.is_playing));
+            sep(&p, x + SEP / 2.0);
+            x += SEP;
+        }
 
         // Previous / next picture (greyed out at either end of the folder)
         for (delta, left) in [(-1_isize, true), (1, false)] {

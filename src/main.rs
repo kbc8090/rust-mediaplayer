@@ -992,6 +992,9 @@ struct FluentMediaPlayer {
     pic_since: std::time::Instant,
     /// A picture's file size in bytes (a file on disk only), for the top bar
     pic_bytes: Option<u64>,
+    /// The picture is animated (a GIF / WebP with more than one frame): the
+    /// picture bar has a play / pause button
+    pub(crate) pic_animated: bool,
     /// Whether the sound filters last sent include Normalize volume (it's left
     /// out for songs, see normalize_now)
     af_normalize: bool,
@@ -1373,6 +1376,7 @@ impl FluentMediaPlayer {
             heif: None,
             pic_since: std::time::Instant::now(),
             pic_bytes: None,
+            pic_animated: false,
             af_normalize: false,
             pic_drag: false,
             pic_glide: None,
@@ -1707,6 +1711,7 @@ impl FluentMediaPlayer {
         self.pic_since = std::time::Instant::now();
         // (a picture on disk: its file size, once, for the top bar. Not inside an
         // archive, nor online.)
+        self.pic_animated = false;
         self.pic_bytes = (media_kind(path) == Some(MediaKind::Image) && on_disk(path))
             .then(|| std::fs::metadata(path).ok().map(|m| m.len()))
             .flatten();
@@ -3466,6 +3471,16 @@ impl FluentMediaPlayer {
             }
             self.duration = snap.duration;
             self.video_fps = snap.fps;
+            // (an animated picture: more than one frame; or, should mpv not know
+            // the count, a GIF / WebP with a length)
+            if self.is_picture() && snap.path == self.current_file {
+                let gif_with_length = has_ext(&self.current_file, &["gif", "webp"]) && snap.duration > 0.2 && snap.duration.is_finite();
+                if snap.frames > 1 || gif_with_length {
+                    self.pic_animated = true;
+                } else if snap.frames == 1 {
+                    self.pic_animated = false;
+                }
+            }
             // (A link can turn into other addresses, e.g. a YouTube playlist into
             // its videos: then whatever mpv is playing counts. While a link opens
             // the screen stays black anyway, see url_load.)
@@ -3734,8 +3749,11 @@ impl FluentMediaPlayer {
             has_prev: self.has_prev(),
             has_next: self.has_next(),
         };
+        // (no progress on the button for pictures: a looping GIF of a second or
+        // two only made it flash green over and over)
+        let progress_len = if self.is_picture() { 0.0 } else { self.duration };
         if let Some(tb) = self.taskbar.as_mut() {
-            tb.sync(status, self.time_pos, self.duration);
+            tb.sync(status, self.time_pos, progress_len);
             // (a badge on the taskbar button: a picture, music, or a video playing
             // or paused; see set_badge)
             tb.set_badge(match self.window_icon {

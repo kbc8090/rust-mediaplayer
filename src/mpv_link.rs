@@ -70,6 +70,9 @@ pub struct Snapshot {
     /// The sound's bitrate as it plays (bits/s; mpv works it out from the
     /// packets and refreshes it about once a second), for variable-bitrate songs
     pub audio_bitrate: f64,
+    /// How many frames the file has, as mpv reckons it (1 for a still picture,
+    /// more for an animated GIF / WebP; 0 if unknown)
+    pub frames: i64,
     /// The sound devices to play on (mpv's name, a short name to show), without
     /// "Windows default". Only kept up to date while asked for (`want_devices`).
     pub audio_devices: Arc<Vec<(String, String)>>,
@@ -417,6 +420,7 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Arc<Snaps
             audio_codec: m.get_property::<String>("audio-codec-name").unwrap_or_default(),
             audio_rate: m.get_property::<i64>("audio-params/samplerate").unwrap_or(0),
             audio_bitrate: m.get_property::<f64>("audio-bitrate").unwrap_or(0.0),
+            frames: m.get_property::<i64>("estimated-frame-count").unwrap_or(0),
             audio_devices: Arc::new(Vec::new()),
         };
         // The sound devices: listed while the Sound tab shows them (twice a
