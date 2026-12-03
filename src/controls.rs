@@ -1208,7 +1208,9 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
             // Rotate / mirror (left out when the window is too narrow)
             if let (Some(rx), Some(mx)) = (lay.rotate, lay.mirror) {
                 let c = pos2(rx, row_y);
-                if hit(ui, c, "rotate", "Rotate 90\u{b0} (R)", t).activated() { app.rotate_90(); }
+                // (left click clockwise, right click anticlockwise)
+                let resp = hit(ui, c, "rotate", ROTATE_TIP, t);
+                if let Some(d) = rotate_click(ui, &resp) { app.rotate_by(d); }
                 icon_rotate(&p, c, tint(app.rotation != 0));
 
                 let c = pos2(mx, row_y);
@@ -1932,6 +1934,17 @@ fn icon_wallpaper(p: &egui::Painter, c: Pos2, col: Color32) {
     p.circle_stroke(at(15.6, 8.0), 1.2 * K, Stroke::new(SW, col));
 }
 
+/// The rotate buttons' tooltip
+const ROTATE_TIP: &str = "Rotate 90\u{b0} (R) \u{b7} right-click: the other way";
+
+/// A rotate button let go of: 90 (left button, clockwise) or -90 (right button,
+/// anticlockwise). (Which button is told by the one let go: a right-click that
+/// moved a little counts as a drag, which `activated` takes too.)
+fn rotate_click(ui: &egui::Ui, resp: &egui::Response) -> Option<i32> {
+    let right_up = ui.input(|i| i.pointer.button_released(egui::PointerButton::Secondary));
+    (resp.activated() || resp.clicked_by(egui::PointerButton::Secondary)).then_some(if right_up { -90 } else { 90 })
+}
+
 /// Previous / next picture: a chevron, like the arrows at the window's edges
 fn icon_chevron(p: &egui::Painter, c: Pos2, col: Color32, left: bool) {
     let s = if left { 1.0 } else { -1.0 };
@@ -2066,10 +2079,13 @@ pub(crate) fn draw_picture_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context,
 
         sep(&p, x + SEP / 2.0);
         x += SEP;
-        let (go, c) = button(ui, &mut x, "rotate", "Rotate 90\u{b0} (R)");
+        // (left click clockwise, right click anticlockwise)
+        let c = pos2(x + BTN_STEP / 2.0, y);
+        x += BTN_STEP;
+        let resp = hit(ui, c, "rotate", ROTATE_TIP, t);
         icon_rotate(&p, c, tint(app.rotation != 0));
-        if go {
-            app.rotate_90();
+        if let Some(d) = rotate_click(ui, &resp) {
+            app.rotate_by(d);
         }
         let (go, c) = button(ui, &mut x, "mirror", "Mirror");
         icon_mirror(&p, c, tint(app.mirror));

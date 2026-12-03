@@ -2050,10 +2050,15 @@ impl FluentMediaPlayer {
 
     /// Turn the picture another 90° clockwise
     fn rotate_90(&mut self) {
+        self.rotate_by(90);
+    }
+
+    /// Turn the picture a quarter turn: clockwise (90) or anticlockwise (-90)
+    pub(crate) fn rotate_by(&mut self, degrees: i32) {
         if !self.has_file {
             return;
         }
-        self.rotation = (self.rotation + 90) % 360;
+        self.rotation = (self.rotation + degrees).rem_euclid(360);
         if self.is_picture() {
             // Back to the view it opened at (its own size if that's smaller than
             // fitting the window, else fitting), worked out once mpv has the turned
