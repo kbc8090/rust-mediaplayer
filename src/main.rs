@@ -2135,6 +2135,11 @@ impl FluentMediaPlayer {
         Some((ww / w).min(wh / h)).filter(|s| *s > 0.0)
     }
 
+    /// A picture's file size, for the top bar (see pic_bytes)
+    pub(crate) fn picture_bytes(&self) -> Option<u64> {
+        self.pic_bytes
+    }
+
     /// The zoom in percent of the picture's own size ("62%"), once its size is known
     pub(crate) fn picture_percent(&self) -> Option<f64> {
         Some(self.fit_scale()? * self.pic_zoom.exp2() * 100.0)
@@ -2738,31 +2743,6 @@ impl FluentMediaPlayer {
         if moving {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(6));
         }
-    }
-
-    /// A picture's kind for the top bar ("JPEG"), then its details: "4032 × 3024
-    /// · 2.4 MB", or shorter for less room. Once its size is known.
-    pub(crate) fn picture_format(&self) -> Option<(String, Vec<String>)> {
-        if !self.is_picture() {
-            return None;
-        }
-        let (w, h) = self.picture_size()?;
-        let ext = Path::new(&self.current_file).extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
-        let kind = match ext.as_str() {
-            "JPG" | "JPEG" | "JPE" | "JFIF" => "JPEG".to_owned(),
-            "TIF" | "TIFF" => "TIFF".to_owned(),
-            "HEIF" => "HEIC".to_owned(),
-            "" => "PICTURE".to_owned(),
-            other => other.to_owned(),
-        };
-        let dims = format!("{w:.0} \u{d7} {h:.0}");
-        let mut details = Vec::new();
-        if let Some(len) = self.pic_bytes {
-            details.push(format!("{dims} \u{b7} {}", file_size_text(len)));
-        }
-        details.push(dims);
-        details.push(String::new());
-        Some((kind, details))
     }
 
     /// The playing song's format for the top bar: "FLAC", then its details
