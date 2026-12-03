@@ -36,7 +36,7 @@ unsafe extern "system" {
 }
 
 // (Windows calls the player shares with taskbar.rs, declared there)
-use taskbar::{wide, GetCurrentProcess, GetSystemMetrics, IsZoomed, RegGetValueW, ShowWindow};
+use taskbar::{wide, GetCurrentProcess, IsZoomed, RegGetValueW, ShowWindow};
 
 #[link(name = "kernel32")]
 unsafe extern "system" {

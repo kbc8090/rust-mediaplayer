@@ -183,6 +183,7 @@ unsafe extern "system" {
     ) -> isize;
     fn SetForegroundWindow(hwnd: isize) -> i32;
     fn MonitorFromRect(rect: *const RectI, flags: u32) -> isize;
+    fn MonitorFromPoint(point: Point, flags: u32) -> isize;
     fn GetDpiForWindow(hwnd: isize) -> u32;
     fn GetCursorPos(point: *mut Point) -> i32;
     fn ScreenToClient(hwnd: isize, point: *mut Point) -> i32;
@@ -753,6 +754,15 @@ pub fn forward_to_running_instance(files: &[String], forward: bool) -> bool {
         SetForegroundWindow(hwnd);
         true
     }
+}
+
+// ── Monitors ──────────────────────────────────────────────────────────────────
+/// Is the screen point (x, y) on one of the monitors? (Not just inside the
+/// rectangle around them all: with screens of different sizes or offset from
+/// each other, that has corners no screen shows.)
+pub fn on_a_monitor(x: i32, y: i32) -> bool {
+    // MONITOR_DEFAULTTONULL: none when the point is on no monitor
+    unsafe { MonitorFromPoint(Point { x, y }, 0) != 0 }
 }
 
 // ── Monitor refresh rate ──────────────────────────────────────────────────────

@@ -37,12 +37,26 @@ pub(crate) fn settings_path() -> Option<PathBuf> {
     settings_dir().map(|d| d.join("settings.txt"))
 }
 
-/// Write one of the player's files, making its folder first if need be
+/// Write one of the player's files, making its folder first if need be. Written
+/// whole to a temporary file first, then put in the old one's place: a power cut
+/// or crash mid-write leaves the old file, not a half-written one (which lost
+/// every setting it no longer held).
 pub(crate) fn write_file(path: &Path, text: impl AsRef<[u8]>) {
+    use std::io::Write;
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(path, text);
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(text.as_ref())?;
+        f.sync_all()
+    });
+    // (replaces the old file in one step)
+    if written.is_err() || std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 /// What's remembered between runs (besides window position)
@@ -308,15 +322,15 @@ pub(crate) fn load_window_state(kind: MediaKind) -> Option<WinState> {
         return None;
     }
 
-    // Is (most of) the title area inside the virtual desktop? (monitor unplugged → no)
-    let (vx, vy, vw, vh) = unsafe {
-        (GetSystemMetrics(76), GetSystemMetrics(77), GetSystemMetrics(78), GetSystemMetrics(79))
-    };
-    if vw > 0 && vh > 0 {
-        let (px, py, pw) = (s.x * s.ppp, s.y * s.ppp, s.w * s.ppp);
-        let (vx, vy, vw, vh) = (vx as f32, vy as f32, vw as f32, vh as f32);
-        let visible = px + pw > vx + 100.0 && px < vx + vw - 100.0 && py > vy - 20.0 && py < vy + vh - 80.0;
-        if !visible { return None; }
+    // Is the title bar on a monitor (monitor unplugged or moved → no)? Its
+    // middle, a little below its top, must be on one, and so must a point 100 px
+    // in from either end: enough of it to grab and drag back.
+    let (px, py, pw) = (s.x * s.ppp, s.y * s.ppp, s.w * s.ppp);
+    let y = (py + 15.0) as i32;
+    let mid = taskbar::on_a_monitor((px + pw / 2.0) as i32, y);
+    let side = taskbar::on_a_monitor((px + 100.0) as i32, y) || taskbar::on_a_monitor((px + pw - 100.0) as i32, y);
+    if !(mid && side) {
+        return None;
     }
     Some(s)
 }
