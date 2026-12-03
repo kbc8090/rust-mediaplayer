@@ -744,8 +744,8 @@ pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: 
             // A song's or a picture's format on the right, before the window
             // buttons: an outlined "FLAC" / "JPEG" tag in the accent colour, then
             // quiet details (shorter, then left out, when the window is narrow;
-            // the title keeps 160 px). Shadowed like the title, for a bright
-            // picture behind it.
+            // the title keeps 160 px). The details are shadowed like the title,
+            // for a bright picture behind them.
             if let Some((name, details)) = app.song_format().or_else(|| app.picture_format()) {
                 let accent = app.accent.gamma_multiply(t);
                 let tag_font = FontId::new(10.5, FontFamily::Name("semibold".into()));
@@ -769,13 +769,11 @@ pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: 
                     let left = right_limit - w;
                     let tr = Rect::from_min_size(pos2(left, y - tag_size.y / 2.0), tag_size);
                     p.rect_stroke(tr.shrink(0.5), 4.0, Stroke::new(1.0_f32, accent.gamma_multiply(0.6)), egui::StrokeKind::Middle);
-                    let shadow = black(170, t);
-                    let at = ink_centred(&tag, tr.center());
-                    p.galley_with_override_text_color(at + vec2(1.0, 1.0), tag.clone(), shadow);
-                    p.galley(at, tag, accent);
+                    p.galley(ink_centred(&tag, tr.center()), tag, accent);
                     if g.size().x > 0.0 {
+                        // (the details shadowed like the title: the tag isn't)
                         let at = pos2(tr.right() + 8.0, y - g.size().y / 2.0);
-                        p.galley_with_override_text_color(at + vec2(1.0, 1.0), g.clone(), shadow);
+                        p.galley_with_override_text_color(at + vec2(1.0, 1.0), g.clone(), black(170, t));
                         p.galley(at, g, Color32::from_rgb(141, 148, 166));
                     }
                     right_limit = left - 14.0;
