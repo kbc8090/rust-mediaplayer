@@ -1970,13 +1970,15 @@ pub(crate) fn draw_picture_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context,
     const SEP: f32 = 17.0;
     const ZOOM_W: f32 = 50.0;
     let wallpaper = app.can_set_wallpaper();
-    // (an animated GIF / WebP: play / pause first, then a divider)
+    // The bar is centred as it is for any picture; an animated GIF / WebP's play /
+    // pause (and a divider) is added to its left, so the other buttons stay
+    // where they always are
     let animated = app.pic_animated;
-    let w = PAD * 2.0
-        + if animated { BTN_STEP + SEP } else { 0.0 }
-        + BTN_STEP * 2.0 + SEP + BTN_STEP * 2.0 + ZOOM_W + SEP + BTN_STEP * 2.0 + SEP + BTN_STEP * if wallpaper { 3.0 } else { 2.0 } + SEP + BTN_STEP;
+    let base_w = PAD * 2.0 + BTN_STEP * 2.0 + SEP + BTN_STEP * 2.0 + ZOOM_W + SEP + BTN_STEP * 2.0 + SEP + BTN_STEP * if wallpaper { 3.0 } else { 2.0 } + SEP + BTN_STEP;
+    let extra = if animated { BTN_STEP + SEP } else { 0.0 };
     let h = 42.0;
-    let rect = Rect::from_min_size(pos2((screen.center().x - w / 2.0).round(), screen.bottom() - 12.0 - h), vec2(w, h));
+    let left = (screen.center().x - base_w / 2.0).round() - extra;
+    let rect = Rect::from_min_size(pos2(left, screen.bottom() - 12.0 - h), vec2(base_w + extra, h));
 
     egui::Area::new(egui::Id::unique("picture_bar")).constrain(false).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
         // (its blank parts are like the picture behind: right-click for the menu)
@@ -2019,12 +2021,17 @@ pub(crate) fn draw_picture_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context,
             let tip = if left { "Previous picture (\u{2190})" } else { "Next picture (\u{2192})" };
             let c = pos2(x + BTN_STEP / 2.0, y);
             x += BTN_STEP;
-            let resp = hit(ui, c, if left { "pic_prev" } else { "pic_next" }, tip, t);
+            let id = if left { "pic_prev" } else { "pic_next" };
             let can = app.step_index(delta).is_some();
-            icon_chevron(&p, c, if can { white } else { white.gamma_multiply(0.35) }, left);
+            // (none that way: greyed, and no hover, tooltip or click, like the
+            // video bar's)
             if can {
+                let resp = hit(ui, c, id, tip, t);
                 step_clicks(app, ctx, &resp, delta);
+            } else {
+                inert(ui, c, id);
             }
+            icon_chevron(&p, c, if can { white } else { white.gamma_multiply(0.35) }, left);
         }
         sep(&p, x + SEP / 2.0);
         x += SEP;
