@@ -147,10 +147,6 @@ impl MpvLink {
     }
 
     fn start_with(mpv: Arc<Mutex<Mpv>>, lite: bool) -> Self {
-        // mpv's events, on a thread of their own (only one thing is listened
-        // for: a file's first picture being ready, see PLAYBACK_RESTARTS and
-        // RESTART). mpv
-        // takes calls from any thread, so this waits without holding the lock.
         // (the thumbnails' mpv: its events aren't wanted, and with nothing
         // reading them its queue would fill and overflow)
         if lite {
@@ -162,6 +158,10 @@ impl MpvLink {
                 }
             }
         }
+        // mpv's events, on a thread of their own (only one thing is listened
+        // for: a file's first picture being ready, see PLAYBACK_RESTARTS and
+        // RESTART). mpv takes calls from any thread, so this waits without
+        // holding the lock.
         if let Some(guard) = (!lite).then(|| mpv.lock().ok()).flatten() {
             // (mpv lives as long as the player: it's never dropped, the process
             // just ends)
@@ -173,7 +173,13 @@ impl MpvLink {
                         let w = events.get_property::<i64>("width").unwrap_or(0);
                         let h = events.get_property::<i64>("height").unwrap_or(0);
                         let rotate = events.get_property::<i64>("video-dec-params/rotate").unwrap_or(0);
-                        *RESTART.lock().unwrap_or_else(|e| e.into_inner()) = (path, w, h, rotate);
+                        // (the next file already on its way while these were read
+                        // (stepping quickly): its name with this one's size would
+                        // be wrong, so nothing is stored; its own restart follows)
+                        let same = events.get_property::<String>("path").is_ok_and(|p| p == path);
+                        if same {
+                            *RESTART.lock().unwrap_or_else(|e| e.into_inner()) = (path, w, h, rotate);
+                        }
                         PLAYBACK_RESTARTS.fetch_add(1, Ordering::Relaxed);
                     }
                     Some(Ok(libmpv2::events::Event::Shutdown)) => break,
@@ -307,6 +313,11 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Arc<Snaps
                             dev.check(&m, !fresh);
                         }
                         quick_until = Some(Instant::now() + Duration::from_millis(1500));
+                        // Each file opened is checked afresh: the software
+                        // fallback (the same file opened again had kept the old
+                        // "done", and its single thread), and its chapters
+                        fallback_check = (String::new(), Instant::now(), false);
+                        chapter_key = (String::new(), -1);
                         // Forget yt-dlp's answer about the last link: opening the same
                         // link again (or the retry after updating yt-dlp) must read the
                         // new answer, not keep the old one. (A video that played before
@@ -424,10 +435,12 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Arc<Snaps
             audio_devices: Arc::new(Vec::new()),
         };
         // The sound devices: listed while the Sound tab shows them (twice a
-        // second), and checked once a second while one is chosen (unplugged:
+        // second), and checked every 3 s while one is chosen (unplugged:
         // the Windows default; plugged back in: that device again)
         let showing = want_devices.load(Ordering::Relaxed);
-        let every = Duration::from_millis(if showing { 500 } else { 1000 });
+        // (every 3 s while just watched for: the list is read holding mpv, so a
+        // seek or pause pressed meanwhile waits for it)
+        let every = Duration::from_millis(if showing { 500 } else { 3000 });
         if (showing || !dev.preferred.is_empty()) && dev.read_at.is_none_or(|t| t.elapsed() >= every) {
             dev.check(&m, true);
         }
