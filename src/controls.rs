@@ -1995,11 +1995,13 @@ pub(crate) fn draw_picture_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context,
     // again) over a moment, and as it opens a soft highlight slides from where
     // its left end was over to the new button, then fades: there's a play
     // button now.
-    // (while mpv hasn't said yet whether the next picture moves, it stays as it
-    // was: from GIF to GIF it doesn't close and open again)
+    // (while mpv hasn't said yet whether a GIF / WebP moves, it stays as it was:
+    // from GIF to GIF it doesn't close and open again. Any other picture can't
+    // be animated: it closes at once.)
     let open_id = egui::Id::unique("pic_play_open");
     let was_open = ctx.data(|d| d.get_temp::<bool>(open_id));
-    let decided = app.pic_animated_known || app.pic_since.elapsed().as_secs_f32() > 1.5;
+    let may_move = has_ext(&app.current_file, &["gif", "webp"]);
+    let decided = app.pic_animated_known || !may_move || app.pic_since.elapsed().as_secs_f32() > 1.5;
     let open = if decided { app.pic_animated } else { was_open.unwrap_or(app.pic_animated) };
     ctx.data_mut(|d| d.insert_temp(open_id, open));
     let now = ctx.input(|i| i.time);
@@ -2007,7 +2009,8 @@ pub(crate) fn draw_picture_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context,
     if open && was_open == Some(false) {
         ctx.data_mut(|d| d.insert_temp(glow_id, now));
     }
-    let k = ctx.animate_bool_with_time_and_easing(egui::Id::unique("pic_play_k"), open, 0.3, egui::emath::easing::cubic_out);
+    // (closing quicker than opening: out of the way)
+    let k = ctx.animate_bool_with_time_and_easing(egui::Id::unique("pic_play_k"), open, if open { 0.3 } else { 0.16 }, egui::emath::easing::cubic_out);
     let full = BTN_STEP + SEP;
     let extra = full * k;
     let width = |wallpaper: bool| {
