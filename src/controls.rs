@@ -1174,7 +1174,10 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
             // keeps clear of the volume button's hover (the track keeps its length)
             let (vl, vw) = (space + 4.0, VOL_W - 8.0);
             let vresp = ui.interact(vr, ui.scope_id().with("vol"), Sense::click_and_drag());
-            if vresp.is_pointer_button_down_on() || vresp.dragged() {
+            // (the left button only, as the seek bar)
+            let held = vresp.dragged_by(egui::PointerButton::Primary)
+                || (vresp.is_pointer_button_down_on() && ctx.input(|i| i.pointer.primary_down()));
+            if held {
                 if let Some(pos) = vresp.interact_pointer_pos() {
                     let mut v = ((pos.x - vl) / vw).clamp(0.0, 1.0) as f64 * VOL_MAX;
                     // Gentle snap to 100 % so it's easy to land exactly on it
@@ -1986,15 +1989,22 @@ pub(crate) fn draw_picture_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context,
     const PAD: f32 = 8.0;
     const SEP: f32 = 17.0;
     const ZOOM_W: f32 = 50.0;
-    let wallpaper = app.can_set_wallpaper();
     // The bar is centred as it is for any picture; an animated GIF / WebP's play /
     // pause (and a divider) is added to its left, so the other buttons stay
     // where they always are
     let animated = app.pic_animated;
-    let base_w = PAD * 2.0 + BTN_STEP * 2.0 + SEP + BTN_STEP * 2.0 + ZOOM_W + SEP + BTN_STEP * 2.0 + SEP + BTN_STEP * if wallpaper { 3.0 } else { 2.0 } + SEP + BTN_STEP;
     let extra = if animated { BTN_STEP + SEP } else { 0.0 };
+    let width = |wallpaper: bool| {
+        PAD * 2.0 + BTN_STEP * 2.0 + SEP + BTN_STEP * 2.0 + ZOOM_W + SEP + BTN_STEP * 2.0 + SEP + BTN_STEP * if wallpaper { 3.0 } else { 2.0 } + SEP + BTN_STEP
+    };
+    // (an animated picture in the narrowest window: no room for everything, so
+    // the wallpaper button is left out there)
+    let wallpaper = app.can_set_wallpaper() && width(true) + extra <= screen.width() - 8.0;
+    let base_w = width(wallpaper);
     let h = 42.0;
-    let left = (screen.center().x - base_w / 2.0).round() - extra;
+    // (kept inside the window: an animated picture's bar is a little wider than
+    // the narrowest window, so there it moves right rather than losing its left end)
+    let left = ((screen.center().x - base_w / 2.0).round() - extra).max(screen.left() + 4.0);
     let rect = Rect::from_min_size(pos2(left, screen.bottom() - 12.0 - h), vec2(base_w + extra, h));
 
     egui::Area::new(egui::Id::unique("picture_bar")).constrain(false).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
