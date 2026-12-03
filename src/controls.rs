@@ -642,20 +642,25 @@ fn draw_heatmap(p: &egui::Painter, h: &crate::online::Heatmap, ends: (f32, f32),
     p.add(egui::Shape::mesh(m));
 }
 
+/// The soft glow round the top bar's text and menu button: black copies this
+/// far away on every side (pixels) and this strong, and one down and right
+const GLOW: [(f32, u8); 2] = [(2.0, 26), (1.0, 64)];
+const GLOW_SHADOW: u8 = 110;
+
 /// Text (left end at `at`, centred on its line) with a soft dark glow round its
 /// letters: copies of it in black a pixel or two away on every side, fainter
 /// further out, and a firmer one down and right like the title's shadow
 pub(crate) fn glow_text(p: &egui::Painter, at: Pos2, text: &str, font: FontId, color: Color32, t: f32) {
     let g = p.layout_no_wrap(text.to_owned(), font, color.gamma_multiply(t));
     let at = pos2(at.x, at.y - g.size().y / 2.0);
-    for (r, alpha) in [(2.0_f32, 26_u8), (1.0, 64)] {
+    for (r, alpha) in GLOW {
         for k in 0..8 {
             let a = k as f32 * std::f32::consts::FRAC_PI_4;
             let d = vec2(a.cos(), a.sin()) * r;
             p.galley_with_override_text_color(at + d, g.clone(), black(alpha, t));
         }
     }
-    p.galley_with_override_text_color(at + vec2(1.0, 1.0), g.clone(), black(110, t));
+    p.galley_with_override_text_color(at + vec2(1.0, 1.0), g.clone(), black(GLOW_SHADOW, t));
     p.galley(at, g, color.gamma_multiply(t));
 }
 
@@ -744,9 +749,20 @@ pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: 
                 // Playlist button with its panel open; plus the hover's own on top)
                 p.rect_filled(Rect::from_center_size(mc, vec2(BTN_BOX, BTN_BOX)), 8.0, crate::white_alpha((13.0 * t) as u8));
             }
-            for dy in [-4.5, 0.0, 4.5] {
-                p.line_segment([pos2(mc.x - 7.0, mc.y + dy), pos2(mc.x + 7.0, mc.y + dy)], Stroke::new(SW, white));
+            // (with the same soft glow as the file name beside it, see glow_text)
+            let line = |d: egui::Vec2, col: Color32| {
+                for dy in [-4.5, 0.0, 4.5] {
+                    p.line_segment([pos2(mc.x - 7.0, mc.y + dy) + d, pos2(mc.x + 7.0, mc.y + dy) + d], Stroke::new(SW, col));
+                }
+            };
+            for (r, alpha) in GLOW {
+                for k in 0..8 {
+                    let a = k as f32 * std::f32::consts::FRAC_PI_4;
+                    line(vec2(a.cos(), a.sin()) * r, black(alpha, t));
+                }
             }
+            line(vec2(1.0, 1.0), black(GLOW_SHADOW, t));
+            line(vec2(0.0, 0.0), white);
             // (a right-click on the menu button opens it too, as a left click does)
             if menu.activated() || menu.secondary_clicked() {
                 app.main_menu = !app.main_menu;
@@ -804,7 +820,7 @@ pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: 
                 if let Some(len) = app.picture_bytes() {
                     size += &format!("  \u{b7}  {}", crate::file_size_text(len));
                 }
-                glow_text(&clip, pos2(tx, y + 19.0), &size, FontId::proportional(12.5), Color32::from_rgb(241, 241, 244), t);
+                glow_text(&clip, pos2(tx, y + 20.0), &size, FontId::proportional(12.5), Color32::from_rgb(241, 241, 244), t);
             }
 
             // Right: window buttons (not shown in fullscreen)
