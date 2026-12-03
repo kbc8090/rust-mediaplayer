@@ -1942,7 +1942,11 @@ const ROTATE_TIP: &str = "Rotate 90\u{b0} (R) \u{b7} right-click: the other way"
 /// moved a little counts as a drag, which `activated` takes too.)
 fn rotate_click(ui: &egui::Ui, resp: &egui::Response) -> Option<i32> {
     let right_up = ui.input(|i| i.pointer.button_released(egui::PointerButton::Secondary));
-    (resp.activated() || resp.clicked_by(egui::PointerButton::Secondary)).then_some(if right_up { -90 } else { 90 })
+    // (the right button counts here, also released after the pointer moved a
+    // little, as the left one does for every button)
+    let right = resp.clicked_by(egui::PointerButton::Secondary)
+        || (resp.drag_stopped_by(egui::PointerButton::Secondary) && ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| resp.rect.contains(p)));
+    (resp.activated() || right).then_some(if right_up { -90 } else { 90 })
 }
 
 /// Previous / next picture: a chevron, like the arrows at the window's edges

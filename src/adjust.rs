@@ -170,7 +170,7 @@ impl Adjust {
                 // (older files: −5…+5 in steps four times as big)
                 "temperature" => a.temperature = n.clamp(-5, 5),
                 // (briefly saved on a 4× finer scale)
-                "temperature_fine" => a.temperature = ((n as f32) / 4.0).round() as i32,
+                "temperature_fine" => a.temperature = (((n as f32) / 4.0).round() as i32).clamp(-5, 5),
                 "vibrance" => a.vibrance = (n * 4).clamp(-20, 20),
                 "vibrance_fine" => a.vibrance = n.clamp(-20, 20),
                 "sharpen" => a.sharpen = n.clamp(0, 5),
@@ -345,7 +345,7 @@ impl Adjust {
             let sign = if v >= 0.0 { 1.0 } else { -1.0 };
             body += &format!(
                 "    float sat = max(rgb.r, max(rgb.g, rgb.b)) - min(rgb.r, min(rgb.g, rgb.b));\n\
-                 \x20   float luma = dot(rgb, vec3(0.072186, 0.715158, 0.212656));\n\
+                 \x20   float luma = dot(rgb, vec3(0.212656, 0.715158, 0.072186));\n\
                  \x20   rgb = mix(vec3(luma), rgb, 1.0 + {v:.6} * (1.0 + {sign:.1} * sat));\n"
             );
         }
@@ -501,11 +501,12 @@ pub const PRESS: Color32 = Color32::from_rgba_premultiplied(58, 58, 58, 58);
 
 /// The highlight for a clickable item: pressed (button held with the pointer still
 /// on it), hovered, or none
-/// Fires when the mouse button is released anywhere over the item, like Windows'
-/// buttons (a plain "click" also needs the pointer to have stayed nearly still)
+/// Fires when the left mouse button is released anywhere over the item, like
+/// Windows' buttons (a plain "click" also needs the pointer to have stayed nearly
+/// still). Not the right button: egui drags with any button.
 pub fn activated(resp: &egui::Response) -> bool {
     resp.clicked()
-        || (resp.drag_stopped() && resp.ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| resp.rect.contains(p)))
+        || (resp.drag_stopped_by(egui::PointerButton::Primary) && resp.ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| resp.rect.contains(p)))
 }
 
 /// The accent colour lightened a little, for an icon or text on a dark ground
@@ -1085,8 +1086,11 @@ pub fn draw_panel(ctx: &egui::Context, ui_state: &mut AdjustUi, a: &mut Adjust, 
                                 step(a, *key, 1, true);
                             }
                         }
-                        // The wheel over a row steps it too (the normal step)
+                        // The wheel over a row steps it too (the normal step), and
+                        // doesn't also scroll the list (when the window is short and
+                        // it scrolls): the row would slide away from under the pointer
                         if pointer_on(ui, r) {
+                            ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
                             let wheel = ui.input(|i| crate::raw_scroll(i).y);
                             if wheel > 0.0 {
                                 step(a, *key, 1, false);
@@ -1948,8 +1952,14 @@ pub fn draw_clip_panel(ctx: &egui::Context, c: &mut crate::online::ClipUi, durat
         let g = p.layout_no_wrap("Save a clip".to_owned(), semibold(14.0), TEXT);
         let after = rect.left() + 16.0 + g.size().x + 10.0;
         p.galley(pos2(rect.left() + 16.0, cy - g.size().y / 2.0), g, TEXT);
-        let len = c.end - c.start;
-        let len_text = if len >= 60.0 { format!("{}:{:04.1}", (len / 60.0).floor() as u64, len % 60.0) } else { format!("{len:.1} s") };
+        // (rounded to tenths first, so 1:59.96 shows as 2:00.0, not 1:60.0)
+        let len = ((c.end - c.start) * 10.0).round() / 10.0;
+        let len_text = if len >= 60.0 {
+            let m = (len / 60.0).floor();
+            format!("{}:{:04.1}", m as u64, len - m * 60.0)
+        } else {
+            format!("{len:.1} s")
+        };
         p.text(pos2(after, cy), Align2::LEFT_CENTER, len_text, semibold(12.5), accent);
         let xr = Rect::from_center_size(pos2(rect.right() - 20.0, cy), vec2(26.0, 26.0));
         let x = ui.interact(xr, ui.scope_id().with("clip_close"), Sense::click_and_drag());
