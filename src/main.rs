@@ -532,6 +532,7 @@ const VOL_TRACK:  Color32 = Color32::from_rgb(160, 158, 155); // unplayed volume
 // ── Layout (points) ───────────────────────────────────────────────────────────
 const TOP_H: f32 = 64.0;              // title strip + gradient height
 const BOTTOM_H: f32 = 104.0;          // control area + gradient height
+const PIC_BOTTOM_H: f32 = 74.0;       // full screen, a picture: where its bar comes up
 const SIDE: f32 = 20.0;               // left/right margin of the seek bar (and the button row)
 const SEEK_FROM_BOTTOM: f32 = 52.0;   // seek bar centre line
 const ROW_FROM_BOTTOM: f32 = 27.0;    // button row centre line
@@ -4088,7 +4089,10 @@ impl FluentMediaPlayer {
             }
             let armed = !settling && self.fs_armed;
             let over_top = inp.pointer.is_some_and(|p| p.y < TOP_H);
-            let over_bottom = inp.pointer.is_some_and(|p| p.y > screen.bottom() - BOTTOM_H);
+            // (a picture's bar is lower than a video's controls, 54 px from the
+            // bottom: it comes up when the pointer is within 20 px above it)
+            let bottom_h = if self.is_picture() { PIC_BOTTOM_H } else { BOTTOM_H };
+            let over_bottom = inp.pointer.is_some_and(|p| p.y > screen.bottom() - bottom_h);
             let speed_menu = self.speed_menu;
             // (setting up a clip: its ends are on the seek bar, so it stays)
             // (and while its seek bar is being dragged: the pointer can wander up
