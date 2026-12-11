@@ -150,14 +150,14 @@ pub(crate) fn draw_shortcuts(app: &mut FluentMediaPlayer, ctx: &egui::Context) {
 }
 
 // ── Main menu (top left) ──────────────────────────────────────────────────────
-pub(crate) enum MenuRow {
-    Item { key: &'static str, label: &'static str, hint: Option<&'static str>, mark: Mark },
+pub(crate) enum MenuRow<'a> {
+    Item { key: &'a str, label: &'a str, hint: Option<&'a str>, mark: Mark },
     /// Opens a submenu to the right; `hint` is the current choice, shown at the right
-    Sub { key: &'static str, label: &'static str, hint: &'static str },
+    Sub { key: &'a str, label: &'a str, hint: &'a str },
     /// Centred heading
-    Title(&'static str),
+    Title(&'a str),
     /// An item that can't be used right now (greyed out, does nothing)
-    Off { label: &'static str, hint: Option<&'static str> },
+    Off { label: &'a str, hint: Option<&'a str> },
     Sep,
 }
 
@@ -230,19 +230,31 @@ impl MenuSize {
 }
 
 /// Glass panel with rows; returns (row picked, hovered row key, rect of each Sub row)
-pub(crate) fn draw_menu_rows(
+pub(crate) fn draw_menu_rows<'a>(
     ui: &mut egui::Ui,
     rect: Rect,
-    rows: &[MenuRow],
-    sub_open: Option<&'static str>,
+    rows: &[MenuRow<'a>],
+    sub_open: Option<&str>,
     selected: Option<Color32>,
     size: MenuSize,
-) -> (Option<&'static str>, Option<&'static str>, Vec<(&'static str, Rect)>) {
+) -> (Option<&'a str>, Option<&'a str>, Vec<(&'a str, Rect)>) {
     // The menu's own background swallows clicks (so they don't reach the video)
     ui.allocate_rect(rect, Sense::click_and_drag());
-    let p = ui.painter().clone();
-    adjust::panel_frame(&p, rect);
+    adjust::panel_frame(ui.painter(), rect);
+    menu_rows(ui, rect, rect.top() + MENU_PAD, rows, sub_open, selected, size)
+}
 
+/// A menu's rows from `top` down, across `rect`'s width (without the panel)
+fn menu_rows<'a>(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    top: f32,
+    rows: &[MenuRow<'a>],
+    sub_open: Option<&str>,
+    selected: Option<Color32>,
+    size: MenuSize,
+) -> (Option<&'a str>, Option<&'a str>, Vec<(&'a str, Rect)>) {
+    let p = ui.painter().clone();
     let text = Color32::from_rgb(240, 240, 240);
     let dim = Color32::from_rgb(160, 160, 160);
     let font = FontId::proportional(size.font);
@@ -251,7 +263,7 @@ pub(crate) fn draw_menu_rows(
     let mark_x = rect.left() + MENU_PAD + size.mark_x;
     let (mut picked, mut hovered, mut subs) = (None, None, Vec::new());
 
-    let mut top = rect.top() + MENU_PAD;
+    let mut top = top;
     for row in rows {
         let h = size.row_h(row);
         let cy = top + h / 2.0;
@@ -624,6 +636,108 @@ pub(crate) fn draw_speed_menu(app: &mut FluentMediaPlayer, ctx: &egui::Context) 
             app.set_speed(*s);
         }
         app.speed_menu = false;
+    }
+}
+
+/// The subtitles button's list: Off, then each subtitle track in the file (the
+/// one showing tinted and dotted). Taller than the room above the button: the
+/// tracks scroll, Off stays.
+pub(crate) fn draw_subs_menu(app: &mut FluentMediaPlayer, ctx: &egui::Context) {
+    if !app.subs_menu {
+        app.subs_rect = Rect::NOTHING;
+        return;
+    }
+    let snap = app.link.snapshot();
+    let keys: Vec<String> = snap.subs.iter().map(|(id, _)| id.to_string()).collect();
+    let mut tracks: Vec<MenuRow> = snap
+        .subs
+        .iter()
+        .zip(&keys)
+        .map(|((id, label), key)| MenuRow::Item { key, label, hint: None, mark: Mark::Dot(snap.sid == *id) })
+        .collect();
+    if tracks.is_empty() {
+        tracks.push(MenuRow::Off { label: "No subtitles in this file", hint: None });
+    }
+    let head = [
+        MenuRow::Title("Subtitles"),
+        MenuRow::Sep,
+        MenuRow::Item { key: "off", label: "Off", hint: None, mark: Mark::Dot(snap.sid == 0) },
+        MenuRow::Sep,
+    ];
+    let size = MenuSize::COMPACT;
+
+    // As wide as the longest name (within reason), as tall as there's room for
+    let font = FontId::proportional(size.font);
+    let widest = tracks
+        .iter()
+        .map(|r| match r {
+            MenuRow::Item { label, .. } | MenuRow::Off { label, .. } => {
+                ctx.fonts_mut(|f| f.layout_no_wrap((*label).to_owned(), font.clone(), Color32::WHITE).size().x)
+            }
+            _ => 0.0,
+        })
+        .fold(0.0, f32::max);
+    let w = (MENU_PAD * 2.0 + size.text_x + widest + 22.0).clamp(150.0, 340.0);
+    let screen = ctx.viewport_rect();
+    let anchor = app.subs_anchor;
+    let head_h: f32 = head.iter().map(|r| size.row_h(r)).sum();
+    let full_h = tracks.len() as f32 * size.item_h;
+    let room = anchor.top() - 4.0 - (screen.top() + 4.0) - MENU_PAD * 2.0 - head_h;
+    let list_h = full_h.min(room.max(size.item_h * 3.0));
+    let scrolls = full_h > list_h + 0.5;
+    let h = MENU_PAD * 2.0 + head_h + list_h;
+    let x = (anchor.center().x + BTN_BOX / 2.0 - w).clamp(screen.left() + 4.0, screen.right() - 4.0 - w);
+    let y = (anchor.top() - 4.0 - h).max(screen.top() + 4.0);
+    let rect = Rect::from_min_size(pos2(x, y), vec2(w, h));
+    app.subs_rect = rect;
+
+    // A press outside (other than on its button, which toggles it) closes it
+    let pressed_outside = ctx.input(|i| {
+        i.pointer.any_pressed()
+            && i.pointer.press_origin().is_some_and(|o| !rect.contains(o) && !anchor.contains(o))
+    });
+    if pressed_outside {
+        app.subs_menu = false;
+        app.subs_rect = Rect::NOTHING;
+        return;
+    }
+    let id = egui::Id::unique("subs_menu");
+    let selected = app.accent.gamma_multiply(0.42);
+    let fresh = std::mem::take(&mut app.subs_fresh);
+    let mut picked: Option<String> = None;
+    egui::Area::new(id).constrain(false).order(POPUP).fixed_pos(rect.min).show(ctx, |ui| {
+        if let Some(k) = draw_menu_rows(ui, rect, &head, None, Some(selected), size).0 {
+            picked = Some(k.to_owned());
+        }
+        let list = Rect::from_min_size(pos2(rect.left(), rect.top() + MENU_PAD + head_h), vec2(w, list_h));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
+            // (the playlist's slim scroll bar)
+            ui.spacing_mut().scroll.bar_width = 6.0;
+            ui.spacing_mut().scroll.bar_inner_margin = 2.0;
+            egui::ScrollArea::vertical().id_salt("subs_rows").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+                // (short of the scroll bar when it scrolls)
+                let (r, _) = ui.allocate_exact_size(vec2(w - if scrolls { 8.0 } else { 0.0 }, full_h), Sense::hover());
+                // Opened: the track showing is scrolled into view
+                if fresh && scrolls {
+                    if let Some(i) = snap.subs.iter().position(|(id, _)| *id == snap.sid) {
+                        let row = Rect::from_min_size(pos2(r.left(), r.top() + i as f32 * size.item_h), vec2(r.width(), size.item_h));
+                        ui.scroll_to_rect(row, Some(egui::Align::Center));
+                    }
+                }
+                if let Some(k) = menu_rows(ui, r, r.top(), &tracks, None, Some(selected), size).0 {
+                    picked = Some(k.to_owned());
+                }
+            });
+        });
+    });
+    ctx.move_to_top(egui::LayerId::new(POPUP, id));
+    if let Some(key) = picked {
+        match key.parse::<i64>() {
+            Ok(sid) => app.link.set("sid", sid),
+            Err(_) => app.link.set("sid", "no"),
+        }
+        app.subs_menu = false;
+        app.subs_rect = Rect::NOTHING;
     }
 }
 

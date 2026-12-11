@@ -948,6 +948,13 @@ struct FluentMediaPlayer {
     /// The playback speed menu is open, and where its button is
     speed_menu: bool,
     speed_anchor: Rect,
+    /// The subtitles menu is open, where its button is, where the menu is (to keep
+    /// the mouse wheel from changing the volume over it), and "just opened" (the
+    /// track showing is scrolled into view)
+    subs_menu: bool,
+    subs_anchor: Rect,
+    subs_rect: Rect,
+    subs_fresh: bool,
     /// Open submenu of the main menu (and its row), and the row hovered (since when)
     menu_sub: Option<(&'static str, Rect)>,
     menu_hover: Option<(&'static str, std::time::Instant)>,
@@ -1359,6 +1366,10 @@ impl FluentMediaPlayer {
             menu_sub: None,
             speed_menu: false,
             speed_anchor: Rect::NOTHING,
+            subs_menu: false,
+            subs_anchor: Rect::NOTHING,
+            subs_rect: Rect::NOTHING,
+            subs_fresh: false,
             menu_hover: None,
             menu_aim: None,
             menu_anchor: Rect::NOTHING,
@@ -2941,8 +2952,13 @@ impl FluentMediaPlayer {
         (self.repeat && self.playlist.is_none()) || has_ext(&self.current_file, &["gif", "webp"])
     }
 
-    fn cycle_captions(&mut self) {
-        self.link.command("cycle", &["sub"]);
+    /// The subtitles button: opens / closes the list of subtitle tracks
+    pub(crate) fn toggle_subs_menu(&mut self) {
+        self.subs_menu = !self.subs_menu;
+        self.subs_fresh = self.subs_menu;
+        if self.subs_menu {
+            self.speed_menu = false;
+        }
     }
 
     fn set_speed(&mut self, speed: f64) {
@@ -4054,7 +4070,7 @@ impl FluentMediaPlayer {
         }
         let near_edge = inp.pointer
             .is_some_and(|p| p.y < TOP_H || p.y > screen.bottom() - BOTTOM_H || self.adjust_ui.contains(p));
-        let menu_open = self.main_menu || self.show_keys || self.speed_menu;
+        let menu_open = self.main_menu || self.show_keys || self.speed_menu || self.subs_menu;
         // (the playlist panel keeps the bar up too, so its lit Playlist button shows
         // where the panel came from and how to close it)
         let list_open = self.adjust_ui.playlist_open && self.playlist.is_some();
@@ -4093,7 +4109,7 @@ impl FluentMediaPlayer {
             // bottom: it comes up when the pointer is within 20 px above it)
             let bottom_h = if self.is_picture() { PIC_BOTTOM_H } else { BOTTOM_H };
             let over_bottom = inp.pointer.is_some_and(|p| p.y > screen.bottom() - bottom_h);
-            let speed_menu = self.speed_menu;
+            let speed_menu = self.speed_menu || self.subs_menu;
             // (setting up a clip: its ends are on the seek bar, so it stays)
             // (and while its seek bar is being dragged: the pointer can wander up
             // off the bar, and the bar must be there to see the drag end)
@@ -4193,7 +4209,7 @@ impl FluentMediaPlayer {
         // Mouse wheel anywhere in the window = volume, 5 % per notch
         // (egui reports one wheel notch as 50 points). Not over the Picture & sound
         // panels (the wheel adjusts the setting there) or the shortcuts list.
-        let over_panels = inp.pointer.is_some_and(|p| self.adjust_ui.contains(p));
+        let over_panels = inp.pointer.is_some_and(|p| self.adjust_ui.contains(p) || self.subs_rect.contains(p));
         if picture {
             // A picture: the wheel zooms it, toward the pointer (10 % a notch)
             if !over_panels && !self.show_keys && inp.scroll_y != 0.0 {
@@ -4226,6 +4242,8 @@ impl FluentMediaPlayer {
                 self.show_keys = false;
             } else if self.speed_menu {
                 self.speed_menu = false;
+            } else if self.subs_menu {
+                self.subs_menu = false;
             } else if self.main_menu {
                 self.main_menu = false;
             } else if self.adjust_ui.playlist_open {
@@ -4357,6 +4375,7 @@ impl FluentMediaPlayer {
         if self.is_picture() {
             // A picture: its tools in a pill, and arrows at the window's sides
             self.speed_menu = false;
+            self.subs_menu = false;
             if t > 0.0 {
                 draw_picture_bar(self, ctx, t);
             }
@@ -4366,7 +4385,10 @@ impl FluentMediaPlayer {
             draw_speed_menu(self, ctx);
         } else {
             self.speed_menu = false;
+            self.subs_menu = false;
         }
+        // (also on the frames it was closed on: forgets where it was)
+        draw_subs_menu(self, ctx);
         glass::set_style(self.glass);
 
         // Right-click on the video, or on the title / control bars over it: the
@@ -4389,6 +4411,7 @@ impl FluentMediaPlayer {
                 self.menu_at = Some(p);
                 self.menu_sub = None;
                 self.speed_menu = false;
+                self.subs_menu = false;
             }
         }
 
@@ -4400,6 +4423,7 @@ impl FluentMediaPlayer {
         if on_video {
             self.main_menu = false;
             self.speed_menu = false;
+            self.subs_menu = false;
             self.adjust_ui.open = false;
             self.adjust_ui.eq_open = false;
             self.adjust_ui.online_open = false;

@@ -52,6 +52,10 @@ pub struct Snapshot {
     pub media_title: String,
     /// Chapters (start time in seconds, title), empty if the file has none
     pub chapters: Arc<Vec<(f64, String)>>,
+    /// The file's subtitle tracks (mpv's track id, the name shown in the
+    /// subtitles menu), and the one showing (0: none)
+    pub subs: Arc<Vec<(i64, String)>>,
+    pub sid: i64,
     /// Video / audio details, only filled while the info overlay is open
     pub info: Arc<Vec<InfoRow>>,
     /// The last link's details from yt-dlp (or why it failed), once known
@@ -250,6 +254,8 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Arc<Snaps
     // Chapters are re-read only when the file or the chapter count changes
     let mut chapter_key: (String, i64) = (String::new(), -1);
     let mut chapters: Arc<Vec<(f64, String)>> = Arc::new(Vec::new());
+    let mut subs_key: (String, i64) = (String::new(), -1);
+    let mut subs: Arc<Vec<(i64, String)>> = Arc::new(Vec::new());
     // Just after a file is opened, the snapshot is refreshed more often, so its
     // length, chapters and picture size reach the UI without waiting a full tick
     let mut quick_until: Option<Instant> = None;
@@ -318,6 +324,7 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Arc<Snaps
                         // "done", and its single thread), and its chapters
                         fallback_check = (String::new(), Instant::now(), false);
                         chapter_key = (String::new(), -1);
+                        subs_key = (String::new(), -1);
                         // Forget yt-dlp's answer about the last link: opening the same
                         // link again (or the retry after updating yt-dlp) must read the
                         // new answer, not keep the old one. (A video that played before
@@ -406,6 +413,8 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Arc<Snaps
                 .or_else(|| m.get_property::<f64>("estimated-vf-fps").ok())
                 .unwrap_or(0.0),
             chapters: chapters.clone(),
+            subs: subs.clone(),
+            sid: m.get_property::<i64>("current-tracks/sub/id").unwrap_or(0),
             info: Arc::default(),
             path: String::new(),
             idle: m.get_property::<bool>("idle-active").unwrap_or(false),
@@ -466,6 +475,32 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Arc<Snaps
             chapters = Arc::new(list);
             s.chapters = chapters.clone();
             chapter_key = key;
+        }
+        // The subtitle tracks: read again when the file or its number of tracks
+        // changes (a link's subtitles can arrive after it opened)
+        let sk = (path.clone(), m.get_property::<i64>("track-list/count").unwrap_or(0));
+        if sk != subs_key {
+            let mut list = Vec::new();
+            for i in 0..sk.1 {
+                let get = |k: &str| m.get_property::<String>(&format!("track-list/{i}/{k}")).unwrap_or_default();
+                if get("type") != "sub" {
+                    continue;
+                }
+                let Ok(id) = m.get_property::<i64>(&format!("track-list/{i}/id")) else { continue };
+                let flag = |k: &str| m.get_property::<bool>(&format!("track-list/{i}/{k}")).unwrap_or(false);
+                let label = sub_label(list.len() + 1, &get("lang"), &get("title"), flag("forced"), flag("external"));
+                list.push((id, label));
+            }
+            // (two tracks with the same name: "English", "English (2)")
+            for i in 1..list.len() {
+                let same = list[..i].iter().filter(|(_, l)| *l == list[i].1).count();
+                if same > 0 {
+                    list[i].1 = format!("{} ({})", list[i].1, same + 1);
+                }
+            }
+            subs = Arc::new(list);
+            s.subs = subs.clone();
+            subs_key = sk;
         }
         // Hardware decoding was asked for, but this file's format can't be decoded
         // by the GPU (AV1 on older cards, say): mpv quietly decodes it in software,
@@ -752,6 +787,91 @@ fn short_num(v: f64) -> String {
 }
 
 /// The first plausible year (1000-2999) written in a date tag
+/// A subtitle track's name in the subtitles menu: its language ("German", from
+/// "ger" / "de"), with the track's own name where it adds something ("English
+/// (SDH)", "Spanish (Latin America)"); a separate subtitle file by its file name;
+/// "Track 3" when the file says nothing about it
+fn sub_label(n: usize, lang: &str, title: &str, forced: bool, external: bool) -> String {
+    let title = title.trim();
+    let has = |a: &str, b: &str| a.to_lowercase().contains(&b.to_lowercase());
+    let mut s = match (language_name(lang), title.is_empty()) {
+        (_, false) if external => title.to_owned(),
+        (Some(l), true) => l,
+        (None, true) => format!("Track {n}"),
+        (None, false) => title.to_owned(),
+        // ("English [SDH]" for an English track; "Brazilian Portuguese" for "pt-BR")
+        (Some(l), false) if has(title, l.split(" (").next().unwrap_or(&l)) => title.to_owned(),
+        (Some(l), false) if title.contains(['(', '[']) => format!("{l} \u{b7} {title}"),
+        (Some(l), false) => format!("{l} ({title})"),
+    };
+    if forced && !has(&s, "forced") {
+        s.push_str(" (Forced)");
+    }
+    // (a long file name: cut short, the menu stays a sensible width)
+    if s.chars().count() > 46 {
+        s = s.chars().take(45).chain(['\u{2026}']).collect();
+    }
+    s
+}
+
+/// A language's English name from its code: "en", "eng", "pt-BR", "zh-Hans",
+/// "es-419". None for no code or "undetermined"; an unknown code as it is.
+fn language_name(code: &str) -> Option<String> {
+    const NAMES: &[(&str, &[&str])] = &[
+        ("English", &["en", "eng"]), ("Arabic", &["ar", "ara"]), ("Bulgarian", &["bg", "bul"]),
+        ("Catalan", &["ca", "cat"]), ("Chinese", &["zh", "chi", "zho", "cmn"]), ("Cantonese", &["yue"]),
+        ("Croatian", &["hr", "hrv", "scr"]), ("Czech", &["cs", "cze", "ces"]), ("Danish", &["da", "dan"]),
+        ("Dutch", &["nl", "dut", "nld"]), ("Estonian", &["et", "est"]), ("Finnish", &["fi", "fin"]),
+        ("French", &["fr", "fre", "fra"]), ("German", &["de", "ger", "deu"]), ("Greek", &["el", "gre", "ell"]),
+        ("Hebrew", &["he", "iw", "heb"]), ("Hindi", &["hi", "hin"]), ("Hungarian", &["hu", "hun"]),
+        ("Icelandic", &["is", "ice", "isl"]), ("Indonesian", &["id", "in", "ind"]), ("Italian", &["it", "ita"]),
+        ("Japanese", &["ja", "jpn"]), ("Korean", &["ko", "kor"]), ("Latvian", &["lv", "lav"]),
+        ("Lithuanian", &["lt", "lit"]), ("Malay", &["ms", "may", "msa"]), ("Norwegian", &["no", "nor"]),
+        ("Norwegian Bokm\u{e5}l", &["nb", "nob"]), ("Norwegian Nynorsk", &["nn", "nno"]),
+        ("Persian", &["fa", "per", "fas"]), ("Polish", &["pl", "pol"]), ("Portuguese", &["pt", "por"]),
+        ("Romanian", &["ro", "rum", "ron"]), ("Russian", &["ru", "rus"]), ("Serbian", &["sr", "srp", "scc"]),
+        ("Slovak", &["sk", "slo", "slk"]), ("Slovenian", &["sl", "slv"]), ("Spanish", &["es", "spa"]),
+        ("Swedish", &["sv", "swe"]), ("Tamil", &["ta", "tam"]), ("Telugu", &["te", "tel"]), ("Thai", &["th", "tha"]),
+        ("Turkish", &["tr", "tur"]), ("Ukrainian", &["uk", "ukr"]), ("Vietnamese", &["vi", "vie"]),
+        ("Filipino", &["fil"]), ("Tagalog", &["tl", "tgl"]), ("Bengali", &["bn", "ben"]), ("Urdu", &["ur", "urd"]),
+        ("Malayalam", &["ml", "mal"]), ("Kannada", &["kn", "kan"]), ("Marathi", &["mr", "mar"]),
+        ("Gujarati", &["gu", "guj"]), ("Punjabi", &["pa", "pan"]), ("Basque", &["eu", "baq", "eus"]),
+        ("Galician", &["gl", "glg"]), ("Welsh", &["cy", "wel", "cym"]), ("Irish", &["ga", "gle"]),
+        ("Albanian", &["sq", "alb", "sqi"]), ("Macedonian", &["mk", "mac", "mkd"]), ("Bosnian", &["bs", "bos"]),
+        ("Georgian", &["ka", "geo", "kat"]), ("Armenian", &["hy", "arm", "hye"]), ("Kazakh", &["kk", "kaz"]),
+        ("Swahili", &["sw", "swa"]), ("Afrikaans", &["af", "afr"]), ("Latin", &["la", "lat"]),
+        ("Mongolian", &["mn", "mon"]), ("Khmer", &["km", "khm"]), ("Lao", &["lo", "lao"]),
+        ("Burmese", &["my", "bur", "mya"]), ("Nepali", &["ne", "nep"]), ("Sinhala", &["si", "sin"]),
+        ("Azerbaijani", &["az", "aze"]), ("Uzbek", &["uz", "uzb"]), ("Belarusian", &["be", "bel"]),
+        ("Esperanto", &["eo", "epo"]), ("Faroese", &["fo", "fao"]), ("Luxembourgish", &["lb", "ltz"]),
+        ("Maltese", &["mt", "mlt"]), ("Amharic", &["am", "amh"]), ("Somali", &["so", "som"]),
+        ("Yoruba", &["yo", "yor"]), ("Zulu", &["zu", "zul"]), ("Hausa", &["ha", "hau"]), ("Javanese", &["jv", "jav"]),
+        ("Kurdish", &["ku", "kur"]), ("Pashto", &["ps", "pus"]), ("Tatar", &["tt", "tat"]), ("Maori", &["mi", "mao", "mri"]),
+        ("Hawaiian", &["haw"]), ("Samoan", &["sm", "smo"]), ("Quechua", &["qu", "que"]), ("Northern Sami", &["se", "sme"]),
+    ];
+    const REGIONS: &[(&str, &str)] = &[
+        ("br", "Brazil"), ("pt", "Portugal"), ("419", "Latin America"), ("mx", "Mexico"), ("es", "Spain"),
+        ("us", "US"), ("gb", "UK"), ("ca", "Canada"), ("au", "Australia"), ("fr", "France"), ("be", "Belgium"),
+        ("ch", "Switzerland"), ("at", "Austria"), ("cn", "China"), ("tw", "Taiwan"), ("hk", "Hong Kong"),
+        ("sg", "Singapore"), ("hans", "Simplified"), ("hant", "Traditional"),
+    ];
+    let mut parts = code.trim().split(['-', '_']).filter(|p| !p.is_empty());
+    let base = parts.next()?.to_ascii_lowercase();
+    if matches!(base.as_str(), "und" | "mis" | "mul" | "zxx" | "unknown") {
+        return None;
+    }
+    let mut name = NAMES.iter().find(|(_, codes)| codes.contains(&base.as_str())).map_or_else(|| code.trim().to_owned(), |(n, _)| (*n).to_owned());
+    if name != code.trim() {
+        let rest: Vec<String> = parts
+            .map(|p| REGIONS.iter().find(|(c, _)| c.eq_ignore_ascii_case(p)).map_or_else(|| p.to_owned(), |(_, r)| (*r).to_owned()))
+            .collect();
+        if !rest.is_empty() {
+            name = format!("{name} ({})", rest.join(", "));
+        }
+    }
+    Some(name)
+}
+
 fn year_in(date: &str) -> Option<String> {
     let b = date.as_bytes();
     (0..b.len().saturating_sub(3)).find_map(|i| {

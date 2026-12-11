@@ -1303,7 +1303,9 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
 
             if let Some(cx) = lay.captions {
                 let c = pos2(cx, row_y);
-                if hit(ui, c, "captions", "Cycle subtitles", t).activated() { app.cycle_captions(); }
+                let r = hit(ui, c, "captions", "Subtitles", t);
+                app.subs_anchor = r.rect;
+                if r.activated() { app.toggle_subs_menu(); }
                 icon_captions(&p, c, white);
             }
 
@@ -1330,6 +1332,7 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
             app.speed_anchor = more.rect;
             if more.activated() {
                 app.speed_menu = !app.speed_menu;
+                app.subs_menu = false;
             }
         });
 }
