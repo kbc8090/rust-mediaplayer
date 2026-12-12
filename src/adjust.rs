@@ -2318,6 +2318,11 @@ pub fn draw_playlist(
             // (a slimmer scroll bar than egui's: 6 px instead of 10 when hovered)
             ui.spacing_mut().scroll.bar_width = 6.0;
             ui.spacing_mut().scroll.bar_inner_margin = 2.0;
+            // (always showing, as it does while the list is hovered: where you
+            // are in a long list shows at a glance)
+            let sc = &mut ui.spacing_mut().scroll;
+            sc.dormant_handle_opacity = sc.active_handle_opacity;
+            sc.dormant_background_opacity = sc.active_background_opacity;
             egui::ScrollArea::vertical().id_salt("playlist_rows").max_height(list.height()).auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 // (short of the right edge, room for the scroll bar, only when it
