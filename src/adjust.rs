@@ -449,6 +449,8 @@ pub struct AdjustUi {
     pub summary_rect: Rect,
     /// Scroll the playlist to the playing entry (set when it opens)
     pub playlist_scroll: bool,
+    /// The entry the open playlist last kept in view (it follows the playing one)
+    pub playlist_followed: Option<usize>,
 }
 
 impl AdjustUi {
@@ -475,6 +477,7 @@ impl AdjustUi {
             playlist_tab: Rect::NOTHING,
             summary_rect: Rect::NOTHING,
             playlist_scroll: false,
+            playlist_followed: None,
         }
     }
 
@@ -2304,6 +2307,13 @@ pub fn draw_playlist(
         // The entries (scrolling when they don't fit)
         let list = Rect::from_min_size(pos2(rect.left() + EDGE, rect.top() + HEAD_H + 3.0), vec2(w - 2.0 * EDGE, list_h - 6.0));
         let scroll_to_current = std::mem::take(&mut ui_state.playlist_scroll);
+        // Another entry started while the list is open: it follows, just far
+        // enough that the playing one shows with an entry either side (the list
+        // moves on one row at a time, and one clicked in view stays put); one
+        // out of view (shuffle), unless it's the one after or before: centred
+        let followed = ui_state.playlist_followed.replace(current);
+        let follow = !scroll_to_current && followed.is_some_and(|f| f != current);
+        let next_door = followed.is_some_and(|f| f.abs_diff(current) == 1);
         ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
             // (a slimmer scroll bar than egui's: 6 px instead of 10 when hovered)
             ui.spacing_mut().scroll.bar_width = 6.0;
@@ -2367,8 +2377,11 @@ pub fn draw_playlist(
                             action = PlaylistAction::PlayFrom(i, ((pos.x - hl.left()) / hl.width()).clamp(0.0, 0.99));
                         }
                     }
-                    if cur && scroll_to_current {
+                    let in_view = next_door || ui.clip_rect().intersects(r);
+                    if cur && (scroll_to_current || (follow && !in_view)) {
                         ui.scroll_to_rect(r, Some(egui::Align::Center));
+                    } else if cur && follow {
+                        ui.scroll_to_rect(r.expand2(vec2(0.0, ITEM_H)), None);
                     }
                 }
             });
