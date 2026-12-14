@@ -2296,6 +2296,10 @@ impl FluentMediaPlayer {
         }
         let ppp = self.egui_ctx.pixels_per_point();
         let mid = self.egui_ctx.viewport_rect().center();
+        // (the pointer beside the picture, on the grey: about the nearest spot
+        // on the picture's edge, so the picture grows from there instead of
+        // sliding off across the window)
+        let at = at.map(|p| self.picture_rect().map_or(p, |r| p.clamp(r.min, r.max)));
         let about = at.map_or((0.0, 0.0), |p| (((p.x - mid.x) * ppp) as f64, ((p.y - mid.y) * ppp) as f64));
         self.pic_glide = Some(ZoomGlide {
             from_zoom: self.pic_zoom,
