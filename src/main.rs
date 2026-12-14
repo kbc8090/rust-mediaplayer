@@ -1831,6 +1831,18 @@ impl FluentMediaPlayer {
     /// once they stop coming (Explorer's "Open" on several selected files starts
     /// the player once per file, a moment apart).
     fn open_arriving(&mut self, path: String) {
+        // A folder (Send to): what's in it, as when it's dropped on the window;
+        // not collected with files arriving around it
+        if Path::new(&path).is_dir() {
+            self.arriving.clear();
+            self.arriving_last = None;
+            if self.render_ctx_initialized {
+                self.open_first_arrival(path);
+            } else {
+                self.startup_file = Some(path);
+            }
+            return;
+        }
         if !Path::new(&path).is_file() && !is_url(&path) {
             return; // ("": just come to the front)
         }
@@ -1863,6 +1875,12 @@ impl FluentMediaPlayer {
     /// Explorer's order: rather than this file playing for a moment and then
     /// the playlist starting over from its first.
     fn open_first_arrival(&mut self, path: String) {
+        if Path::new(&path).is_dir() {
+            self.explorer_plan = None;
+            self.plan_unchecked = false;
+            self.open_folder(Path::new(&path));
+            return;
+        }
         if !is_url(&path) {
             if let Some(selection) = taskbar::explorer_selection_with(vec![path.clone()]) {
                 let media: Vec<String> = selection.into_iter().filter(|s| is_media_file(s)).collect();
@@ -5078,7 +5096,8 @@ fn main() -> eframe::Result<()> {
     let arg_files: Vec<String> = std::env::args_os()
         .skip(1)
         .map(PathBuf::from)
-        .filter(|p| p.is_file() || is_url(&p.to_string_lossy()))
+        // (a folder too: Send to on one plays what's in it, as dropping it does)
+        .filter(|p| p.is_file() || p.is_dir() || is_url(&p.to_string_lossy()))
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
     // (unless multiple windows are allowed in the menu)
