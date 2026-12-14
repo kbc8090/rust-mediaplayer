@@ -1645,8 +1645,8 @@ impl FluentMediaPlayer {
     }
 
     /// The playlist panel's rows: what the playlist itself says (or the file
-    /// names) at once, then the songs' own title tags and lengths, read on
-    /// another thread
+    /// names) at once, then the songs' own title tags and lengths, and the
+    /// videos' lengths, read on another thread
     fn start_playlist_rows(&mut self, entries: &[files::PlaylistEntry]) {
         use std::sync::atomic::Ordering;
         self.playlist_rows = entries
@@ -1664,15 +1664,28 @@ impl FluentMediaPlayer {
         let (live, found, ctx) = (self.playlist_gen.clone(), self.playlist_found.clone(), self.egui_ctx.clone());
         let paths: Vec<String> = entries.iter().map(|e| e.path.to_string_lossy().into_owned()).collect();
         let _ = std::thread::Builder::new().name("playlist".into()).spawn(move || {
+            // (made when the first video / file in an archive needs it)
+            let mut probe: Option<Option<libmpv2::Mpv>> = None;
             for (i, p) in paths.iter().enumerate() {
                 if live.load(Ordering::SeqCst) != gen {
                     return; // (another playlist was opened)
                 }
-                // (links, and files inside an archive: mpv reads them, not this)
-                if !on_disk(p) {
+                let kind = media_kind(p);
+                // (links: not looked into; pictures: no length)
+                if is_url(p) || kind == Some(MediaKind::Image) {
                     continue;
                 }
-                let visualizer::SongInfo { title, secs, .. } = visualizer::song_info(p);
+                // Songs on disk: Symphonia (quick, and the tags as the visualizer
+                // reads them); videos, and anything inside an archive: a quiet mpv
+                let (title, secs) = if on_disk(p) && kind == Some(MediaKind::Music) {
+                    let visualizer::SongInfo { title, secs, .. } = visualizer::song_info(p);
+                    (title, secs)
+                } else {
+                    match probe.get_or_insert_with(files::quiet_mpv) {
+                        Some(mpv) => files::media_length(mpv, p, kind == Some(MediaKind::Music)),
+                        None => continue,
+                    }
+                };
                 if title.is_some() || secs.is_some() {
                     if let Ok(mut f) = found.lock() {
                         f.push((gen, i, title, secs));

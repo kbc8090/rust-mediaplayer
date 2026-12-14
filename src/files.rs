@@ -578,34 +578,7 @@ fn archive_entries(archive: &str) -> Option<Vec<String>> {
     // again when one is played (names that aren't plain ASCII go through a
     // character conversion in mpv that's easier asked than copied). A separate
     // mpv that plays nothing: it starts in a few milliseconds and is gone again.
-    let mpv = libmpv2::Mpv::with_initializer(|init| {
-        for (k, v) in [
-            ("config", "no"),
-            ("terminal", "no"),
-            ("pause", "yes"),
-            ("vo", "null"),
-            ("ao", "null"),
-            ("vid", "no"),
-            ("aid", "no"),
-            ("sid", "no"),
-            ("ytdl", "no"),
-            ("load-scripts", "no"),
-            ("osc", "no"),
-            ("load-stats-overlay", "no"),
-            ("load-osd-console", "no"),
-            ("load-auto-profiles", "no"),
-            ("load-select", "no"),
-            ("load-positioning", "no"),
-            ("load-commands", "no"),
-            ("load-context-menu", "no"),
-            // (no nested archives or playlists inside it)
-            ("directory-filter-types", "video,audio,image"),
-        ] {
-            let _ = init.set_property(k, v);
-        }
-        Ok(())
-    })
-    .ok()?;
+    let mpv = quiet_mpv()?;
     mpv.command("loadfile", &[archive]).ok()?;
     // Opening an archive turns it into a list of what's in it, and that
     // "file" ends. (A big RAR on an old hard drive can take a few seconds.)
@@ -629,6 +602,96 @@ fn archive_entries(archive: &str) -> Option<Vec<String>> {
             .filter(|f| is_archive_entry(f))
             .collect(),
     )
+}
+
+/// A separate mpv that shows and plays nothing, for looking into files (an
+/// archive's list, a playlist entry's length)
+pub(crate) fn quiet_mpv() -> Option<libmpv2::Mpv> {
+    libmpv2::Mpv::with_initializer(|init| {
+        for (k, v) in [
+            ("config", "no"),
+            ("terminal", "no"),
+            ("pause", "yes"),
+            ("vo", "null"),
+            ("ao", "null"),
+            ("vid", "no"),
+            ("aid", "no"),
+            ("sid", "no"),
+            ("ytdl", "no"),
+            ("load-scripts", "no"),
+            ("osc", "no"),
+            ("load-stats-overlay", "no"),
+            ("load-osd-console", "no"),
+            ("load-auto-profiles", "no"),
+            ("load-select", "no"),
+            ("load-positioning", "no"),
+            ("load-commands", "no"),
+            ("load-context-menu", "no"),
+            // (no nested archives or playlists inside it)
+            ("directory-filter-types", "video,audio,image"),
+            // (stays open between files)
+            ("idle", "yes"),
+            // (not looking beside the file for subtitles, sound or covers)
+            ("sub-auto", "no"),
+            ("audio-file-auto", "no"),
+            ("cover-art-auto", "no"),
+        ] {
+            let _ = init.set_property(k, v);
+        }
+        Ok(())
+    })
+    .ok()
+}
+
+/// A file's length (and, with `title`, its title tag), as `mpv` (a quiet one)
+/// finds them when it opens the file: for the playlist panel's videos, and
+/// anything inside an archive (Symphonia reads songs on disk). Gives up after
+/// 3 s: a compressed video in a zip with its index at the end means unpacking
+/// all of it.
+pub(crate) fn media_length(mpv: &libmpv2::Mpv, path: &str, title: bool) -> (Option<String>, Option<f64>) {
+    use libmpv2::events::Event;
+    // (with no picture or sound chosen, mpv ends the file before it counts as
+    // opened: none of its length)
+    let _ = mpv.set_property("vid", "auto");
+    let _ = mpv.set_property("aid", "auto");
+    if mpv.command("loadfile", &[path]).is_err() {
+        return (None, None);
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut found = (None, None);
+    loop {
+        let left = until.saturating_duration_since(std::time::Instant::now()).as_secs_f64();
+        if left <= 0.0 {
+            break;
+        }
+        match mpv.wait_event(left.min(0.5)) {
+            Some(Ok(Event::FileLoaded)) => {
+                let secs = mpv.get_property::<f64>("duration").ok().filter(|s| s.is_finite() && *s > 0.0);
+                let name = title
+                    .then(|| mpv.get_property::<String>("metadata/by-key/title").ok())
+                    .flatten()
+                    .map(|t| t.trim().to_owned())
+                    .filter(|t| !t.is_empty());
+                found = (name, secs);
+                break;
+            }
+            // (it didn't open)
+            Some(Ok(Event::EndFile(_))) => return (None, None),
+            Some(Err(_)) | Some(Ok(Event::Shutdown)) => return (None, None),
+            _ => {}
+        }
+    }
+    // Stopped, and its "ended" waited for: it mustn't be taken for the next
+    // file's
+    let _ = mpv.command("stop", &[]);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < until {
+        match mpv.wait_event(0.25) {
+            Some(Ok(Event::EndFile(_))) | Some(Ok(Event::Shutdown)) | Some(Err(_)) => break,
+            _ => {}
+        }
+    }
+    found
 }
 
 /// What there is to play in an archive (reads it: run it on another thread)
