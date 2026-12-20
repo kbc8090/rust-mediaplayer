@@ -16,7 +16,11 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   a failed build, check it then (`gh run list`, `gh run view --log-failed`). He has no Rust toolchain and little disk space, so
   he never builds locally.
 - **Check before pushing:** `cargo check` (it runs on Linux too: the Windows
-  calls are declared by hand, so the whole crate checks).
+  calls are declared by hand, so the whole crate checks). `cargo check --target
+  x86_64-pc-windows-msvc` also works here (after `rustup target add`), for the
+  crates only the Windows build uses.
+- **Library updates:** Kyle asks every few weeks ("check the libraries"):
+  follow `.claude/skills/library-updates`.
 - **Mockups first** for anything visual (icons, layout, colours): show
   options and let him pick before building.
 - **He tests on:** Windows 10, AMD Radeon RX 570 (OpenGL driver quirks, see
