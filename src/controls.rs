@@ -1039,7 +1039,18 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
                     app.seek_to(to_secs(f));
                 }
             }
-            let frac = if live { 1.0 } else { app.drag_frac.unwrap_or(if duration > 0.0 { to_frac(app.time_pos) } else { 0.0 }) };
+            // (while the next file opens, the last one's place: see shown_time)
+            // (its length, not mpv's of the moment, which is nothing then)
+            let (shown_t, shown_d) = app.shown_time();
+            let shown_frac = if app.time_kept.is_some() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                (shown_t / shown_d).clamp(0.0, 1.0) as f32
+            } else if duration > 0.0 {
+                to_frac(app.time_pos)
+            } else {
+                0.0
+            };
+            let frac = if live { 1.0 } else { app.drag_frac.unwrap_or(shown_frac) };
             let hot = !live && (seek.hovered() || dragging || end_drag.is_some());
 
             let track_h = if hot { 4.0 } else { 3.0 };
@@ -1177,7 +1188,7 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
             let right = screen.right();
 
             // (a live stream: how long it's been playing, then a red dot and "Live")
-            let time_text = if live { fmt_time(app.time_pos) } else { format!("{} / {}", fmt_time(app.time_pos), fmt_time(app.duration)) };
+            let time_text = if live { fmt_time(app.time_pos) } else { format!("{} / {}", fmt_time(shown_t), fmt_time(shown_d)) };
             let time_font = FontId::new(14.5, FontFamily::Name("semibold".into()));
             let clock_w = p.layout_no_wrap(time_text.clone(), time_font.clone(), white).size().x;
             const LIVE_GAP: f32 = 12.0;

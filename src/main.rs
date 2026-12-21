@@ -728,6 +728,11 @@ struct FluentMediaPlayer {
     /// After a user action, keep our own values for a moment instead of the
     /// (slightly older) snapshot, so buttons and the seek bar don't flicker back
     hold_until: std::time::Instant,
+    /// Going from one video or song to the next: the time and length the bar
+    /// still shows (and since when) until mpv knows the new one's length, so
+    /// it changes once, to "0:00 / its length" (mpv drops the old length at
+    /// once, and the new one comes a moment later: it went old, 0:00, new)
+    pub(crate) time_kept: Option<(f64, f64, std::time::Instant)>,
     /// A seek mpv may not have finished yet (where to, when asked): until mpv
     /// reports a position there, the bar stays at the new place rather than
     /// jumping back to the old one in between (a file on a slow or sleeping
@@ -1250,6 +1255,7 @@ impl FluentMediaPlayer {
             mpv: mpv.clone(),
             link,
             hold_until: std::time::Instant::now(),
+            time_kept: None,
             seek_target: None,
             eof: false,
             mpv_info: Arc::default(),
@@ -1814,6 +1820,9 @@ impl FluentMediaPlayer {
         }
         self.link.set("pause", "no");
         self.is_playing = true;
+        let bar_showed_time = self.has_file && !from_picture && self.duration > 0.0 && !self.live;
+        self.time_kept = (bar_showed_time && !picture && !is_url(path))
+            .then(|| (self.time_pos, self.duration, std::time::Instant::now()));
         self.time_pos = 0.0;
         self.seek_target = None;
         self.song_kbps_live = None;
@@ -2143,6 +2152,12 @@ impl FluentMediaPlayer {
 
     // ── Pictures ──────────────────────────────────────────────────────────────
     /// A picture is showing (picture mode: zoom tools in place of the controls)
+    /// The time and length the bottom bar shows: as they are, or the last
+    /// file's while the next one opens (see time_kept)
+    pub(crate) fn shown_time(&self) -> (f64, f64) {
+        self.time_kept.map_or((self.time_pos, self.duration), |(t, d, _)| (t, d))
+    }
+
     pub(crate) fn is_picture(&self) -> bool {
         self.has_file && media_kind(&self.current_file) == Some(MediaKind::Image)
     }
@@ -3637,6 +3652,9 @@ impl FluentMediaPlayer {
             // video counts too); larger videos play without it. (Sizes still
             // from the previous file, just after switching, don't count.)
             let same_file = snap.path == self.current_file;
+            if self.time_kept.is_some_and(|(.., since)| (same_file && snap.duration > 0.0) || since.elapsed().as_secs_f64() > 1.0) {
+                self.time_kept = None;
+            }
             // (a picture's size comes only with mpv's word that it's showing, see
             // update: these readings can still have the previous picture's size
             // for a moment after the file changed, the new name already; only if
