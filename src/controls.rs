@@ -330,6 +330,13 @@ pub(crate) fn mute_morph(ctx: &egui::Context, muted: bool) -> f32 {
     morph(ctx, "mute_morph", muted)
 }
 
+/// The volume button's X: muted, or the volume at nothing. Both slide the same
+/// way (dragging the slider to the far left too, not only the mute button), each
+/// from wherever it is: the icon follows the one further along.
+pub(crate) fn silent_morph(ctx: &egui::Context, muted: bool, volume: f64) -> f32 {
+    mute_morph(ctx, muted).max(morph(ctx, "zero_morph", volume <= 0.0))
+}
+
 /// Jump straight to muted / not (no slide): the slider dragged while muted
 fn mute_morph_set(ctx: &egui::Context, muted: bool) {
     let v = if muted { 1.0_f32 } else { 0.0 };
@@ -419,8 +426,9 @@ pub(crate) fn icon_volume(p: &egui::Painter, c: Pos2, col: Color32, level: f64, 
     // (the speaker solid, like play / pause; the waves stay lines)
     kfill_star(p, c, &[(-6.5, -3.2), (-3.0, -3.2), (1.8, -7.5), (1.8, 7.5), (-3.0, 3.2), (-6.5, 3.2)], 1.2, (-2.0, 0.0), col);
     // Muted (or at nothing): an X. Muting, the waves turn a quarter round as they
-    // fade, and the X turns in where they were (`mute`: 0 … 1 of the way)
-    let k = if level <= 0.0 { 1.0 } else { mute.clamp(0.0, 1.0) };
+    // fade, and the X turns in where they were (`mute`: 0 … 1 of the way, see
+    // silent_morph)
+    let k = mute.clamp(0.0, 1.0);
     let (cx, turn) = (7.75_f32, std::f32::consts::FRAC_PI_2);
     let turned = |pts: &[(f32, f32)], a: f32| -> Vec<(f32, f32)> {
         let (sn, cs) = a.sin_cos();
@@ -1216,7 +1224,7 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
                 let m = !app.muted;
                 app.set_mute(m);
             }
-            let mute = mute_morph(ctx, app.muted);
+            let mute = silent_morph(ctx, app.muted, app.volume);
             icon_volume(&p, c, white, app.volume, mute);
 
             if let Some(space) = lay.vol_x {
@@ -1461,7 +1469,8 @@ pub(crate) fn draw_volume_osd(ctx: &egui::Context, volume: f64, muted: bool, acc
     let mute = mute_morph(ctx, muted);
     let ease = |x: f32| if x < 0.5 { 4.0 * x * x * x } else { 1.0 - (-2.0 * x + 2.0).powi(3) / 2.0 };
     let frac = (volume / VOL_MAX) as f32 * (1.0 - ease(mute));
-    draw_osd(ctx, &|p, c, col| icon_volume(p, c, col, volume, mute), &label, frac, accent, alpha);
+    let icon = silent_morph(ctx, muted, volume);
+    draw_osd(ctx, &|p, c, col| icon_volume(p, c, col, volume, icon), &label, frac, accent, alpha);
 }
 
 /// "⏩ +5 sec | 1:02 / 3:21" after the arrow keys: the amount, a divider, where
