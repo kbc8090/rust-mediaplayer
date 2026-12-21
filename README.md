@@ -53,7 +53,8 @@ No clutter, no history, no telemetry.
 - **YouTube's "most replayed" graph** rises above the seek bar while you hover it
 - **Picture & Sound** (`E`): brightness, contrast, colour temperature, sharpening, denoising,
   debanding, deinterlacing, smooth motion and high-quality upscaling
-- Frame-by-frame stepping (`D` / `F`), rotating, mirroring, playback speed and subtitles
+- Frame-by-frame stepping (`D` / `F`), rotating, mirroring and playback speed
+- **Subtitles button**: a list of the file's subtitle tracks, named by language, with Off
 - Hardware decoding when you want it (`H`). It's off by default: software decoding starts files
   faster and avoids some graphics drivers' glitches
 - Skipping with `←` / `→` shows how far you jumped, where you are and how long the video is
@@ -90,6 +91,8 @@ No clutter, no history, no telemetry.
 - Step through the folder with `←` / `→` or the arrows at the window's sides
 - Small pictures open at their own size instead of being blown up; double-click a picture to
   switch between fitting the window and its own size
+- The picture's size and file size under its name in the top bar (`4096 × 2519 · 667 KB`)
+- **Animated GIFs and WebPs** loop, with play / pause in the toolbar
 - Phone photos open whole and the right way up, iPhone HEIC photos included, and turn and
   mirror like any other picture
 - **Set as wallpaper** works with any picture the player opens (HEIC, JPEG XL, WebP, AVIF, HDR
@@ -104,10 +107,11 @@ No clutter, no history, no telemetry.
 
 - Select several files in Explorer and press **Open**, or drag them in: they play as a playlist,
   in Explorer's order
-- Drop a **folder** to play everything in it, or an **archive** (.zip, .rar, .7z) to play what's
+- Drop a **folder** (or use Explorer's **Send to** on it) to play everything in it, or an **archive** (.zip, .rar, .7z) to play what's
   inside. One with several kinds of files asks which to play.
 - `.m3u` playlists, shuffle, "replay when it ends", and a small **Up next** card
-- The playing song's row fills as it plays
+- Each entry shows its length, videos and files inside archives included, and the playing
+  row fills as it plays
 
 ## Drag and drop
 
@@ -122,9 +126,10 @@ before you let go, and greys out anything it can't play.
 
 ## Download
 
-Grab the latest build from the [**Releases**](https://github.com/kbc8090/rust-mediaplayer/releases)
-page (or the newest successful run under [Actions](https://github.com/kbc8090/rust-mediaplayer/actions)),
-unzip it anywhere and run `RustMediaPlayer.exe`.
+Grab the [**latest build**](https://github.com/kbc8090/rust-mediaplayer/releases/download/latest/RustMediaPlayer-windows.zip)
+(always the newest: updated with every change) or a numbered version from the
+[**Releases**](https://github.com/kbc8090/rust-mediaplayer/releases) page, unzip it anywhere and
+run `RustMediaPlayer.exe`.
 
 Everything it needs comes in the zip: libmpv, yt-dlp, Deno (which yt-dlp uses for YouTube)
 and a small FFmpeg for saving clips. Nothing is installed.
@@ -153,7 +158,7 @@ and a small FFmpeg for saving clips. Nothing is installed.
 - No recent-files list and no watch history: nothing about what you play is saved.
 - No telemetry, accounts or ads.
 - Settings are plain text files in `%APPDATA%\rust-mediaplayer` (including where the window
-  goes, remembered separately for videos, pictures and music). The one other file there is a
+  goes, remembered separately for videos, pictures and music, and your font if you picked one). The one other file there is a
   converted wallpaper (`wallpaper-1.jpg` or `-2.jpg`), kept because Windows reads it back.
   Delete the folder and the player starts fresh.
 - The only network access is what you ask for: opening an online link (through yt-dlp), and
