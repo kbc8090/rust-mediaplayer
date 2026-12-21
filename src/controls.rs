@@ -337,6 +337,13 @@ pub(crate) fn silent_morph(ctx: &egui::Context, muted: bool, volume: f64) -> f32
     mute_morph(ctx, muted).max(morph(ctx, "zero_morph", volume <= 0.0))
 }
 
+/// The volume button's big (outer) wave: 0 gone … 1 there (from 40 %), over
+/// 0.22 s like YouTube's: it pops in where it belongs, short and faint, and
+/// stretches up and down from its middle as it brightens (going down: back)
+pub(crate) fn big_wave_morph(ctx: &egui::Context, volume: f64) -> f32 {
+    morph(ctx, "big_wave_morph", volume >= 40.0)
+}
+
 /// Jump straight to muted / not (no slide): the slider dragged while muted
 fn mute_morph_set(ctx: &egui::Context, muted: bool) {
     let v = if muted { 1.0_f32 } else { 0.0 };
@@ -421,7 +428,8 @@ fn kfill_star(p: &egui::Painter, c: Pos2, pts: &[(f32, f32)], r: f32, centre: (f
     p.add(egui::Shape::mesh(m));
 }
 
-pub(crate) fn icon_volume(p: &egui::Painter, c: Pos2, col: Color32, level: f64, mute: f32) {
+/// `big`: how far the big wave is in (big_wave_morph); `mute`: silent_morph
+pub(crate) fn icon_volume(p: &egui::Painter, c: Pos2, col: Color32, big: f32, mute: f32) {
     let c = pos2(c.x - 3.0 * K, c.y);
     // (the speaker solid, like play / pause; the waves stay lines)
     kfill_star(p, c, &[(-6.5, -3.2), (-3.0, -3.2), (1.8, -7.5), (1.8, 7.5), (-3.0, 3.2), (-6.5, 3.2)], 1.2, (-2.0, 0.0), col);
@@ -435,15 +443,21 @@ pub(crate) fn icon_volume(p: &egui::Painter, c: Pos2, col: Color32, level: f64, 
         pts.iter().map(|&(x, y)| (cx + (x - cx) * cs - y * sn, (x - cx) * sn + y * cs)).collect()
     };
     if k < 1.0 {
-        let arc = |r: f32| -> Vec<(f32, f32)> {
+        // (`span`: how much of its length shows, from the middle out)
+        let arc = |r: f32, span: f32| -> Vec<(f32, f32)> {
             (-4..=4).map(|i| {
-                let a = (i as f32) * 11.0_f32.to_radians();
+                let a = (i as f32) * 11.0_f32.to_radians() * span;
                 (1.5 + r * a.cos(), r * a.sin())
             }).collect()
         };
         let wc = col.gamma_multiply(1.0 - k);
-        kline_round(p, c, &turned(&arc(5.0), -turn * k), wc);
-        if level >= 40.0 { kline_round(p, c, &turned(&arc(9.0), -turn * k), wc); }
+        kline_round(p, c, &turned(&arc(5.0, 1.0), -turn * k), wc);
+        let g = big.clamp(0.0, 1.0);
+        if g > 0.0 {
+            // (starts as long as the small wave, fading in over the first part)
+            let span = 5.0 / 9.0 + 4.0 / 9.0 * g;
+            kline_round(p, c, &turned(&arc(9.0, span), -turn * k), wc.gamma_multiply((g * 2.5).min(1.0)));
+        }
     }
     if k > 0.0 {
         let xc = col.gamma_multiply(k);
@@ -1225,7 +1239,7 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
                 app.set_mute(m);
             }
             let mute = silent_morph(ctx, app.muted, app.volume);
-            icon_volume(&p, c, white, app.volume, mute);
+            icon_volume(&p, c, white, big_wave_morph(ctx, app.volume), mute);
 
             if let Some(space) = lay.vol_x {
             // (its grab area stops where the volume button's starts)
@@ -1470,7 +1484,8 @@ pub(crate) fn draw_volume_osd(ctx: &egui::Context, volume: f64, muted: bool, acc
     let ease = |x: f32| if x < 0.5 { 4.0 * x * x * x } else { 1.0 - (-2.0 * x + 2.0).powi(3) / 2.0 };
     let frac = (volume / VOL_MAX) as f32 * (1.0 - ease(mute));
     let icon = silent_morph(ctx, muted, volume);
-    draw_osd(ctx, &|p, c, col| icon_volume(p, c, col, volume, icon), &label, frac, accent, alpha);
+    let big = big_wave_morph(ctx, volume);
+    draw_osd(ctx, &|p, c, col| icon_volume(p, c, col, big, icon), &label, frac, accent, alpha);
 }
 
 /// "⏩ +5 sec | 1:02 / 3:21" after the arrow keys: the amount, a divider, where
