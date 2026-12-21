@@ -39,6 +39,7 @@ No clutter, no history, no telemetry.
   set as wallpaper, and arrows to step through the folder.
 - **Looks like it belongs on Windows 11.** A frameless window with your Windows accent colour,
   frosted-glass menus, snapping to screen edges, and controls on the taskbar thumbnail.
+  Pick its font from seven built in, or any font on your PC.
 
 ---
 
@@ -170,7 +171,8 @@ library for it. The workflow shows how to make one.
 [mpv](https://mpv.io) · [yt-dlp](https://github.com/yt-dlp/yt-dlp) ·
 [FFmpeg](https://ffmpeg.org) · [egui](https://github.com/emilk/egui) ·
 [Symphonia](https://github.com/pdeljanov/Symphonia) · [Deno](https://deno.com) ·
-[Golos Text](https://github.com/googlefonts/golos-text-font)
+[Golos Text](https://github.com/googlefonts/golos-text-font) and other
+[Google Fonts](https://fonts.google.com) (see `assets/fonts`)
 
 ## License
 

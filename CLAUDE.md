@@ -94,6 +94,15 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   like it). Open, Kyle living with it first: no top fade for pictures, with
   the window buttons glowing too (mocked up; he leaned "leave it").
 - **No crash.log:** the panic message box only (the no-log-file rule).
+- **Font (Dec 2026, Kyle's pick "A" from a mockup):** main menu → Font: a list of
+  the 7 built-in fonts (Golos default; Bricolage Grotesque, Inter, Figtree,
+  Manrope, Instrument Sans, Schibsted Grotesk, cut to regular + semi-bold by
+  `assets/fonts/make-fonts.py`), then the PC's fonts (found only when the list
+  opens; typing searches). Each name in its own font; hovering one shows it
+  everywhere. `fonts.rs` fits every font to Golos (size by capital + small-letter
+  height, Golos's line box written into the font's tables), so layouts don't
+  move. Kyle: **zero effect on startup** with the default font (nothing
+  prepared until the list opens); the pick is in `font.txt`.
 
 ## egui 0.37 / 0.38: kept looking and behaving as under 0.27 (moved Nov 2026)
 

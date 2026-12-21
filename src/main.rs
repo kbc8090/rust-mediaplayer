@@ -15,6 +15,7 @@ mod controls;
 mod menus;
 mod online;
 mod visualizer;
+mod fonts;
 use settings::*;
 use files::*;
 use controls::*;
@@ -830,6 +831,8 @@ struct FluentMediaPlayer {
     show_top: bool,
     /// Icon font used for the window buttons
     caption_font: CaptionFont,
+    /// The player's font (main menu → Font), and the list's fonts
+    fonts: fonts::FontState,
     /// Window size last frame, and the end of the current live-resize (if any)
     last_size: egui::Vec2,
     resize_until: Option<std::time::Instant>,
@@ -954,6 +957,8 @@ struct FluentMediaPlayer {
     subs_menu: bool,
     subs_anchor: Rect,
     subs_rect: Rect,
+    /// The main menu's font list, while it's open (the wheel scrolls it)
+    font_list: Rect,
     subs_fresh: bool,
     /// Open submenu of the main menu (and its row), and the row hovered (since when)
     menu_sub: Option<(&'static str, Rect)>,
@@ -1120,8 +1125,9 @@ fn gl_proc_address(_ctx: &*mut std::ffi::c_void, name: &str) -> *mut std::ffi::c
 impl FluentMediaPlayer {
     fn new(cc: &eframe::CreationContext<'_>, startup: Startup) -> Self {
         // (the fonts were read from disk while the window was being made, see main)
-        let (fonts, caption_font) = startup.fonts.join().unwrap_or_else(|_| read_fonts());
-        cc.egui_ctx.set_fonts(fonts);
+        let (base_fonts, caption_font, start_fonts) = startup.fonts.join().unwrap_or_else(|_| read_fonts());
+        let fonts = fonts::FontState::new(base_fonts, caption_font != CaptionFont::None, start_fonts);
+        cc.egui_ctx.set_fonts(fonts.definitions());
         // (as egui 0.27 drew: shapes where they're put. Newer egui moves rectangles
         // and straight lines onto whole pixels, which would shift the player's
         // carefully placed 1 px edges by half a pixel and blur them)
@@ -1302,6 +1308,7 @@ impl FluentMediaPlayer {
             fs_armed: true,
             show_top: true,
             caption_font,
+            fonts,
             last_size: egui::Vec2::ZERO,
             resize_until: None,
             resize_mode: false,
@@ -1369,6 +1376,7 @@ impl FluentMediaPlayer {
             subs_menu: false,
             subs_anchor: Rect::NOTHING,
             subs_rect: Rect::NOTHING,
+            font_list: Rect::NOTHING,
             subs_fresh: false,
             menu_hover: None,
             menu_aim: None,
@@ -3337,6 +3345,8 @@ impl eframe::App for FluentMediaPlayer {
     /// (mpv's events, the playlist moving on, the taskbar) is in `update`, so
     /// frames are asked for then too, as egui 0.27 always ran them.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // (a font changed: egui gets it before anything is laid out this frame)
+        self.fonts.update(ctx);
         if ctx.input(|i| i.viewport().visible() == Some(false)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
         }
@@ -4083,7 +4093,9 @@ impl FluentMediaPlayer {
         });
         // (the keys are the box's while it's up; asking what to play from an
         // archive: only Esc, to cancel)
-        if self.url_box.is_some() || self.clip.as_ref().is_some_and(|c| c.editing.is_some()) || self.archive_choice.is_some() {
+        // (and the main menu's font list: typing searches it)
+        let font_list = self.main_menu && self.menu_sub.is_some_and(|(k, _)| k == "font");
+        if self.url_box.is_some() || self.clip.as_ref().is_some_and(|c| c.editing.is_some()) || self.archive_choice.is_some() || font_list {
             inp.keys_for_typing();
         }
         // Alt+Tab back to the player, letting go of Alt a moment before Tab: Windows
@@ -4244,7 +4256,7 @@ impl FluentMediaPlayer {
         // Mouse wheel anywhere in the window = volume, 5 % per notch
         // (egui reports one wheel notch as 50 points). Not over the Picture & sound
         // panels (the wheel adjusts the setting there) or the shortcuts list.
-        let over_panels = inp.pointer.is_some_and(|p| self.adjust_ui.contains(p) || self.subs_rect.contains(p));
+        let over_panels = inp.pointer.is_some_and(|p| self.adjust_ui.contains(p) || self.subs_rect.contains(p) || self.font_list.contains(p));
         if picture {
             // A picture: the wheel zooms it, toward the pointer (10 % a notch)
             if !over_panels && !self.show_keys && inp.scroll_y != 0.0 {
@@ -4279,6 +4291,8 @@ impl FluentMediaPlayer {
                 self.speed_menu = false;
             } else if self.subs_menu {
                 self.subs_menu = false;
+            } else if font_list && !self.fonts.search.is_empty() {
+                self.fonts.search.clear(); // (Esc first clears what's typed)
             } else if self.main_menu {
                 self.main_menu = false;
             } else if self.adjust_ui.playlist_open {
@@ -4406,6 +4420,11 @@ impl FluentMediaPlayer {
             draw_main_menu(self, ctx);
         } else {
             self.main_menu = false;
+        }
+        // The font list closed (or the menu with it): the font picked is shown again
+        if !(self.main_menu && self.menu_sub.is_some_and(|(k, _)| k == "font")) {
+            self.fonts.closed();
+            self.font_list = Rect::NOTHING;
         }
         if self.is_picture() {
             // A picture: its tools in a pill, and arrows at the window's sides
@@ -4751,8 +4770,9 @@ enum CaptionFont {
 }
 
 /// The fonts, read from disk (and the registry, for where Segoe Fluent Icons
-/// is). Done on another thread at startup, see main.
-fn read_fonts() -> (egui::FontDefinitions, CaptionFont) {
+/// is), with the font picked in the menu. Done on another thread at startup,
+/// see main.
+fn read_fonts() -> (egui::FontDefinitions, CaptionFont, fonts::StartFonts) {
     let mut fonts = egui::FontDefinitions::default();
 
     // The exact icon font Windows draws its own title-bar buttons with
@@ -4793,41 +4813,19 @@ fn read_fonts() -> (egui::FontDefinitions, CaptionFont) {
         }
     }
 
-    // Golos Text (Paratype; free under the SIL Open Font License, whose notice is
-    // stored inside the font files) is built into the .exe and used for all text.
-    // Segoe UI stays behind it as a fallback for characters Golos doesn't have.
-    fonts.font_data.insert(
-        "golos".into(),
-        std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/GolosText-Regular.ttf"))),
-    );
-    fonts.font_data.insert(
-        "golos_sb".into(),
-        std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/GolosText-SemiBold.ttf"))),
-    );
+    // Golos Text (built into the .exe, see fonts.rs) is the player's font unless
+    // another is picked, and the fallback for letters a picked one lacks. Segoe
+    // UI stays behind it for characters Golos doesn't have. (The "semibold" and
+    // "caption" families are put together in fonts::FontState::definitions.)
+    fonts.font_data.insert("golos".into(), std::sync::Arc::new(egui::FontData::from_static(fonts::GOLOS)));
+    fonts.font_data.insert("golos_sb".into(), std::sync::Arc::new(egui::FontData::from_static(fonts::GOLOS_SB)));
     if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
         fam.insert(0, "golos".into());
     }
-
-    // "semibold" family always exists (falls back to the proportional fonts)
-    let mut semibold = fonts.families
-        .get(&FontFamily::Proportional).cloned().unwrap_or_default();
     if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\seguisb.ttf") {
         fonts.font_data.insert("segoe_sb".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
-        semibold.insert(0, "segoe_sb".into());
     }
-    semibold.insert(0, "golos_sb".into());
-    fonts.families.insert(FontFamily::Name("semibold".into()), semibold);
-
-    // The icon font has no ordinary characters, and egui refuses (panics) to build
-    // a font family that lacks a "?" / "◻" glyph. So the caption family is the icon
-    // font first, then the normal fonts as fallback.
-    if caption != CaptionFont::None {
-        let mut family: Vec<String> = vec!["caption".into()];
-        family.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
-        fonts.families.insert(FontFamily::Name("caption".into()), family);
-    }
-
-    (fonts, caption)
+    (fonts, caption, fonts::read_start())
 }
 
 /// What `main` has read before the window opens, handed to the player so
@@ -4837,7 +4835,7 @@ struct Startup {
     settings: Settings,
     window: Option<WinState>,
     files: Vec<String>,
-    fonts: std::thread::JoinHandle<(egui::FontDefinitions, CaptionFont)>,
+    fonts: std::thread::JoinHandle<(egui::FontDefinitions, CaptionFont, fonts::StartFonts)>,
 }
 
 // ── Window edge resizing ──────────────────────────────────────────────────────

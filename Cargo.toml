@@ -20,6 +20,10 @@ egui_glow = "0.38"
 # which costs a dark line along the window's top (see update in main.rs)
 winit = { version = "0.30", default-features = false }
 
+# Reading font files (the font list in the main menu): the same version and
+# features egui's own text drawing already uses, so nothing new is compiled
+skrifa = { version = "0.49", default-features = false, features = ["std", "autohint_shaping"] }
+
 # Rust bindings to libmpv (the DLL itself comes from the mpv builds); "render"
 # adds the OpenGL render API the video is drawn with
 libmpv2 = { version = "7.0.1", features = ["render"] }

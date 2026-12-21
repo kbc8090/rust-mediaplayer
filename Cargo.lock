@@ -2020,6 +2020,7 @@ dependencies = [
  "raw-window-handle",
  "realfft",
  "serde_json",
+ "skrifa",
  "symphonia",
  "winit",
  "winresource",
