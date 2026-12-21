@@ -187,6 +187,8 @@ fn set_line_metrics(b: &mut [u8], index: u32, ascent: i16, descent: i16) {
 pub(crate) struct Loaded {
     pub(crate) regular: Arc<FontData>,
     pub(crate) semibold: Arc<FontData>,
+    /// Memory its files take (both weights; once when they share one)
+    bytes: usize,
 }
 
 /// One weight of a font on this PC: which file, which face in it, and the
@@ -204,18 +206,24 @@ pub(crate) struct SysFont {
     pub(crate) name: String,
     pub(crate) regular: Face,
     pub(crate) semibold: Face,
-    /// Its files are big (Chinese / Japanese / Korean fonts, 10–30 MB): its name
-    /// in the list is then written in the player's font rather than its own
-    pub(crate) big: bool,
 }
 
-/// Read and fit a font on this PC (its file read once when both weights are in it)
+/// Read and fit a font on this PC. A variable font's two weights share one
+/// copy of its file (SF Pro's is over 10 MB); other files are read once each.
 pub(crate) fn load_sys(f: &SysFont) -> Option<Loaded> {
     let bytes = std::fs::read(&f.regular.path).ok()?;
+    let size = bytes.len();
+    if f.semibold.path == f.regular.path && f.semibold.index == f.regular.index {
+        let regular = fit(bytes, f.regular.index, f.regular.wght)?;
+        let mut semibold = regular.clone();
+        semibold.tweak.coords = f.semibold.wght.map(|w| VariationCoords::new([(b"wght", w)])).unwrap_or_default();
+        return Some(Loaded { regular: Arc::new(regular), semibold: Arc::new(semibold), bytes: size });
+    }
     let other = if f.semibold.path == f.regular.path { None } else { std::fs::read(&f.semibold.path).ok() };
+    let size = size + other.as_ref().map_or(size, Vec::len);
     let regular = Arc::new(fit(bytes.clone(), f.regular.index, f.regular.wght)?);
     let semibold = fit(other.unwrap_or(bytes), f.semibold.index, f.semibold.wght).map_or_else(|| regular.clone(), Arc::new);
-    Some(Loaded { regular, semibold })
+    Some(Loaded { regular, semibold, bytes: size })
 }
 
 /// Built-in font `i`, fitted (Golos as it is)
@@ -223,10 +231,10 @@ fn load_built_in(i: usize) -> Loaded {
     let (name, regular, semibold) = BUILT_IN[i];
     let plain = |b: &'static [u8]| Arc::new(FontData::from_static(b));
     if name == DEFAULT {
-        return Loaded { regular: plain(regular), semibold: plain(semibold) };
+        return Loaded { regular: plain(regular), semibold: plain(semibold), bytes: 0 };
     }
     let fitted = |b: &'static [u8]| fit(b.to_vec(), 0, None).map_or_else(|| plain(b), Arc::new);
-    Loaded { regular: fitted(regular), semibold: fitted(semibold) }
+    Loaded { regular: fitted(regular), semibold: fitted(semibold), bytes: regular.len() + semibold.len() }
 }
 
 // ── Finding the fonts on this PC ──────────────────────────────────────────────
@@ -238,7 +246,6 @@ struct FaceInfo {
     /// Its weight axis, if it's a variable font: (lightest, heaviest)
     wght: Option<(f32, f32)>,
     face: Face,
-    file_len: u64,
 }
 
 /// The tables the list needs from each face (not the letters themselves)
@@ -329,7 +336,6 @@ fn read_faces(path: &Path) -> Vec<FaceInfo> {
             upright: attr.style == skrifa::attribute::Style::Normal && attr.stretch == skrifa::attribute::Stretch::NORMAL,
             wght,
             face: Face { path: path.to_owned(), index: index as u32, wght: None },
-            file_len,
         });
     }
     out
@@ -397,8 +403,7 @@ pub(crate) fn scan_pc() -> Vec<SysFont> {
             })
             .unwrap_or_else(|| Face { wght: on_axis(regular, regular.weight.max(400.0)), ..regular.face.clone() });
         let regular_face = Face { wght: on_axis(regular, 400.0), ..regular.face.clone() };
-        let big = faces.iter().filter(|f| f.face == regular.face).any(|f| f.file_len > 12 << 20);
-        out.push(SysFont { name: regular.family.clone(), regular: regular_face, semibold, big });
+        out.push(SysFont { name: regular.family.clone(), regular: regular_face, semibold });
     }
     out
 }
@@ -459,7 +464,7 @@ fn read_choice() -> (Choice, Option<Loaded>) {
         Some(Face { path, index, wght })
     };
     if let (Some(regular), Some(semibold)) = (face(lines.next()), face(lines.next())) {
-        let sys = SysFont { name: name.clone(), regular, semibold, big: false };
+        let sys = SysFont { name: name.clone(), regular, semibold };
         if let Some(loaded) = load_sys(&sys) {
             return (Choice { name, sys: Some(sys) }, Some(loaded));
         }
@@ -481,6 +486,9 @@ pub(crate) fn read_start() -> StartFonts {
 }
 
 // ── While the player runs ─────────────────────────────────────────────────────
+/// The family of Golos and its fallbacks alone
+const PLAIN: &str = "plain";
+
 /// The fonts egui has: the fixed ones read at startup (icons, Segoe UI, emoji,
 /// Golos), the one picked, the one being tried (the pointer on its name in the
 /// list), and the fonts each name in the list is written in
@@ -577,6 +585,8 @@ impl FontState {
     pub(crate) fn definitions(&self) -> FontDefinitions {
         let mut defs = self.base.clone();
         let mut prop = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+        // (the list's names not yet in their own font: Golos, whatever is tried)
+        defs.families.insert(FontFamily::Name(PLAIN.into()), prop.clone());
         let mut semibold: Vec<String> = ["golos_sb", "segoe_sb"]
             .into_iter()
             .filter(|k| defs.font_data.contains_key(*k))
@@ -635,8 +645,12 @@ impl FontState {
                 }
             }
         }
+        // At most 40 fonts and 150 MB kept (a few Chinese / Japanese fonts are
+        // 20–30 MB each): the ones longest out of view go first
         const KEEP: usize = 40;
-        if self.sys_loaded.len() > KEEP {
+        const KEEP_BYTES: usize = 150 << 20;
+        let total = |m: &HashMap<String, Loaded>| m.values().map(|l| l.bytes).sum::<usize>();
+        if self.sys_loaded.len() > KEEP || total(&self.sys_loaded) > KEEP_BYTES {
             let mut by_age: Vec<(u64, String)> = self
                 .sys_loaded
                 .keys()
@@ -644,8 +658,10 @@ impl FontState {
                 .map(|n| (self.seen.get(n).copied().unwrap_or(0), n.clone()))
                 .collect();
             by_age.sort_unstable();
-            let drop = self.sys_loaded.len() - KEEP;
-            for (_, n) in by_age.into_iter().take(drop) {
+            for (_, n) in by_age {
+                if self.sys_loaded.len() <= KEEP && total(&self.sys_loaded) <= KEEP_BYTES {
+                    break;
+                }
                 self.sys_loaded.remove(&n);
             }
             self.dirty = true;
@@ -696,9 +712,14 @@ impl FontState {
         self.dirty = true;
     }
 
-    /// The family a name in the list is written in (its own font once read)
-    pub(crate) fn label_family(&self, name: &str) -> Option<FontFamily> {
-        self.labels_given.contains(name).then(|| FontFamily::Name(format!("label:{name}").into()))
+    /// The family a name in the list is written in: its own font once read, Golos
+    /// until then (not the player's font, which changes as fonts are tried)
+    pub(crate) fn label_family(&self, name: &str) -> FontFamily {
+        if self.labels_given.contains(name) {
+            FontFamily::Name(format!("label:{name}").into())
+        } else {
+            FontFamily::Name(PLAIN.into())
+        }
     }
 
     /// A font on this PC is wanted (its name is in view, or the pointer is on it)

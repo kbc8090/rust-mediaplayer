@@ -741,7 +741,7 @@ fn draw_font_list(
         if let Some(c) = adjust::state_fill(&resp) {
             p.rect_filled(r, 4.0, c);
         }
-        let family = fonts.label_family(name).unwrap_or(FontFamily::Proportional);
+        let family = fonts.label_family(name);
         let label = short_name(name, 28);
         let g = p.layout_no_wrap(label, FontId::new(size.font, family), text);
         let at = pos2(r.left() + size.text_x, r.center().y - g.size().y / 2.0);
@@ -816,10 +816,8 @@ fn draw_font_list(
                         let (r, _) = ui.allocate_exact_size(vec2(w, MENU_ITEM_H), Sense::hover());
                         let r = r.translate(vec2(MENU_PAD, 0.0));
                         // (its name in its own font: the file is read when the
-                        // name comes into view, unless it's a big one)
-                        if !f.big {
-                            app.fonts.want(f);
-                        }
+                        // name comes into view)
+                        app.fonts.want(f);
                         font_row(ui, r, &f.name, &app.fonts);
                     }
                 });
