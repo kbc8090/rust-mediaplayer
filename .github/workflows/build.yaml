@@ -394,6 +394,15 @@ jobs:
           if gh release view latest > /dev/null 2>&1; then
             gh release upload latest RustMediaPlayer-windows.zip --clobber
             gh release edit latest --title "Latest build" --notes "$notes" --latest
+            # Published again, so the Releases list shows this build's date (an
+            # edit keeps the date it was first published): a draft for a moment,
+            # by its id (a draft can't be found by its tag)
+            id=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/latest" --jq .id)
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=true > /dev/null
+            for try in 1 2 3 4 5; do
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false -f make_latest=true --jq .published_at && break
+              sleep 5
+            done
           else
             gh release create latest RustMediaPlayer-windows.zip --title "Latest build" --target "$GITHUB_SHA" --notes "$notes" --latest
           fi
