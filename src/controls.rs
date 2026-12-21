@@ -1190,7 +1190,7 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
             // (a live stream: how long it's been playing, then a red dot and "Live")
             let time_text = if live { fmt_time(app.time_pos) } else { format!("{} / {}", fmt_time(shown_t), fmt_time(shown_d)) };
             let time_font = FontId::new(14.5, FontFamily::Name("semibold".into()));
-            let clock_w = p.layout_no_wrap(time_text.clone(), time_font.clone(), white).size().x;
+            let clock_w = tabular(&p, &time_text, &time_font, white, None);
             const LIVE_GAP: f32 = 12.0;
             const LIVE_DOT: f32 = 4.0;
             let live_g = live.then(|| p.layout_no_wrap("Live".to_owned(), time_font.clone(), white));
@@ -1224,7 +1224,7 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
             icon_next(&p, c, if app.has_next() { white } else { dim });
 
             // Time
-            p.text(pos2(lay.time_x, row_y - 1.0), Align2::LEFT_CENTER, time_text, time_font, white);
+            tabular(&p, &time_text, &time_font, white, Some(pos2(lay.time_x, row_y - 1.0)));
             if let Some(g) = live_g {
                 let dot = pos2(lay.time_x + clock_w + LIVE_GAP + LIVE_DOT, row_y);
                 p.circle_filled(dot, LIVE_DOT, Color32::from_rgb(232, 17, 35).gamma_multiply(t));
@@ -1487,6 +1487,42 @@ fn osd_bar(ctx: &egui::Context, p: &egui::Painter, left: f32, right: f32, top: f
     pill(p, Rect::from_min_max(inner.min, pos2(inner.left() + fill, inner.max.y)), accent.gamma_multiply(alpha));
 }
 
+/// Text with every digit in a box as wide as the widest digit, centred in it
+/// (like a font's "tabular figures"), so a ticking time doesn't nudge what
+/// follows it ("/ 7:39"): the width, and drawn with its left side and middle at
+/// `at` if given
+fn tabular(p: &egui::Painter, text: &str, font: &FontId, col: Color32, at: Option<Pos2>) -> f32 {
+    let galley = |t: String| p.layout_no_wrap(t, font.clone(), col);
+    let cell = ('0'..='9').map(|d| galley(d.to_string()).size().x).fold(0.0, f32::max);
+    let mut x = 0.0;
+    // (the runs between digits laid out whole, keeping their own spacing)
+    let mut run = String::new();
+    let flush = |run: &mut String, x: &mut f32| {
+        if !run.is_empty() {
+            let g = galley(std::mem::take(run));
+            let w = g.size().x;
+            if let Some(a) = at {
+                p.galley(pos2(a.x + *x, a.y - g.size().y / 2.0), g, col);
+            }
+            *x += w;
+        }
+    };
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            flush(&mut run, &mut x);
+            if let Some(a) = at {
+                let g = galley(ch.to_string());
+                p.galley(pos2(a.x + x + (cell - g.size().x) / 2.0, a.y - g.size().y / 2.0), g, col);
+            }
+            x += cell;
+        } else {
+            run.push(ch);
+        }
+    }
+    flush(&mut run, &mut x);
+    x
+}
+
 /// "🔊 55 %" with the volume level
 pub(crate) fn draw_volume_osd(ctx: &egui::Context, volume: f64, muted: bool, accent: Color32, alpha: f32) {
     let label = if muted { "Muted".to_owned() } else { format!("{}%", volume.round() as i32) };
@@ -1517,15 +1553,16 @@ pub(crate) fn draw_seek_osd(ctx: &egui::Context, kind: SeekOsd, target: f64, dur
     let amount_font = FontId::new(17.0, FontFamily::Name("semibold".into()));
     let time_font = FontId::proportional(16.0);
     let amount = p.layout_no_wrap(label, amount_font, white);
-    let now = p.layout_no_wrap(fmt_time(target.max(0.0)), time_font.clone(), white);
+    let now = fmt_time(target.max(0.0));
+    let now_w = tabular(&p, &now, &time_font, white, None);
     // (no length known, e.g. a live stream: just the time)
-    let total = (duration > 0.0).then(|| p.layout_no_wrap(format!(" / {}", fmt_time(duration)), time_font, grey));
+    let total = (duration > 0.0).then(|| p.layout_no_wrap(format!(" / {}", fmt_time(duration)), time_font.clone(), grey));
 
     // Left to right: 13 padding, icon, 12, amount, 14, divider, 14, time, 15 padding.
     // Top to bottom: 7 padding, a 24 px row, 6, the 4 px bar, 7 padding.
     const ICON_W: f32 = 15.0 * K;
     const SEP_GAP: f32 = 14.0;
-    let time_w = now.size().x + total.as_ref().map_or(0.0, |g| g.size().x);
+    let time_w = now_w + total.as_ref().map_or(0.0, |g| g.size().x);
     let w = 13.0 + ICON_W + 12.0 + amount.size().x + SEP_GAP * 2.0 + 1.0 + time_w + 15.0;
     let rect = Rect::from_min_size(pos2(screen.left() + OSD_LEFT, screen.top() + OSD_TOP), vec2(w.round(), 48.0));
     osd_frame(&p, rect, alpha);
@@ -1541,8 +1578,7 @@ pub(crate) fn draw_seek_osd(ctx: &egui::Context, kind: SeekOsd, target: f64, dur
     let sx = x.round() + 0.5;
     p.line_segment([pos2(sx, cy - 10.0), pos2(sx, cy + 10.0)], Stroke::new(1.0_f32, glass::BORDER.gamma_multiply(alpha)));
     x += 1.0 + SEP_GAP;
-    let now_w = now.size().x;
-    p.galley(pos2(x, cy - now.size().y / 2.0), now, white);
+    tabular(&p, &now, &time_font, white, Some(pos2(x, cy)));
     if let Some(total) = total {
         p.galley(pos2(x + now_w, cy - total.size().y / 2.0), total, grey);
     }
