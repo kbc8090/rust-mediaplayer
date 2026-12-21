@@ -3701,8 +3701,14 @@ impl FluentMediaPlayer {
                 self.is_playing = !snap.paused;
                 self.muted = snap.muted;
                 self.eof = snap.eof;
-            } else if self.is_playing {
+            } else if self.is_playing && self.has_file && !self.eof {
+                // (held, e.g. while the volume is dragged: move on by the clock,
+                // only while a file plays: with none open, or at its end, mpv
+                // isn't paused either, and the time crept up from nothing)
                 self.time_pos += dt * self.speed;
+                if self.duration > 0.0 && !self.live {
+                    self.time_pos = self.time_pos.min(self.duration);
+                }
             }
             self.mpv_info = snap.info.clone();
             self.chapters = snap.chapters.clone();
