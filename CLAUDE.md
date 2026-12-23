@@ -82,9 +82,13 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   there) if Windows doesn't answer. Window changing monitor: a Windows message
   (`take_monitor_changed`), not a timer, as Kyle asked. Windows' "59 Hz" is 59.94
   (`exact_hz`). It only helps where the rates don't divide (24 fps on 60 Hz).
-  At 4K it drops frames where plain playback doesn't: every drawing has one refresh
-  to be ready in (7 ms at 144 Hz), not a video frame's 33 ms. Measured, 4K30 on one
-  busy core: 0 late a second without it, 2 with it at 60 Hz, 12 at 144 Hz.
+  At 4K it drops frames on the 144 Hz monitor, not on the TV (Kyle: leave it as is,
+  no switching itself off): each new picture must be drawn within one refresh, 7 ms
+  there, 17 ms on the TV. Reading Tab's counters (simulated with libmpv, a clip with
+  sound: without sound mpv never counts "mistimed"): late = mistimed with nothing
+  dropped is a wrong refresh rate; late > mistimed with some dropped is drawing that
+  takes too long (new pictures 8 ms over: 12.8 / 8.5 / 1.5 a second at 144 Hz, none
+  at 60 Hz; Kyle's 133 / 81 / 26 fits).
 - **Coming out of full screen** shows a one-frame glitch: an OpenGL/Windows
   limit. Tried and reverted: an erase fill, an extra paint on resize.
 - **Window placement** is remembered separately for videos, pictures and
