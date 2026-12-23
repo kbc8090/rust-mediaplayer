@@ -353,6 +353,10 @@ pub(crate) struct LinkInfo {
     pub(crate) streams: Vec<VideoStream>,
     /// The one it opened with (yt-dlp's name for it; "" when opened as sound only)
     pub(crate) opened: String,
+    /// What the site wants to be asked with: the user agent and other HTTP headers
+    /// ("Name: value")
+    pub(crate) user_agent: Option<String>,
+    pub(crate) headers: Vec<String>,
     /// The sound's line for the info panel, and its size in bytes (None: not
     /// known, or it comes in the same stream as the picture)
     pub(crate) sound: Option<String>,
@@ -384,6 +388,8 @@ pub(crate) struct VideoStream {
     pub(crate) hdr: bool,
     /// H.264 1, HEVC 2, VP9 3, AV1 4 (yt-dlp's order), others 0
     codec: i64,
+    /// "VP9"
+    pub(crate) codec_name: String,
     /// The picture alone, without sound in the same stream
     alone: bool,
     /// Can be opened by its address alone, see `playable`
@@ -420,7 +426,7 @@ impl VideoStream {
             "AV1" => 4,
             _ => 0,
         };
-        parts.push(codec);
+        parts.push(codec.clone());
         let range = text("dynamic_range").filter(|d| d != "SDR");
         parts.extend(range.clone());
         let kbps = f["vbr"].as_f64().or_else(|| f["tbr"].as_f64()).unwrap_or(0.0);
@@ -442,6 +448,7 @@ impl VideoStream {
             fps,
             hdr: range.is_some(),
             codec: rank,
+            codec_name: codec,
             alone: text("acodec").is_none(),
             direct: Self::playable(f),
             kbps,
@@ -657,12 +664,14 @@ pub(crate) fn parse_link_result(text: &str) -> Option<LinkInfo> {
     };
     let mut streams = Vec::new();
     let mut opened = String::new();
+    let (mut user_agent, mut headers) = (None, Vec::new());
     let (mut sound, mut sound_size) = (None, None);
     for f in &picked {
         let has = |k: &str| text(&f[k]).is_some_and(|c| c != "none");
         let video = VideoStream::read(f);
         if let Some(v) = &video {
             opened.clone_from(&v.id);
+            (user_agent, headers) = http_headers(f);
             streams.push(v.clone());
         }
         if has("acodec") {
@@ -708,18 +717,7 @@ pub(crate) fn parse_link_result(text: &str) -> Option<LinkInfo> {
                     ((h - 240).abs(), rank)
                 })
                 .map(|f| {
-                    let mut user_agent = None;
-                    let mut headers = Vec::new();
-                    if let Some(map) = f["http_headers"].as_object() {
-                        for (k, v) in map {
-                            let Some(v) = v.as_str() else { continue };
-                            if k.eq_ignore_ascii_case("user-agent") {
-                                user_agent = Some(v.to_owned());
-                            } else {
-                                headers.push(format!("{k}: {v}"));
-                            }
-                        }
-                    }
+                    let (user_agent, headers) = http_headers(f);
                     PreviewStream { url: text(&f["url"]).unwrap_or_default(), user_agent, headers }
                 })
         })
@@ -727,7 +725,22 @@ pub(crate) fn parse_link_result(text: &str) -> Option<LinkInfo> {
     let live = j["is_live"].as_bool() == Some(true) || text(&j["live_status"]).as_deref() == Some("is_live");
     let heatmap = if live { None } else { parse_heatmap(&j) };
     let storyboard = if live { None } else { parse_storyboard(&j) };
-    Some(LinkInfo { url: String::new(), error: None, rows, streams, opened, sound, sound_size, preview, live, heatmap, storyboard })
+    Some(LinkInfo { url: String::new(), error: None, rows, streams, opened, user_agent, headers, sound, sound_size, preview, live, heatmap, storyboard })
+}
+
+/// The user agent and the other HTTP headers ("Name: value") a stream is asked for with
+fn http_headers(f: &serde_json::Value) -> (Option<String>, Vec<String>) {
+    let mut user_agent = None;
+    let mut headers = Vec::new();
+    for (k, v) in f["http_headers"].as_object().into_iter().flatten() {
+        let Some(v) = v.as_str() else { continue };
+        if k.eq_ignore_ascii_case("user-agent") {
+            user_agent = Some(v.to_owned());
+        } else {
+            headers.push(format!("{k}: {v}"));
+        }
+    }
+    (user_agent, headers)
 }
 
 /// "20240312" → "12 Mar 2024"
@@ -822,8 +835,8 @@ pub(crate) struct Quality {
     pub(crate) list: Vec<VideoStream>,
     /// The one playing (None: only the sound)
     now: Option<usize>,
-    /// One picked and still opening, and since when
-    wanted: Option<(Option<usize>, std::time::Instant)>,
+    /// One picked and not showing yet, and `Snapshot::picture_failures` when it was
+    wanted: Option<(Option<usize>, u32)>,
 }
 
 impl Quality {
@@ -832,7 +845,7 @@ impl Quality {
         self.wanted.map_or(self.now, |(w, _)| w)
     }
 
-    /// One picked is still opening
+    /// One picked isn't showing yet (what was playing goes on until it is)
     pub(crate) fn opening(&self) -> bool {
         self.wanted.is_some()
     }
@@ -988,19 +1001,13 @@ impl FluentMediaPlayer {
         if snap.picture.is_some() || snap.video_kind == mpv_link::VideoKind::None {
             q.now = snap.picture.as_deref().and_then(|p| info.stream_showing(Some(p))).and_then(|s| q.list.iter().position(|l| l.id == s.id));
         }
-        let Some((wanted, since)) = q.wanted else { return };
+        let Some((wanted, failures)) = q.wanted else { return };
         if q.now == wanted {
             q.wanted = None;
-        } else if since.elapsed().as_secs() >= 10 {
-            // It didn't open: stay with what's playing (and if it opens after all,
-            // it isn't wanted any more)
+        } else if snap.picture_failures != failures {
+            // It didn't open: what was playing goes on
             q.wanted = None;
             let what = wanted.map_or(String::new(), |i| q.list[i].label());
-            self.link.show_picture(match &snap.picture {
-                None => mpv_link::Picture::Off,
-                Some(p) if p.is_empty() => mpv_link::Picture::Own,
-                Some(p) => mpv_link::Picture::Stream(p.clone()),
-            });
             self.show_link_error("Couldn't change the quality", format!("{what} didn't open. Opening the link again may help."));
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -1014,7 +1021,7 @@ impl FluentMediaPlayer {
         if pick == q.shown() {
             return;
         }
-        q.wanted = Some((pick, std::time::Instant::now()));
+        q.wanted = Some((pick, self.link.snapshot().picture_failures));
         let picture = q.picture(pick);
         // (from "Audio only": black until the new picture's there, not the frame
         // it was switched off on)

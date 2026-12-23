@@ -46,6 +46,7 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
 - `src/taskbar.rs`: Win32: taskbar buttons and badges, full screen, window
   placement, single instance, file-type registration, cursors.
 - `src/pace.rs`: smooth motion on a second screen: waiting for its refresh.
+- `src/quality.rs`: changing an online video's quality while it plays (mpv's side).
 - `src/files.rs`: which files open, folder listing and sorting, playlists,
   picture header checks.
 - `src/adjust.rs`: Picture & Sound and equalizer panels, the video filter chain.
@@ -98,11 +99,16 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   own API needs Premium since Feb 2026 (Kyle has none); DRM rules out its audio.
 - **Quality button (Dec 2026, Kyle's pick "B"):** the quality as text, not a cog;
   only for online videos, not live ones; always with the frame rate ("1440p24",
-  his wish). Picking one adds just that picture stream to the running link
-  (mpv's `video-add`): the sound goes on, the last picture holds 0.3-2 s. Not by
-  opening the link again (4 s of silence), nor mpv's `all_formats` (sound gaps).
-  For that video only; Save video follows it. The row doesn't move when it's
-  changed (the button is as wide as the longest name).
+  his wish). For that video only; Save video follows it. The row doesn't move when
+  it's changed (the button is as wide as the longest name).
+- **Changing the quality (`quality.rs`):** the old one plays on until the new one
+  takes over at a key frame ahead (2-6 s after the click), the sound untouched, the
+  last picture held 0.3-0.9 s. Not plain `video-add`: mpv reads a stream added while
+  playing from the *start of the video* and decodes its way to now (25-30 s for
+  Kyle, never for 4K). My tests missed it: the clip was 26 s long. Test links with
+  a video of minutes, minutes in, and YouTube's kind of files (fragmented MP4,
+  10 MB requests). Nor by opening the link again (4 s of silence), nor mpv's
+  `all_formats` (sound gaps).
 - **GIF / WebP:** always loop (`wants_loop`), also in a playlist (a still
   picture never ends either). The picture bar's play / pause slides in to the
   left (0.3 s; out in 0.16 s), with a highlight sliding over to it (Kyle's

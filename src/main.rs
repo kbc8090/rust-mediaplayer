@@ -17,6 +17,7 @@ mod online;
 mod visualizer;
 mod fonts;
 mod pace;
+mod quality;
 use settings::*;
 use files::*;
 use controls::*;
