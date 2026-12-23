@@ -129,6 +129,21 @@ impl Online {
         s.join(",")
     }
 
+    /// How well a stream suits these choices, against others of the same size: in
+    /// the order `sort` gives yt-dlp (a stream without sound in it first, as the
+    /// sound is playing already)
+    fn rank(&self, s: &VideoStream) -> (bool, i64, bool, i64, i64) {
+        // (yt-dlp's "up to this": the highest up to it, then the least above it)
+        let up_to = |v: i64, limit: i64| if v <= limit { v } else { -v };
+        let fps = s.fps.round() as i64;
+        let codec = match self.codec {
+            VideoCodec::H264 => 1,
+            VideoCodec::Vp9 => 3,
+            VideoCodec::Av1 => 4,
+        };
+        (s.alone, if self.hfr { fps } else { up_to(fps, 30) }, s.hdr == self.hdr, up_to(s.codec, codec), s.kbps as i64)
+    }
+
     /// "1080p", "Audio only"
     pub(crate) fn quality_label(&self) -> String {
         if self.max_height == 0 {
@@ -331,8 +346,17 @@ pub(crate) struct LinkInfo {
     pub(crate) url: String,
     /// Why yt-dlp couldn't open it (None: it could)
     pub(crate) error: Option<String>,
-    /// Extra lines for the info panel (Tab)
+    /// Extra lines for the info panel (Tab), before those about the streams
+    /// (see `info_rows`)
     pub(crate) rows: Vec<(&'static str, String)>,
+    /// The picture streams it can be played with (its qualities, several of each)
+    pub(crate) streams: Vec<VideoStream>,
+    /// The one it opened with (yt-dlp's name for it; "" when opened as sound only)
+    pub(crate) opened: String,
+    /// The sound's line for the info panel, and its size in bytes (None: not
+    /// known, or it comes in the same stream as the picture)
+    pub(crate) sound: Option<String>,
+    pub(crate) sound_size: Option<f64>,
     /// A small video-only stream of it, for the seek-bar thumbnails
     pub(crate) preview: Option<PreviewStream>,
     /// YouTube's own seek-bar preview pictures (sheets of small frames, the
@@ -342,6 +366,152 @@ pub(crate) struct LinkInfo {
     pub(crate) live: bool,
     /// YouTube's "most replayed" graph, when it has one
     pub(crate) heatmap: Option<std::sync::Arc<Heatmap>>,
+}
+
+/// One picture stream of a link, as yt-dlp describes it
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct VideoStream {
+    /// yt-dlp's name for it ("248")
+    pub(crate) id: String,
+    pub(crate) url: String,
+    /// The number it's known by: 1080 for "1080p". The site's own name for it
+    /// when it gives one (a wide film's 1080p has fewer lines), else its shorter
+    /// side. 0: unknown.
+    pub(crate) lines: u32,
+    /// Its shorter side, what yt-dlp's `res` goes by
+    pub(crate) res: u32,
+    pub(crate) fps: f64,
+    pub(crate) hdr: bool,
+    /// H.264 1, HEVC 2, VP9 3, AV1 4 (yt-dlp's order), others 0
+    codec: i64,
+    /// The picture alone, without sound in the same stream
+    alone: bool,
+    /// Can be opened by its address alone, see `playable`
+    direct: bool,
+    kbps: f64,
+    size: Option<f64>,
+    /// For the info panel: "248 · 1080p · VP9 · 3.0 Mb/s"
+    pub(crate) details: String,
+}
+
+impl VideoStream {
+    /// "1080p60", "1440p24": always with the frame rate (Kyle's wish; YouTube
+    /// leaves out 24-30), if the site says it. 23.976 is "24".
+    pub(crate) fn label(&self) -> String {
+        let fps = if self.fps >= 1.0 { format!("{}", self.fps.round()) } else { String::new() };
+        format!("{}p{fps}", self.lines)
+    }
+
+    /// One of yt-dlp's formats (None: no picture in it)
+    fn read(f: &serde_json::Value) -> Option<Self> {
+        let text = |k: &str| f[k].as_str().filter(|s| !s.trim().is_empty() && *s != "none").map(str::to_owned);
+        let vcodec = text("vcodec")?;
+        let id = text("format_id").unwrap_or_default();
+        let fps = f["fps"].as_f64().unwrap_or(0.0);
+        let mut parts = vec![id.clone()];
+        if let Some(h) = f["height"].as_u64() {
+            parts.push(if fps > 31.0 { format!("{h}p{}", fps.round()) } else { format!("{h}p") });
+        }
+        let codec = codec_label(&vcodec);
+        let rank = match codec.as_str() {
+            "H.264" => 1,
+            "HEVC" => 2,
+            "VP9" => 3,
+            "AV1" => 4,
+            _ => 0,
+        };
+        parts.push(codec);
+        let range = text("dynamic_range").filter(|d| d != "SDR");
+        parts.extend(range.clone());
+        let kbps = f["vbr"].as_f64().or_else(|| f["tbr"].as_f64()).unwrap_or(0.0);
+        if kbps > 0.0 {
+            parts.push(format!("{:.1} Mb/s", kbps / 1000.0));
+        }
+        let sides = [f["height"].as_u64(), f["width"].as_u64()];
+        let res = sides.into_iter().flatten().filter(|n| *n > 0).min().unwrap_or(0) as u32;
+        // ("1080p60", "1440p60 HDR": YouTube's own names)
+        let named = text("format_note").and_then(|n| {
+            let (digits, _) = n.split_once('p')?;
+            digits.parse::<u32>().ok().filter(|l| (100..10_000).contains(l))
+        });
+        Some(Self {
+            id,
+            url: text("url").unwrap_or_default(),
+            lines: named.unwrap_or(res),
+            res,
+            fps,
+            hdr: range.is_some(),
+            codec: rank,
+            alone: text("acodec").is_none(),
+            direct: Self::playable(f),
+            kbps,
+            size: f["filesize"].as_f64().or_else(|| f["filesize_approx"].as_f64()),
+            details: parts.join(" \u{b7} "),
+        })
+    }
+
+    /// Something mpv can switch to by its address alone: a plain file or an HLS
+    /// playlist, not one listed as pieces, copy-protected, broken, or blown up
+    /// from a smaller one by the site ("AI-upscaled")
+    fn playable(f: &serde_json::Value) -> bool {
+        let protocol = f["protocol"].as_str().unwrap_or("");
+        let note = f["format_note"].as_str().unwrap_or("");
+        matches!(protocol, "https" | "http" | "m3u8" | "m3u8_native")
+            && f["url"].as_str().is_some_and(is_url)
+            && !f["fragments"].is_array()
+            && matches!(f["has_drm"], serde_json::Value::Null | serde_json::Value::Bool(false))
+            && !["DAMAGED", "MISSING POT", "AI-upscaled"].iter().any(|w| note.contains(w))
+    }
+}
+
+impl LinkInfo {
+    /// The qualities to choose from, largest first: one stream for each, the one
+    /// the Online video settings would take (or the one it opened with)
+    pub(crate) fn qualities(&self, o: &Online) -> Vec<VideoStream> {
+        let mut best: Vec<&VideoStream> = Vec::new();
+        for s in self.streams.iter().filter(|s| s.lines > 0) {
+            match best.iter_mut().find(|b| b.lines == s.lines) {
+                Some(b) => {
+                    if s.id == self.opened || (b.id != self.opened && o.rank(s) > o.rank(b)) {
+                        *b = s;
+                    }
+                }
+                None => best.push(s),
+            }
+        }
+        best.sort_by_key(|s| std::cmp::Reverse(s.lines));
+        best.into_iter().cloned().collect()
+    }
+
+    /// The stream whose picture is showing (`picture`: see `Snapshot::picture`)
+    pub(crate) fn stream_showing(&self, picture: Option<&str>) -> Option<&VideoStream> {
+        match picture? {
+            "" => self.streams.iter().find(|s| s.id == self.opened),
+            url => self.streams.iter().find(|s| s.url == url),
+        }
+    }
+
+    /// The info panel's lines, with `video` as the picture playing
+    pub(crate) fn info_rows(&self, video: Option<&VideoStream>) -> Vec<(&'static str, String)> {
+        let mut rows = self.rows.clone();
+        if let Some(v) = video {
+            rows.push(("Video stream", v.details.clone()));
+        }
+        if let Some(a) = &self.sound {
+            rows.push(("Audio stream", a.clone()));
+        }
+        let size = match video {
+            Some(v) if v.alone && self.sound.is_some() => v.size.zip(self.sound_size).map(|(v, a)| v + a),
+            Some(v) => v.size,
+            None => self.sound_size,
+        };
+        if let Some(size) = size.filter(|s| *s > 0.0) {
+            let mb = size / 1_000_000.0;
+            let text = if mb >= 1000.0 { format!("{:.2} GB", mb / 1000.0) } else { format!("{mb:.0} MB") };
+            rows.push(("Size to save", format!("about {text}")));
+        }
+        rows
+    }
 }
 
 /// How much each stretch of a video gets replayed (YouTube's "most replayed"):
@@ -485,27 +655,18 @@ pub(crate) fn parse_link_result(text: &str) -> Option<LinkInfo> {
         Some(list) => list.iter().collect(),
         None => vec![&j],
     };
-    let mut size = 0.0;
-    let mut size_known = true;
+    let mut streams = Vec::new();
+    let mut opened = String::new();
+    let (mut sound, mut sound_size) = (None, None);
     for f in &picked {
         let has = |k: &str| text(&f[k]).is_some_and(|c| c != "none");
-        let id = text(&f["format_id"]).unwrap_or_default();
-        if has("vcodec") {
-            let mut parts = vec![id.clone()];
-            if let Some(h) = f["height"].as_u64() {
-                let fps = f["fps"].as_f64().unwrap_or(0.0);
-                parts.push(if fps > 31.0 { format!("{h}p{}", fps.round()) } else { format!("{h}p") });
-            }
-            parts.push(codec_label(&text(&f["vcodec"]).unwrap_or_default()));
-            if let Some(dr) = text(&f["dynamic_range"]).filter(|d| d != "SDR") {
-                parts.push(dr);
-            }
-            if let Some(br) = f["vbr"].as_f64().or_else(|| f["tbr"].as_f64()).filter(|b| *b > 0.0) {
-                parts.push(format!("{:.1} Mb/s", br / 1000.0));
-            }
-            rows.push(("Video stream", parts.join(" \u{b7} ")));
+        let video = VideoStream::read(f);
+        if let Some(v) = &video {
+            opened.clone_from(&v.id);
+            streams.push(v.clone());
         }
         if has("acodec") {
+            let id = text(&f["format_id"]).unwrap_or_default();
             let mut parts = vec![id, codec_label(&text(&f["acodec"]).unwrap_or_default())];
             if let Some(br) = f["abr"].as_f64().filter(|b| *b > 0.0) {
                 parts.push(format!("{} kb/s", br.round()));
@@ -513,17 +674,15 @@ pub(crate) fn parse_link_result(text: &str) -> Option<LinkInfo> {
             if let Some(lang) = text(&f["language"]) {
                 parts.push(language_label(&lang));
             }
-            rows.push(("Audio stream", parts.join(" \u{b7} ")));
-        }
-        match f["filesize"].as_f64().or_else(|| f["filesize_approx"].as_f64()) {
-            Some(b) => size += b,
-            None => size_known = false,
+            sound = Some(parts.join(" \u{b7} "));
+            if video.is_none() {
+                sound_size = f["filesize"].as_f64().or_else(|| f["filesize_approx"].as_f64());
+            }
         }
     }
-    if size_known && size > 0.0 {
-        let mb = size / 1_000_000.0;
-        let text = if mb >= 1000.0 { format!("{:.2} GB", mb / 1000.0) } else { format!("{mb:.0} MB") };
-        rows.push(("Size to save", format!("about {text}")));
+    // The other qualities it comes in
+    for f in j["formats"].as_array().into_iter().flatten() {
+        streams.extend(VideoStream::read(f).filter(|v| v.direct && v.id != opened));
     }
 
     // Thumbnails: a small video-only stream that can be opened straight (not a
@@ -568,7 +727,7 @@ pub(crate) fn parse_link_result(text: &str) -> Option<LinkInfo> {
     let live = j["is_live"].as_bool() == Some(true) || text(&j["live_status"]).as_deref() == Some("is_live");
     let heatmap = if live { None } else { parse_heatmap(&j) };
     let storyboard = if live { None } else { parse_storyboard(&j) };
-    Some(LinkInfo { url: String::new(), error: None, rows, preview, live, heatmap, storyboard })
+    Some(LinkInfo { url: String::new(), error: None, rows, streams, opened, sound, sound_size, preview, live, heatmap, storyboard })
 }
 
 /// "20240312" → "12 Mar 2024"
@@ -653,6 +812,45 @@ pub(crate) struct UrlLoad {
     pub(crate) seen: bool,
     /// When mpv gave up on it (the message waits a moment for yt-dlp's reason)
     pub(crate) failed_at: Option<std::time::Instant>,
+}
+
+/// The qualities of the online video playing (the quality button and its menu)
+pub(crate) struct Quality {
+    /// What yt-dlp said about the link
+    info: Arc<LinkInfo>,
+    /// Largest first, see `LinkInfo::qualities`
+    pub(crate) list: Vec<VideoStream>,
+    /// The one playing (None: only the sound)
+    now: Option<usize>,
+    /// One picked and still opening, and since when
+    wanted: Option<(Option<usize>, std::time::Instant)>,
+}
+
+impl Quality {
+    /// The one picked, or else playing (None: "Audio only")
+    pub(crate) fn shown(&self) -> Option<usize> {
+        self.wanted.map_or(self.now, |(w, _)| w)
+    }
+
+    /// One picked is still opening
+    pub(crate) fn opening(&self) -> bool {
+        self.wanted.is_some()
+    }
+
+    /// For the button: "1080p60", "Audio"
+    pub(crate) fn label(&self, i: Option<usize>) -> String {
+        i.and_then(|i| self.list.get(i)).map_or("Audio".to_owned(), VideoStream::label)
+    }
+
+    fn picture(&self, i: Option<usize>) -> mpv_link::Picture {
+        match i.and_then(|i| self.list.get(i)) {
+            None => mpv_link::Picture::Off,
+            // (the one it opened with too: taking it up again where the sound
+            // comes from makes mpv seek there, a gap of 0.3 s in the sound)
+            Some(s) if s.direct => mpv_link::Picture::Stream(s.url.clone()),
+            Some(_) => mpv_link::Picture::Own,
+        }
+    }
 }
 
 impl FluentMediaPlayer {
@@ -769,6 +967,77 @@ impl FluentMediaPlayer {
         }
     }
 
+    /// Keep up with which quality is playing (every frame)
+    pub(crate) fn follow_quality(&mut self, ctx: &egui::Context, snap: &Snapshot) {
+        // (not a live stream: two of its streams, each with its own idea of when
+        // "now" is, wouldn't line up)
+        let info = snap
+            .link_info
+            .as_ref()
+            .filter(|i| is_url(&self.current_file) && i.url == snap.path && i.error.is_none() && !i.live && !i.streams.is_empty());
+        let Some(info) = info else {
+            self.quality = None;
+            return;
+        };
+        if !self.quality.as_ref().is_some_and(|q| Arc::ptr_eq(&q.info, info)) {
+            let list = info.qualities(&self.online);
+            self.quality = (!list.is_empty()).then(|| Quality { info: info.clone(), list, now: None, wanted: None });
+        }
+        let Some(q) = self.quality.as_mut() else { return };
+        // (no picture for a moment while the file opens is not "Audio only")
+        if snap.picture.is_some() || snap.video_kind == mpv_link::VideoKind::None {
+            q.now = snap.picture.as_deref().and_then(|p| info.stream_showing(Some(p))).and_then(|s| q.list.iter().position(|l| l.id == s.id));
+        }
+        let Some((wanted, since)) = q.wanted else { return };
+        if q.now == wanted {
+            q.wanted = None;
+        } else if since.elapsed().as_secs() >= 10 {
+            // It didn't open: stay with what's playing (and if it opens after all,
+            // it isn't wanted any more)
+            q.wanted = None;
+            let what = wanted.map_or(String::new(), |i| q.list[i].label());
+            self.link.show_picture(match &snap.picture {
+                None => mpv_link::Picture::Off,
+                Some(p) if p.is_empty() => mpv_link::Picture::Own,
+                Some(p) => mpv_link::Picture::Stream(p.clone()),
+            });
+            self.show_link_error("Couldn't change the quality", format!("{what} didn't open. Opening the link again may help."));
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// Picked from the quality menu (None: "Audio only"): for this video only, the
+    /// Online video settings stay as they are for the next link
+    pub(crate) fn pick_quality(&mut self, pick: Option<usize>) {
+        let Some(q) = self.quality.as_mut() else { return };
+        if pick == q.shown() {
+            return;
+        }
+        q.wanted = Some((pick, std::time::Instant::now()));
+        let picture = q.picture(pick);
+        // (from "Audio only": black until the new picture's there, not the frame
+        // it was switched off on)
+        if q.now.is_none() {
+            VIDEO_STALE.with(|s| s.set(true));
+        }
+        self.link.show_picture(picture);
+    }
+
+    /// The Online video settings for saving the video: at the quality it's
+    /// playing at, if that was changed
+    fn save_settings(&self, source: &str) -> Online {
+        let mut o = self.online;
+        if let Some(q) = self.quality.as_ref().filter(|q| q.info.url == source) {
+            match q.shown() {
+                Some(i) if q.list[i].id != q.info.opened => o.max_height = q.list[i].res,
+                Some(_) => {}
+                None => o.max_height = 0,
+            }
+        }
+        o
+    }
+
     fn show_link_error(&mut self, title: &'static str, detail: String) {
         self.link_error = Some((std::time::Instant::now(), title, detail));
     }
@@ -850,7 +1119,7 @@ pub(crate) fn draw_link_status(app: &FluentMediaPlayer, ctx: &egui::Context) {
 
 // ── Saving a link to a file (Save video as…) ──────────────────────────────────
 // yt-dlp downloads the same video and audio that are playing (the Online video
-// settings), and ffmpeg (shipped beside it) joins them into one file in the
+// settings, or the quality picked for this video), and ffmpeg (shipped beside it) joins them into one file in the
 // folder picked: .mp4 for H.264 / AV1 with AAC, .webm for VP9 / AV1 with Opus,
 // .mkv for any other mix. "Audio only" saves just the sound (.opus / .m4a).
 
@@ -1353,18 +1622,19 @@ impl FluentMediaPlayer {
     /// A folder was picked for Save video as… / Save clip as…
     pub(crate) fn start_save(&mut self, ctx: &egui::Context, folder: &str) {
         let Some(p) = self.save_pending.take() else { return };
+        let online = self.save_settings(&p.source);
         // (one at a time: a save still running is replaced, which cancels it)
         self.save = Some(match p.clip {
             Some((a, b)) => {
                 self.clip = None;
                 let title = format!("{} \u{b7} {}\u{2013}{}", p.title, fmt_tenths(a), fmt_tenths(b));
                 if is_url(&p.source) {
-                    SaveJob::start(ctx, &p.source, title, folder, self.online, Some((a, b)))
+                    SaveJob::start(ctx, &p.source, title, folder, online, Some((a, b)))
                 } else {
                     SaveJob::cut_local(ctx, &p.source, title, folder, a, b)
                 }
             }
-            None => SaveJob::start(ctx, &p.source, p.title, folder, self.online, None),
+            None => SaveJob::start(ctx, &p.source, p.title, folder, online, None),
         });
     }
 
@@ -1654,4 +1924,69 @@ fn run_ffmpeg_cut(exe: &Path, args: &[std::ffi::OsString], run: &SaveRun, length
     }
     run.pid.store(0, Ordering::Relaxed);
     if ok { Ok(()) } else { Err(error.map(|e| e.chars().take(160).collect()).unwrap_or_else(|| "ffmpeg couldn't cut the clip".to_owned())) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A link as yt-dlp describes one from YouTube: a wide 60 fps film
+    fn link() -> LinkInfo {
+        let f = |id: &str, note: &str, w: u32, h: u32, fps: u32, codec: &str, more: serde_json::Value| {
+            let mut v = serde_json::json!({
+                "format_id": id, "format_note": note, "width": w, "height": h, "fps": fps, "vcodec": codec,
+                "acodec": "none", "protocol": "https", "url": format!("https://x/{id}"), "tbr": 1000, "filesize": 5_000_000,
+            });
+            v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            v
+        };
+        let no = || serde_json::json!({});
+        let sound = serde_json::json!({ "format_id": "251", "vcodec": "none", "acodec": "opus", "abr": 128,
+            "protocol": "https", "url": "https://x/251", "filesize": 1_000_000 });
+        let opened = f("303", "1080p60", 1920, 804, 60, "vp9", no());
+        let j = serde_json::json!({
+            "requested_formats": [opened, sound],
+            "formats": [
+                { "format_id": "sb0", "vcodec": "none", "acodec": "none", "protocol": "mhtml", "url": "https://x/sb0" },
+                sound,
+                f("18", "360p", 640, 268, 30, "avc1.42001E", serde_json::json!({ "acodec": "mp4a.40.2", "tbr": 9000 })),
+                f("134", "360p", 640, 268, 30, "avc1.4d401e", no()),
+                f("243", "360p", 640, 268, 30, "vp9", no()),
+                f("396", "360p", 640, 268, 30, "av01.0.01M.08", no()),
+                f("299", "1080p60", 1920, 804, 60, "avc1.64002a", no()),
+                opened,
+                f("399", "1080p60", 1920, 804, 60, "av01.0.09M.08", no()),
+                f("308", "1440p60", 2560, 1072, 60, "vp9", no()),
+                f("336", "1440p60 HDR", 2560, 1072, 60, "vp09.02.51.10", serde_json::json!({ "dynamic_range": "HDR10" })),
+                f("315", "2160p60", 3840, 1608, 60, "vp9", serde_json::json!({ "has_drm": true })),
+                f("701", "2160p60", 3840, 1608, 60, "av01.0.13M.10", serde_json::json!({ "fragments": [] })),
+            ],
+        });
+        let text = serde_json::json!({ "status": 0, "stdout": j.to_string() }).to_string();
+        parse_link_result(&text).unwrap()
+    }
+
+    #[test]
+    fn one_stream_for_each_quality() {
+        let info = link();
+        let ids = |o: &Online| info.qualities(o).iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+        let o = Online::default();
+        assert_eq!(info.qualities(&o).iter().map(VideoStream::label).collect::<Vec<_>>(), ["1440p60", "1080p60", "360p30"]);
+        assert_eq!(ids(&o), ["308", "303", "243"]);
+        // (1080p stays the one it opened with, whatever the settings say now)
+        assert_eq!(ids(&Online { codec: VideoCodec::H264, ..o }), ["308", "303", "134"]);
+        assert_eq!(ids(&Online { codec: VideoCodec::Av1, hdr: true, ..o }), ["336", "303", "396"]);
+    }
+
+    #[test]
+    fn info_panel_follows_the_picture() {
+        let info = link();
+        let row = |p: Option<&str>, name: &str| {
+            info.info_rows(info.stream_showing(p)).into_iter().find(|(n, _)| *n == name).map(|(_, v)| v)
+        };
+        assert_eq!(row(Some(""), "Video stream").unwrap(), "303 \u{b7} 804p60 \u{b7} VP9 \u{b7} 1.0 Mb/s");
+        assert!(row(Some("https://x/308"), "Video stream").unwrap().starts_with("308 \u{b7} 1072p60"));
+        assert_eq!(row(Some(""), "Size to save").unwrap(), "about 6 MB");
+        assert_eq!((row(None, "Video stream"), row(None, "Size to save").unwrap()), (None, "about 1 MB".to_owned()));
+    }
 }

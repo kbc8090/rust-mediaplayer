@@ -58,6 +58,9 @@ pub struct Snapshot {
     pub sid: i64,
     /// Video / audio details, only filled while the info overlay is open
     pub info: Arc<Vec<InfoRow>>,
+    /// Which picture stream of a link is showing: "" the one it opened with, else
+    /// the address of the one switched to; None without a picture (or not a link)
+    pub picture: Option<String>,
     /// The last link's details from yt-dlp (or why it failed), once known
     pub link_info: Option<Arc<crate::online::LinkInfo>>,
     /// What the picture is: a real video, a song's cover art, or nothing (a song
@@ -114,6 +117,30 @@ enum Job {
     Wake,
     /// Play the sound on this device (mpv's name; "" = Windows default)
     AudioDevice(String),
+    /// Show another of the link's picture streams, see `show_picture`
+    Picture(Picture),
+}
+
+/// A picture for the link playing (its quality), the sound carrying on
+#[derive(Clone, Debug, PartialEq)]
+pub enum Picture {
+    /// None: only the sound
+    Off,
+    /// The one it opened with
+    Own,
+    /// The stream at this address
+    Stream(String),
+}
+
+impl Picture {
+    /// As `Snapshot::picture` has it once it's showing
+    fn name(&self) -> Option<&str> {
+        match self {
+            Picture::Off => None,
+            Picture::Own => Some(""),
+            Picture::Stream(url) => Some(url),
+        }
+    }
 }
 
 /// How many times mpv has said playback (re)started: a file's first picture is
@@ -231,6 +258,12 @@ impl MpvLink {
         }
     }
 
+    /// Change the quality of the link playing. The sound isn't interrupted, and the
+    /// last picture stays up until the new stream's first (see `show_picture`).
+    pub fn show_picture(&self, p: Picture) {
+        let _ = self.tx.send(Job::Picture(p));
+    }
+
     /// Play the sound on this device (mpv's name; "" = Windows default). If it
     /// isn't connected, the Windows default plays until it is.
     pub fn audio_device(&self, name: &str) {
@@ -265,6 +298,9 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Arc<Snaps
     // opened (kept while mpv is idle after a failure), and what was found
     let (mut link_read, mut last_link) = (String::new(), String::new());
     let mut link_info: Option<Arc<crate::online::LinkInfo>> = None;
+    // The picture picked for the link playing (None: as it opened), and whether
+    // it's showing, with those before it let go
+    let mut picture: Option<(Picture, bool)> = None;
     loop {
         // Wait for work, or refresh the snapshot every 100 ms (25 ms just after a
         // file was opened)
@@ -331,6 +367,7 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Arc<Snaps
                         // and has since gone private kept its old "no error".)
                         link_read.clear();
                         link_info = None;
+                        picture = None;
                         // (and the last link mpv was on: right after this command
                         // mpv still reports itself idle, which read as "that link
                         // gave up" and, for the same link opened again after it
@@ -358,6 +395,23 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Arc<Snaps
                         }
                         resize_saved = Some(saved);
                     }
+                }
+                Job::Picture(p) => {
+                    if picture.is_none() {
+                        // (mpv would keep the track picked for the files after
+                        // this one: a setting of the file's own is undone as it ends)
+                        let now = m.get_property::<String>("vid").unwrap_or_else(|_| "auto".to_owned());
+                        let _ = m.set_property("file-local-options/vid", now.as_str());
+                    }
+                    // (another codec perhaps, which the graphics card may or may
+                    // not decode: checked again, as for a new file)
+                    fallback_check = (String::new(), Instant::now(), false);
+                    if m.get_property::<String>("hwdec").is_ok_and(|h| h != "no") {
+                        let _ = m.set_property("vd-lavc-threads", 1_i64);
+                    }
+                    show_picture(&m, &p, true);
+                    picture = Some((p, false));
+                    quick_until = Some(Instant::now() + Duration::from_secs(3));
                 }
                 Job::Wake => {}
                 Job::AudioDevice(name) => {
@@ -419,6 +473,7 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Arc<Snaps
             path: String::new(),
             idle: m.get_property::<bool>("idle-active").unwrap_or(false),
             media_title: m.get_property::<String>("media-title").unwrap_or_default(),
+            picture: None,
             link_info: None,
             // (current-tracks/... only exist once the file has opened and its
             // tracks are chosen)
@@ -557,12 +612,25 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Arc<Snaps
             }
         }
         s.link_info = link_info.clone();
+        if crate::online::is_url(&s.path) && s.video_kind == VideoKind::Video {
+            s.picture = Some(m.get_property::<String>("current-tracks/video/external-filename").unwrap_or_default());
+        }
+        if let Some((want, settled)) = &mut picture {
+            // (two qualities picked quickly: the first can be the last to load)
+            let showing = s.picture.as_deref() == want.name();
+            if !showing {
+                show_picture(&m, want, false);
+            } else if !*settled {
+                drop_other_pictures(&m, want);
+            }
+            *settled = showing;
+        }
         if want_info.load(Ordering::Relaxed) {
             let mut info = read_info(&m);
-            if let Some(li) = link_info.as_ref().filter(|li| li.url == s.path && !li.rows.is_empty()) {
+            if let Some(li) = link_info.as_ref().filter(|li| li.url == s.path && li.error.is_none()) {
                 info.push(InfoRow::Section("Online"));
-                for (label, value) in &li.rows {
-                    info.push(InfoRow::Item(label, value.clone()));
+                for (label, value) in li.info_rows(li.stream_showing(s.picture.as_deref())) {
+                    info.push(InfoRow::Item(label, value));
                 }
             }
             s.info = Arc::new(info);
@@ -571,6 +639,52 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, state: Arc<Mutex<Arc<Snaps
 
         if let Ok(mut st) = state.lock() {
             *st = Arc::new(s);
+        }
+    }
+}
+
+/// The file's picture tracks: mpv's number, and the address of one added while
+/// playing ("" for the file's own)
+fn picture_tracks(m: &Mpv) -> Vec<(i64, String)> {
+    let count = m.get_property::<i64>("track-list/count").unwrap_or(0);
+    (0..count)
+        .filter(|i| m.get_property::<String>(&format!("track-list/{i}/type")).is_ok_and(|t| t == "video"))
+        .filter_map(|i| {
+            let id = m.get_property::<i64>(&format!("track-list/{i}/id")).ok()?;
+            Some((id, m.get_property::<String>(&format!("track-list/{i}/external-filename")).unwrap_or_default()))
+        })
+        .collect()
+}
+
+/// Switch to a picture stream of the link playing. One that isn't there yet is
+/// added beside what's playing (`load`): only the picture is opened, at the
+/// moment the sound has reached, and mpv keeps the last frame up meanwhile.
+/// Opening the link again at the new quality takes yt-dlp's 3-4 s in silence.
+/// (Measured, 50 Mb/s: the picture held 0.5 s for 720p, 1-2 s for 1440p. mpv's
+/// `all_formats`, every quality a track from the start, stopped the sound too.)
+fn show_picture(m: &Mpv, want: &Picture, load: bool) {
+    let Some(name) = want.name() else {
+        let _ = m.set_property("vid", "no");
+        return;
+    };
+    match picture_tracks(m).into_iter().find(|(_, url)| url == name) {
+        Some((id, _)) => {
+            let _ = m.set_property("vid", id);
+        }
+        // ("async": this thread, and anything pressed meanwhile, doesn't wait for it)
+        None if load && !name.is_empty() => {
+            let _ = m.command("async", &["video-add", name, "select"]);
+        }
+        None => {}
+    }
+}
+
+/// Once the picture picked is showing: let go of the ones added before it (each
+/// has its own connection and read-ahead)
+fn drop_other_pictures(m: &Mpv, want: &Picture) {
+    for (id, url) in picture_tracks(m) {
+        if !url.is_empty() && Some(url.as_str()) != want.name() {
+            let _ = m.command("video-remove", &[&id.to_string()]);
         }
     }
 }

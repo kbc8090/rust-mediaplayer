@@ -868,14 +868,24 @@ pub(crate) fn draw_speed_menu(app: &mut FluentMediaPlayer, ctx: &egui::Context) 
     }
 }
 
-/// The subtitles button's list: Off, then each subtitle track in the file (the
-/// one showing tinted and dotted). Taller than the room above the button: the
-/// tracks scroll, Off stays.
-pub(crate) fn draw_subs_menu(app: &mut FluentMediaPlayer, ctx: &egui::Context) {
-    if !app.subs_menu {
-        app.subs_rect = Rect::NOTHING;
-        return;
+/// The menus opened by a button in the bottom bar that list what can be picked
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum ListMenu {
+    Subs,
+    Quality,
+}
+
+/// The subtitles or quality menu, if it's open
+pub(crate) fn draw_list_menu(app: &mut FluentMediaPlayer, ctx: &egui::Context) {
+    match app.list_menu {
+        Some(ListMenu::Subs) => draw_subs_menu(app, ctx),
+        Some(ListMenu::Quality) => draw_quality_menu(app, ctx),
+        None => app.list_rect = Rect::NOTHING,
     }
+}
+
+/// The subtitles menu: Off, then every subtitle track in the file
+fn draw_subs_menu(app: &mut FluentMediaPlayer, ctx: &egui::Context) {
     let snap = app.link.snapshot();
     let keys: Vec<String> = snap.subs.iter().map(|(id, _)| id.to_string()).collect();
     let mut tracks: Vec<MenuRow> = snap
@@ -893,11 +903,49 @@ pub(crate) fn draw_subs_menu(app: &mut FluentMediaPlayer, ctx: &egui::Context) {
         MenuRow::Item { key: "off", label: "Off", hint: None, mark: Mark::Dot(snap.sid == 0) },
         MenuRow::Sep,
     ];
+    if let Some(key) = list_menu(app, ctx, &head, &tracks, app.subs_anchor) {
+        match key.parse::<i64>() {
+            Ok(sid) => app.link.set("sid", sid),
+            Err(_) => app.link.set("sid", "no"),
+        }
+    }
+}
+
+/// The quality menu: the sizes the online video comes in, then only its sound
+fn draw_quality_menu(app: &mut FluentMediaPlayer, ctx: &egui::Context) {
+    let Some(q) = &app.quality else {
+        app.list_menu = None;
+        app.list_rect = Rect::NOTHING;
+        return;
+    };
+    let shown = q.shown();
+    let names: Vec<(String, String)> = q
+        .list
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (i.to_string(), format!("{}{}", s.label(), if s.hdr { " HDR" } else { "" })))
+        .collect();
+    let mut rows: Vec<MenuRow> = names
+        .iter()
+        .enumerate()
+        .map(|(i, (key, label))| MenuRow::Item { key, label, hint: None, mark: Mark::Dot(shown == Some(i)) })
+        .collect();
+    rows.push(MenuRow::Sep);
+    rows.push(MenuRow::Item { key: "audio", label: "Audio only", hint: None, mark: Mark::Dot(shown.is_none()) });
+    let head = [MenuRow::Title("Quality"), MenuRow::Sep];
+    if let Some(key) = list_menu(app, ctx, &head, &rows, app.quality_anchor) {
+        app.pick_quality(key.parse().ok());
+    }
+}
+
+/// A menu above its button (`anchor`): `head`, then `rows`, which scroll if
+/// there's no room for all. Returns the key of the row picked.
+fn list_menu(app: &mut FluentMediaPlayer, ctx: &egui::Context, head: &[MenuRow], rows: &[MenuRow], anchor: Rect) -> Option<String> {
     let size = MenuSize::COMPACT;
 
     // As wide as the longest name (within reason), as tall as there's room for
     let font = FontId::proportional(size.font);
-    let widest = tracks
+    let widest = rows
         .iter()
         .map(|r| match r {
             MenuRow::Item { label, .. } | MenuRow::Off { label, .. } => {
@@ -908,17 +956,17 @@ pub(crate) fn draw_subs_menu(app: &mut FluentMediaPlayer, ctx: &egui::Context) {
         .fold(0.0, f32::max);
     let w = (MENU_PAD * 2.0 + size.text_x + widest + 22.0).clamp(150.0, 340.0);
     let screen = ctx.viewport_rect();
-    let anchor = app.subs_anchor;
     let head_h: f32 = head.iter().map(|r| size.row_h(r)).sum();
-    let full_h = tracks.len() as f32 * size.item_h;
+    let full_h: f32 = rows.iter().map(|r| size.row_h(r)).sum();
     let room = anchor.top() - 4.0 - (screen.top() + 4.0) - MENU_PAD * 2.0 - head_h;
     let list_h = full_h.min(room.max(size.item_h * 3.0));
     let scrolls = full_h > list_h + 0.5;
     let h = MENU_PAD * 2.0 + head_h + list_h;
-    let x = (anchor.center().x + BTN_BOX / 2.0 - w).clamp(screen.left() + 4.0, screen.right() - 4.0 - w);
+    // (its right edge where the button's highlight ends)
+    let x = (anchor.right() - (BTN_STEP - BTN_BOX) / 2.0 - w).clamp(screen.left() + 4.0, screen.right() - 4.0 - w);
     let y = (anchor.top() - 4.0 - h).max(screen.top() + 4.0);
     let rect = Rect::from_min_size(pos2(x, y), vec2(w, h));
-    app.subs_rect = rect;
+    app.list_rect = rect;
 
     // A press outside (other than on its button, which toggles it) closes it
     let pressed_outside = ctx.input(|i| {
@@ -926,16 +974,16 @@ pub(crate) fn draw_subs_menu(app: &mut FluentMediaPlayer, ctx: &egui::Context) {
             && i.pointer.press_origin().is_some_and(|o| !rect.contains(o) && !anchor.contains(o))
     });
     if pressed_outside {
-        app.subs_menu = false;
-        app.subs_rect = Rect::NOTHING;
-        return;
+        app.list_menu = None;
+        app.list_rect = Rect::NOTHING;
+        return None;
     }
-    let id = egui::Id::unique("subs_menu");
+    let id = egui::Id::unique("list_menu");
     let selected = app.accent.gamma_multiply(0.42);
-    let fresh = std::mem::take(&mut app.subs_fresh);
+    let fresh = std::mem::take(&mut app.list_fresh);
     let mut picked: Option<String> = None;
     egui::Area::new(id).constrain(false).order(POPUP).fixed_pos(rect.min).show(ctx, |ui| {
-        if let Some(k) = draw_menu_rows(ui, rect, &head, None, Some(selected), size).0 {
+        if let Some(k) = draw_menu_rows(ui, rect, head, None, Some(selected), size).0 {
             picked = Some(k.to_owned());
         }
         let list = Rect::from_min_size(pos2(rect.left(), rect.top() + MENU_PAD + head_h), vec2(w, list_h));
@@ -943,31 +991,30 @@ pub(crate) fn draw_subs_menu(app: &mut FluentMediaPlayer, ctx: &egui::Context) {
             // (the playlist's slim scroll bar)
             ui.spacing_mut().scroll.bar_width = 6.0;
             ui.spacing_mut().scroll.bar_inner_margin = 2.0;
-            egui::ScrollArea::vertical().id_salt("subs_rows").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("list_rows").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
                 // (short of the scroll bar when it scrolls)
                 let (r, _) = ui.allocate_exact_size(vec2(w - if scrolls { 8.0 } else { 0.0 }, full_h), Sense::hover());
-                // Opened: the track showing is scrolled into view
+                // Opened: the row chosen is scrolled into view
                 if fresh && scrolls {
-                    if let Some(i) = snap.subs.iter().position(|(id, _)| *id == snap.sid) {
-                        let row = Rect::from_min_size(pos2(r.left(), r.top() + i as f32 * size.item_h), vec2(r.width(), size.item_h));
+                    let chosen = rows.iter().position(|r| matches!(r, MenuRow::Item { mark: Mark::Dot(true), .. }));
+                    if let Some(i) = chosen {
+                        let above: f32 = rows[..i].iter().map(|r| size.row_h(r)).sum();
+                        let row = Rect::from_min_size(pos2(r.left(), r.top() + above), vec2(r.width(), size.item_h));
                         ui.scroll_to_rect(row, Some(egui::Align::Center));
                     }
                 }
-                if let Some(k) = menu_rows(ui, r, r.top(), &tracks, None, Some(selected), size).0 {
+                if let Some(k) = menu_rows(ui, r, r.top(), rows, None, Some(selected), size).0 {
                     picked = Some(k.to_owned());
                 }
             });
         });
     });
     ctx.move_to_top(egui::LayerId::new(POPUP, id));
-    if let Some(key) = picked {
-        match key.parse::<i64>() {
-            Ok(sid) => app.link.set("sid", sid),
-            Err(_) => app.link.set("sid", "no"),
-        }
-        app.subs_menu = false;
-        app.subs_rect = Rect::NOTHING;
+    if picked.is_some() {
+        app.list_menu = None;
+        app.list_rect = Rect::NOTHING;
     }
+    picked
 }
 
 /// Decoder / video details (toggle with I) — shows whether hardware decoding is active

@@ -19,6 +19,12 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   calls are declared by hand, so the whole crate checks). `cargo check --target
   x86_64-pc-windows-msvc` also works here (after `rustup target add`), for the
   crates only the Windows build uses.
+- **The real player runs here under Wine** (Dec 2026): `apt-get update`, then
+  wine64, gcc-mingw-w64-x86-64, xvfb, xdotool, imagemagick, pulseaudio; build for
+  `x86_64-pc-windows-gnu` in another target folder (import library: `dlltool`
+  from the exports of the libmpv-2.dll in the mpv-dev download), run it with
+  `env -i` (Wine crashes with this machine's environment). Links: a stand-in
+  yt-dlp.exe that prints JSON, and a local server. Also runs `cargo test`.
 - **Library updates:** Kyle asks every few weeks ("check the libraries"):
   follow `.claude/skills/library-updates`.
 - **Mockups first** for anything visual (icons, layout, colours): show
@@ -90,6 +96,13 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   find *and* download the next song (AAC, format 140: the visualizer's
   Symphonia can't decode Opus) while one plays, current + next only. Spotify's
   own API needs Premium since Feb 2026 (Kyle has none); DRM rules out its audio.
+- **Quality button (Dec 2026, Kyle's pick "B"):** the quality as text, not a cog;
+  only for online videos, not live ones; always with the frame rate ("1440p24",
+  his wish). Picking one adds just that picture stream to the running link
+  (mpv's `video-add`): the sound goes on, the last picture holds 0.3-2 s. Not by
+  opening the link again (4 s of silence), nor mpv's `all_formats` (sound gaps).
+  For that video only; Save video follows it. The row doesn't move when it's
+  changed (the button is as wide as the longest name).
 - **GIF / WebP:** always loop (`wants_loop`), also in a playlist (a still
   picture never ends either). The picture bar's play / pause slides in to the
   left (0.3 s; out in 0.16 s), with a highlight sliding over to it (Kyle's

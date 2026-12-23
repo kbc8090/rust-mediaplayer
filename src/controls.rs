@@ -91,6 +91,11 @@ pub(crate) fn hit_at(ui: &mut egui::Ui, centre: Pos2, id: &str, tip: &str, t: f3
 
 /// `hit_at` answering anywhere in `area` (the button itself still drawn at `centre`)
 pub(crate) fn hit_area(ui: &mut egui::Ui, centre: Pos2, area: Rect, id: &str, tip: &str, t: f32, above: bool) -> egui::Response {
+    hit_box(ui, Rect::from_center_size(centre, vec2(BTN_BOX, BTN_BOX)), area, id, tip, t, above)
+}
+
+/// `hit_area` for a button of any size: `button` is what lights up
+pub(crate) fn hit_box(ui: &mut egui::Ui, button: Rect, area: Rect, id: &str, tip: &str, t: f32, above: bool) -> egui::Response {
     let r = ui.interact(
         area,
         ui.scope_id().with(id),
@@ -102,13 +107,9 @@ pub(crate) fn hit_area(ui: &mut egui::Ui, centre: Pos2, area: Rect, id: &str, ti
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         // hover, and a little brighter while the mouse button is held on it
         let a = if pressed { 13.0 } else { 6.0 };
-        ui.painter().rect_filled(
-            Rect::from_center_size(centre, vec2(BTN_BOX, BTN_BOX)),
-            8.0,
-            crate::white_alpha((a * t) as u8),
-        );
+        ui.painter().rect_filled(button, 8.0, crate::white_alpha((a * t) as u8));
     }
-    hover_tooltip(ui.ctx(), &r, Rect::from_center_size(centre, vec2(BTN_BOX, BTN_BOX)), tip, above);
+    hover_tooltip(ui.ctx(), &r, button, tip, above);
     r
 }
 
@@ -1195,7 +1196,14 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
             const LIVE_DOT: f32 = 4.0;
             let live_g = live.then(|| p.layout_no_wrap("Live".to_owned(), time_font.clone(), white));
             let time_w = clock_w + live_g.as_ref().map_or(0.0, |g| LIVE_GAP + LIVE_DOT * 2.0 + 6.0 + g.size().x);
-            let lay = row_layout(left, right, time_w, app.is_music());
+            // (an online video's quality: as wide as its longest name, so nothing
+            // in the row moves when it's changed)
+            let quality_font = FontId::new(12.5, FontFamily::Name("semibold".into()));
+            let quality_w = app.quality.as_ref().map(|q| {
+                let w = |i| p.layout_no_wrap(q.label(i), quality_font.clone(), white).size().x;
+                (0..q.list.len()).map(|i| w(Some(i))).fold(w(None), f32::max) + 14.0
+            });
+            let lay = row_layout(left, right, time_w, app.is_music(), quality_w);
 
             // Play / pause
             let c = pos2(lay.play, row_y);
@@ -1338,8 +1346,24 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
                 let c = pos2(cx, row_y);
                 let r = hit(ui, c, "captions", "Subtitles", t);
                 app.subs_anchor = r.rect;
-                if r.activated() { app.toggle_subs_menu(); }
+                if r.activated() { app.toggle_list_menu(ListMenu::Subs); }
                 icon_captions(&p, c, white);
+            }
+
+            // An online video's quality: "1080p60", and the list to change it
+            // (dimmed while the one picked is still opening)
+            if let (Some((cx, w)), Some(q)) = (lay.quality, &app.quality) {
+                let c = pos2(cx, row_y);
+                let col = white.gamma_multiply(if q.opening() { 0.5 } else { 1.0 });
+                let label = p.layout_no_wrap(q.label(q.shown()), quality_font.clone(), col);
+                // (centred by its digits: the line box and the "p" would sit it high)
+                let digits = p.layout_no_wrap("0".to_owned(), quality_font, col);
+                let at = pos2(c.x - label.size().x / 2.0, ink_centred(&digits, c).y);
+                let button = Rect::from_center_size(c, vec2(w, BTN_BOX));
+                let r = hit_box(ui, button, button.expand2(vec2((BTN_STEP - BTN_BOX) / 2.0, 3.0)), "quality", "Quality", t, true);
+                p.galley(at, label, col);
+                app.quality_anchor = r.rect;
+                if r.activated() { app.toggle_list_menu(ListMenu::Quality); }
             }
 
             let c = pos2(lay.ontop, row_y);
@@ -1365,7 +1389,7 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
             app.speed_anchor = more.rect;
             if more.activated() {
                 app.speed_menu = !app.speed_menu;
-                app.subs_menu = false;
+                app.list_menu = None;
             }
         });
 }
@@ -1389,14 +1413,18 @@ pub(crate) struct RowLayout {
     pub(crate) repeat: f32,
     /// None for songs (no picture to turn, no subtitles), as rotate / mirror
     pub(crate) captions: Option<f32>,
+    /// An online video's quality button: its centre and width
+    pub(crate) quality: Option<(f32, f32)>,
     pub(crate) ontop: f32,
     pub(crate) speed: f32,
     /// The last button, flush with the seek bar's right end
     pub(crate) fullscreen: f32,
 }
 
-/// `music`: a song is playing, so rotate, mirror and subtitles are left out
-pub(crate) fn row_layout(left: f32, right: f32, time_w: f32, music: bool) -> RowLayout {
+/// `music`: a song is playing, so rotate, mirror and subtitles are left out.
+/// `quality_w`: the width of the quality button, for an online video (the last to
+/// go when the window is too narrow for everything).
+pub(crate) fn row_layout(left: f32, right: f32, time_w: f32, music: bool, quality_w: Option<f32>) -> RowLayout {
     let half = BTN_BOX / 2.0;
     let play = left + SIDE + half;
     let prev = play + BTN_STEP;
@@ -1408,14 +1436,20 @@ pub(crate) fn row_layout(left: f32, right: f32, time_w: f32, music: bool) -> Row
     let speed = fullscreen - BTN_STEP;
     let ontop = speed - BTN_STEP;
     let captions = ontop - BTN_STEP;
-    let repeat = if music { ontop - BTN_STEP } else { captions - BTN_STEP };
+    let after = if music { ontop } else { captions }; // (the button right of it)
+    // (the gap between two buttons' highlights is the same all along the row)
+    let quality = quality_w.map(|w| (after - half - (BTN_STEP - BTN_BOX) - w / 2.0, w));
+    let repeat = after - BTN_STEP - quality.map_or(0.0, |(_, w)| w + BTN_STEP - BTN_BOX);
+    if quality.is_some() && repeat - BTN_STEP - half < time_end + 14.0 {
+        return row_layout(left, right, time_w, music, None);
+    }
     if music {
         let (mute, vol_x) = {
             let vol_x = repeat - half - 12.0 - VOL_W;
             let m = vol_x - VOL_GAP - half;
             if m - half >= time_end + 14.0 { (m, Some(vol_x)) } else { (repeat - BTN_STEP, None) }
         };
-        return RowLayout { play, prev, next, time_x, mute, vol_x, rotate: None, mirror: None, repeat, captions: None, ontop, speed, fullscreen };
+        return RowLayout { play, prev, next, time_x, mute, vol_x, rotate: None, mirror: None, repeat, captions: None, quality, ontop, speed, fullscreen };
     }
 
     // Then, right to left: mirror, rotate, the volume slider, the volume icon.
@@ -1438,7 +1472,7 @@ pub(crate) fn row_layout(left: f32, right: f32, time_w: f32, music: bool) -> Row
             (repeat - BTN_STEP, None, None, None)
         }
     };
-    RowLayout { play, prev, next, time_x, mute, vol_x, rotate, mirror, repeat, captions: Some(captions), ontop, speed, fullscreen }
+    RowLayout { play, prev, next, time_x, mute, vol_x, rotate, mirror, repeat, captions: Some(captions), quality, ontop, speed, fullscreen }
 }
 
 // ── Pop-ups ───────────────────────────────────────────────────────────────────
@@ -2348,5 +2382,36 @@ pub(crate) fn draw_picture_arrows(app: &mut FluentMediaPlayer, ctx: &egui::Conte
             }
             step_clicks(app, ctx, &resp, delta);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// At every window width: nothing in the row overlaps, and the quality button
+    /// has the same gap to its neighbours as the others
+    #[test]
+    fn button_row() {
+        for music in [false, true] {
+            for quality in [None, Some(48.0), Some(66.0)] {
+                for width in 420..1700 {
+                    let l = row_layout(0.0, width as f32, 90.0, music, quality);
+                    let half = BTN_BOX / 2.0;
+                    let mut ends: Vec<(f32, f32)> = [Some(l.mute), l.rotate, l.mirror, Some(l.repeat), l.captions, Some(l.ontop), Some(l.speed), Some(l.fullscreen)]
+                        .into_iter()
+                        .flatten()
+                        .map(|c| (c - half, c + half))
+                        .collect();
+                    ends.extend(l.quality.map(|(c, w)| (c - w / 2.0, c + w / 2.0)));
+                    ends.extend(l.vol_x.map(|x| (x, x + VOL_W)));
+                    ends.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    assert!(ends.windows(2).all(|w| w[1].0 - w[0].1 > 3.99), "{width} {music} {quality:?}: {ends:?}");
+                    assert!(l.mute - half >= l.time_x + 90.0 || width < 480, "{width} {music} {quality:?}");
+                    // (left out only when the window is really narrow)
+                    assert!(l.quality.is_some() || quality.is_none() || width < 560, "{width} {music}");
+                }
+            }
+        }
     }
 }

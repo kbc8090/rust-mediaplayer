@@ -54,6 +54,8 @@ No clutter, no history, no telemetry.
 - **Picture & Sound** (`E`): brightness, contrast, colour temperature, sharpening, denoising,
   debanding, deinterlacing, smooth motion and high-quality upscaling
 - Frame-by-frame stepping (`D` / `F`), rotating, mirroring and playback speed
+- **Quality button** for online videos: switch between the qualities a video comes in while
+  it plays, or to just its sound
 - **Subtitles button**: a list of the file's subtitle tracks, named by language, with Off
 - Hardware decoding when you want it (`H`). It's off by default: software decoding starts files
   faster and avoids some graphics drivers' glitches

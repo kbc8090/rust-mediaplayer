@@ -882,6 +882,9 @@ struct FluentMediaPlayer {
     /// YouTube's "most replayed" graph for the playing link (drawn over the seek
     /// bar while hovering it)
     pub(crate) heatmap: Option<Arc<online::Heatmap>>,
+    /// The qualities of the online video playing, for the quality button (None:
+    /// a file, a live stream, or not known yet)
+    pub(crate) quality: Option<online::Quality>,
     /// What the current file's picture is (a song without one, with a cover, a
     /// video); songs get the visualizer / album-art screen
     video_kind: VideoKind,
@@ -960,15 +963,16 @@ struct FluentMediaPlayer {
     /// The playback speed menu is open, and where its button is
     speed_menu: bool,
     speed_anchor: Rect,
-    /// The subtitles menu is open, where its button is, where the menu is (to keep
-    /// the mouse wheel from changing the volume over it), and "just opened" (the
-    /// track showing is scrolled into view)
-    subs_menu: bool,
+    /// The subtitles or quality menu is open, where their buttons are, where the
+    /// menu is (to keep the mouse wheel from changing the volume over it), and
+    /// "just opened" (the row chosen is scrolled into view)
+    list_menu: Option<ListMenu>,
     subs_anchor: Rect,
-    subs_rect: Rect,
+    quality_anchor: Rect,
+    list_rect: Rect,
     /// The main menu's font list, while it's open (the wheel scrolls it)
     font_list: Rect,
-    subs_fresh: bool,
+    list_fresh: bool,
     /// Open submenu of the main menu (and its row), and the row hovered (since when)
     menu_sub: Option<(&'static str, Rect)>,
     menu_hover: Option<(&'static str, std::time::Instant)>,
@@ -1347,6 +1351,7 @@ impl FluentMediaPlayer {
             retried_url: None,
             link_thumbs: None,
             heatmap: None,
+            quality: None,
             video_kind: VideoKind::Unknown,
             song_title: String::new(),
             song_artist: String::new(),
@@ -1389,11 +1394,12 @@ impl FluentMediaPlayer {
             menu_sub: None,
             speed_menu: false,
             speed_anchor: Rect::NOTHING,
-            subs_menu: false,
+            list_menu: None,
             subs_anchor: Rect::NOTHING,
-            subs_rect: Rect::NOTHING,
+            quality_anchor: Rect::NOTHING,
+            list_rect: Rect::NOTHING,
             font_list: Rect::NOTHING,
-            subs_fresh: false,
+            list_fresh: false,
             menu_hover: None,
             menu_aim: None,
             menu_anchor: Rect::NOTHING,
@@ -1843,6 +1849,7 @@ impl FluentMediaPlayer {
         self.chapters = Arc::new(Vec::new());
         self.link_thumbs = None;
         self.heatmap = None;
+        self.quality = None;
         self.live = false;
         self.video_kind = VideoKind::Unknown;
         if media_kind(path) == Some(MediaKind::Music) && on_disk(path) {
@@ -3055,11 +3062,11 @@ impl FluentMediaPlayer {
         (self.repeat && self.playlist.is_none()) || has_ext(&self.current_file, &["gif", "webp"])
     }
 
-    /// The subtitles button: opens / closes the list of subtitle tracks
-    pub(crate) fn toggle_subs_menu(&mut self) {
-        self.subs_menu = !self.subs_menu;
-        self.subs_fresh = self.subs_menu;
-        if self.subs_menu {
+    /// The subtitles / quality button: opens / closes its list
+    pub(crate) fn toggle_list_menu(&mut self, which: ListMenu) {
+        self.list_menu = (self.list_menu != Some(which)).then_some(which);
+        self.list_fresh = self.list_menu.is_some();
+        if self.list_menu.is_some() {
             self.speed_menu = false;
         }
     }
@@ -3642,6 +3649,7 @@ impl FluentMediaPlayer {
             if is_url(&self.current_file) && snap.path == self.current_file && !snap.media_title.is_empty() {
                 self.media_title = snap.media_title.clone();
             }
+            self.follow_quality(ctx, &snap);
             self.duration = snap.duration;
             self.video_fps = snap.fps;
             // (an animated picture: more than one frame; or, should mpv not know
@@ -4190,7 +4198,7 @@ impl FluentMediaPlayer {
         }
         let near_edge = inp.pointer
             .is_some_and(|p| p.y < TOP_H || p.y > screen.bottom() - BOTTOM_H || self.adjust_ui.contains(p));
-        let menu_open = self.main_menu || self.show_keys || self.speed_menu || self.subs_menu;
+        let menu_open = self.main_menu || self.show_keys || self.speed_menu || self.list_menu.is_some();
         // (the playlist panel keeps the bar up too, so its lit Playlist button shows
         // where the panel came from and how to close it)
         let list_open = self.adjust_ui.playlist_open && self.playlist.is_some();
@@ -4229,7 +4237,7 @@ impl FluentMediaPlayer {
             // bottom: it comes up when the pointer is within 20 px above it)
             let bottom_h = if self.is_picture() { PIC_BOTTOM_H } else { BOTTOM_H };
             let over_bottom = inp.pointer.is_some_and(|p| p.y > screen.bottom() - bottom_h);
-            let speed_menu = self.speed_menu || self.subs_menu;
+            let speed_menu = self.speed_menu || self.list_menu.is_some();
             // (setting up a clip: its ends are on the seek bar, so it stays)
             // (and while its seek bar is being dragged: the pointer can wander up
             // off the bar, and the bar must be there to see the drag end)
@@ -4329,7 +4337,7 @@ impl FluentMediaPlayer {
         // Mouse wheel anywhere in the window = volume, 5 % per notch
         // (egui reports one wheel notch as 50 points). Not over the Picture & sound
         // panels (the wheel adjusts the setting there) or the shortcuts list.
-        let over_panels = inp.pointer.is_some_and(|p| self.adjust_ui.contains(p) || self.subs_rect.contains(p) || self.font_list.contains(p));
+        let over_panels = inp.pointer.is_some_and(|p| self.adjust_ui.contains(p) || self.list_rect.contains(p) || self.font_list.contains(p));
         if picture {
             // A picture: the wheel zooms it, toward the pointer (10 % a notch)
             if !over_panels && !self.show_keys && inp.scroll_y != 0.0 {
@@ -4362,8 +4370,8 @@ impl FluentMediaPlayer {
                 self.show_keys = false;
             } else if self.speed_menu {
                 self.speed_menu = false;
-            } else if self.subs_menu {
-                self.subs_menu = false;
+            } else if self.list_menu.is_some() {
+                self.list_menu = None;
             } else if font_list && !self.fonts.search.is_empty() {
                 self.fonts.search.clear(); // (Esc first clears what's typed)
             } else if self.main_menu {
@@ -4502,7 +4510,7 @@ impl FluentMediaPlayer {
         if self.is_picture() {
             // A picture: its tools in a pill, and arrows at the window's sides
             self.speed_menu = false;
-            self.subs_menu = false;
+            self.list_menu = None;
             if t > 0.0 {
                 draw_picture_bar(self, ctx, t);
             }
@@ -4512,10 +4520,10 @@ impl FluentMediaPlayer {
             draw_speed_menu(self, ctx);
         } else {
             self.speed_menu = false;
-            self.subs_menu = false;
+            self.list_menu = None;
         }
         // (also on the frames it was closed on: forgets where it was)
-        draw_subs_menu(self, ctx);
+        draw_list_menu(self, ctx);
         glass::set_style(self.glass);
 
         // Right-click on the video, or on the title / control bars over it: the
@@ -4538,7 +4546,7 @@ impl FluentMediaPlayer {
                 self.menu_at = Some(p);
                 self.menu_sub = None;
                 self.speed_menu = false;
-                self.subs_menu = false;
+                self.list_menu = None;
             }
         }
 
@@ -4550,7 +4558,7 @@ impl FluentMediaPlayer {
         if on_video {
             self.main_menu = false;
             self.speed_menu = false;
-            self.subs_menu = false;
+            self.list_menu = None;
             self.adjust_ui.open = false;
             self.adjust_ui.eq_open = false;
             self.adjust_ui.online_open = false;
