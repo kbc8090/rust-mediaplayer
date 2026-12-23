@@ -837,7 +837,12 @@ pub(crate) struct Quality {
     now: Option<usize>,
     /// One picked and not showing yet, and `Snapshot::picture_failures` when it was
     wanted: Option<(Option<usize>, u32)>,
+    /// When the last one picked took over, for the button to show it (`arriving`)
+    changed: Option<std::time::Instant>,
 }
+
+/// How long the button's text takes to turn from grey to white, in seconds
+const ARRIVING: f32 = 0.55;
 
 impl Quality {
     /// The one picked, or else playing (None: "Audio only")
@@ -848,6 +853,13 @@ impl Quality {
     /// One picked isn't showing yet (what was playing goes on until it is)
     pub(crate) fn opening(&self) -> bool {
         self.wanted.is_some()
+    }
+
+    /// While the one picked has just taken over: how far along the button's text is
+    /// in turning white, 0 to 1
+    pub(crate) fn arriving(&self) -> Option<f32> {
+        let t = self.changed?.elapsed().as_secs_f32() / ARRIVING;
+        (t < 1.0).then_some(t)
     }
 
     /// For the button: "1080p60", "Audio"
@@ -994,7 +1006,7 @@ impl FluentMediaPlayer {
         };
         if !self.quality.as_ref().is_some_and(|q| Arc::ptr_eq(&q.info, info)) {
             let list = info.qualities(&self.online);
-            self.quality = (!list.is_empty()).then(|| Quality { info: info.clone(), list, now: None, wanted: None });
+            self.quality = (!list.is_empty()).then(|| Quality { info: info.clone(), list, now: None, wanted: None, changed: None });
         }
         let Some(q) = self.quality.as_mut() else { return };
         // (no picture for a moment while the file opens is not "Audio only")
@@ -1004,6 +1016,7 @@ impl FluentMediaPlayer {
         let Some((wanted, failures)) = q.wanted else { return };
         if q.now == wanted {
             q.wanted = None;
+            q.changed = Some(std::time::Instant::now());
         } else if snap.picture_failures != failures {
             // It didn't open: what was playing goes on
             q.wanted = None;

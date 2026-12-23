@@ -10,7 +10,7 @@
 //! 2. The new stream is added to the main mpv from that key frame on, with nothing
 //!    before it (`joined_at`), and not shown yet.
 //! 3. Just before the sound gets there, mpv is switched over to it. The last
-//!    picture stays up while the new stream's data arrives (some 0.3-0.6 s).
+//!    picture stays up while the new stream's data arrives (some 0.15-0.4 s).
 //!
 //! Simply adding the stream and showing it (as this did at first) is what mpv
 //! offers, but mpv reads a stream added while playing from the *start of the
@@ -46,7 +46,7 @@ struct KeyFrame {
     at: f64,
     /// What the stream itself counts from (not 0 on some sites)
     start: f64,
-    /// How long before it mpv is switched over, in seconds: what a jump to it took
+    /// How long before it mpv is switched over, in seconds (`lead_for`)
     lead: f64,
     size: (i64, i64),
     fps: f64,
@@ -434,11 +434,11 @@ fn find_key_frame(a: &Ask, cancel: &AtomicBool) -> Option<KeyFrame> {
     m.command("loadfile", &[&a.url]).ok()?;
     landed(&m, cancel)?;
     let opening = t.elapsed().as_secs_f64();
-    let mut lead = opening;
+    let mut jump = opening;
     loop {
         let at = m.get_property::<f64>("time-pos").ok()?;
         // Too near: opening the stream in the main mpv takes about as long as here
-        let soonest = a.now() + (opening * 1.3 + lead + 0.3) * a.speed;
+        let soonest = a.now() + (opening * 1.3 + jump * 1.3 + 0.4) * a.speed;
         let near = at < soonest;
         if near {
             aim = aim.max(soonest) + LOOK_STEP * a.speed;
@@ -452,17 +452,30 @@ fn find_key_frame(a: &Ask, cancel: &AtomicBool) -> Option<KeyFrame> {
         let t = Instant::now();
         m.command("seek", &[&format!("{aim:.3}"), "absolute+keyframes"]).ok()?;
         landed(&m, cancel)?;
-        lead = (t.elapsed().as_secs_f64() * 1.3 + 0.1).clamp(0.25, 1.5);
+        jump = t.elapsed().as_secs_f64();
         if !near {
+            let size = (m.get_property("video-params/w").ok()?, m.get_property("video-params/h").ok()?);
+            let fps = m.get_property::<f64>("container-fps").ok().filter(|f| *f > 0.0).unwrap_or(30.0);
             return Some(KeyFrame {
                 at,
                 start: m.get_property::<f64>("demuxer-start-time").unwrap_or(0.0),
-                lead,
-                size: (m.get_property("video-params/w").ok()?, m.get_property("video-params/h").ok()?),
-                fps: m.get_property::<f64>("container-fps").ok().filter(|f| *f > 0.0).unwrap_or(30.0),
+                lead: lead_for(jump, size, fps),
+                size,
+                fps,
             });
         }
     }
+}
+
+/// How long before the key frame to switch over, from how long a jump to it took.
+/// The last picture is held for about this long, so no longer than needed: too
+/// late, and mpv has to decode the pictures it missed to catch up, which only a
+/// stream near what the PC can manage is slow at. (Measured with libmpv, 80 ms too
+/// late: 1440p was held 0.12 s and in step at once; 4K on one core 0.44 s, against
+/// 0.26 s with time to spare.)
+fn lead_for(jump: f64, size: (i64, i64), fps: f64) -> f64 {
+    let heavy = (size.0 * size.1) as f64 * fps > 2560.0 * 1440.0 * 31.0;
+    if heavy { (jump * 1.3 + 0.1).clamp(0.25, 1.5) } else { (jump * 1.1 + 0.03).clamp(0.08, 1.5) }
 }
 
 /// Wait until the second mpv shows where it was sent (None: it can't, or it isn't
@@ -490,6 +503,16 @@ mod tests {
             joined_at("https://x/a;b,c", &k),
             "edl://!no_chapters;%48%memory://YUV4MPEG2 W3840 H2160 F59940:1000 C420\n,start=0,length=125.005;%15%https://x/a;b,c,start=135.005"
         );
+    }
+
+    /// Only a stream the PC may barely manage gets time to spare
+    #[test]
+    fn switched_in_time() {
+        let near = |a: f64, b: f64| (a - b).abs() < 0.001;
+        assert!(near(lead_for(0.1, (2560, 1440), 30.0), 0.14));
+        assert!(near(lead_for(0.1, (1920, 1080), 60.0), 0.25));
+        assert!(near(lead_for(0.2, (3840, 2160), 30.0), 0.36));
+        assert!(near(lead_for(0.0, (640, 360), 30.0), 0.08) && near(lead_for(9.0, (640, 360), 30.0), 1.5));
     }
 
     #[test]

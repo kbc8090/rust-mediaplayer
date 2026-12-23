@@ -687,6 +687,21 @@ pub(crate) fn glow_text(p: &egui::Painter, at: Pos2, text: &str, font: FontId, c
     p.galley(at, g, color.gamma_multiply(t));
 }
 
+/// Text turning from one colour to another from left to right, with a soft edge
+/// (`t`: how far along, 0 to 1)
+fn sweep(text: &mut std::sync::Arc<egui::Galley>, from: Color32, to: Color32, t: f32) {
+    const EDGE: f32 = 0.8; // (of the text's width)
+    let w = text.size().x.max(1.0);
+    let edge = t * (1.0 + EDGE);
+    for placed in &mut std::sync::Arc::make_mut(text).rows {
+        let x = placed.pos.x;
+        for v in &mut std::sync::Arc::make_mut(&mut placed.row).visuals.mesh.vertices {
+            let k = ((edge - (x + v.pos.x) / w) / EDGE).clamp(0.0, 1.0);
+            v.color = from.lerp_to_gamma(to, k * k * (3.0 - 2.0 * k));
+        }
+    }
+}
+
 /// Where to put `galley` so its letters (not its line box) are centred on `c`.
 /// For a short all-capitals tag ("FLAC") the line box has room for accents
 /// above and descenders below that it doesn't use: egui 0.38 places the letters
@@ -1351,11 +1366,17 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
             }
 
             // An online video's quality: "1080p60", and the list to change it
-            // (dimmed while the one picked is still opening)
+            // (grey while the one picked is still opening; when it takes over, white
+            // runs through the letters once)
             if let (Some((cx, w)), Some(q)) = (lay.quality, &app.quality) {
                 let c = pos2(cx, row_y);
-                let col = white.gamma_multiply(if q.opening() { 0.5 } else { 1.0 });
-                let label = p.layout_no_wrap(q.label(q.shown()), quality_font.clone(), col);
+                let grey = white.gamma_multiply(0.5);
+                let col = if q.opening() { grey } else { white };
+                let mut label = p.layout_no_wrap(q.label(q.shown()), quality_font.clone(), col);
+                if let (Some(t), false) = (q.arriving(), q.opening()) {
+                    sweep(&mut label, grey, white, t);
+                    ctx.request_repaint();
+                }
                 // (centred by its digits: the line box and the "p" would sit it high)
                 let digits = p.layout_no_wrap("0".to_owned(), quality_font, col);
                 let at = pos2(c.x - label.size().x / 2.0, ink_centred(&digits, c).y);

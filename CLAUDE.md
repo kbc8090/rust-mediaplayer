@@ -82,6 +82,9 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   there) if Windows doesn't answer. Window changing monitor: a Windows message
   (`take_monitor_changed`), not a timer, as Kyle asked. Windows' "59 Hz" is 59.94
   (`exact_hz`). It only helps where the rates don't divide (24 fps on 60 Hz).
+  At 4K it drops frames where plain playback doesn't: every drawing has one refresh
+  to be ready in (7 ms at 144 Hz), not a video frame's 33 ms. Measured, 4K30 on one
+  busy core: 0 late a second without it, 2 with it at 60 Hz, 12 at 144 Hz.
 - **Coming out of full screen** shows a one-frame glitch: an OpenGL/Windows
   limit. Tried and reverted: an erase fill, an extra paint on resize.
 - **Window placement** is remembered separately for videos, pictures and
@@ -103,7 +106,10 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   it's changed (the button is as wide as the longest name).
 - **Changing the quality (`quality.rs`):** the old one plays on until the new one
   takes over at a key frame ahead (2-6 s after the click), the sound untouched, the
-  last picture held 0.3-0.9 s. Not plain `video-add`: mpv reads a stream added while
+  last picture held about as long as a jump over the network takes (0.15-0.4 s;
+  `lead_for`: time to spare only for streams heavier than 1440p30, where a late
+  start is slow to catch up). Then white runs through the button's grey text once
+  (`sweep`, Kyle wanted a very subtle cue). Not plain `video-add`: mpv reads a stream added while
   playing from the *start of the video* and decodes its way to now (25-30 s for
   Kyle, never for 4K). My tests missed it: the clip was 26 s long. Test links with
   a video of minutes, minutes in, and YouTube's kind of files (fragmented MP4,
