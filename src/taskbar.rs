@@ -191,6 +191,12 @@ unsafe extern "system" {
     fn GetAncestor(hwnd: isize, flags: u32) -> isize;
     fn GetClientRect(hwnd: isize, rect: *mut RectI) -> i32;
     fn EnumDisplaySettingsW(device: *const u16, mode: u32, devmode: *mut u32) -> i32;
+    fn EnumDisplayMonitors(
+        dc: isize,
+        clip: *const RectI,
+        callback: unsafe extern "system" fn(isize, isize, *mut RectI, isize) -> i32,
+        lparam: isize,
+    ) -> i32;
     fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
 }
 
@@ -779,27 +785,66 @@ pub fn on_a_monitor(x: i32, y: i32) -> bool {
 }
 
 // ── Monitor refresh rate ──────────────────────────────────────────────────────
-/// The refresh rate (Hz) of the monitor the window is on, for smooth motion
-pub fn monitor_refresh_hz(hwnd: isize) -> Option<u32> {
+/// The monitor the window is on, for smooth motion
+pub struct Screen {
+    /// Its name (`\\.\DISPLAY2`)
+    pub device: [u16; 32],
+    /// Its refresh rate (Hz)
+    pub hz: f64,
+    /// The graphics driver may be keeping to another monitor's refresh, so the
+    /// player has to wait for this one's itself (see pace.rs)
+    pub own_pace: bool,
+}
+
+pub fn screen_of(hwnd: isize) -> Option<Screen> {
+    unsafe extern "system" fn collect(monitor: isize, _dc: isize, _rect: *mut RectI, list: isize) -> i32 {
+        (*(list as *mut Vec<isize>)).push(monitor);
+        1
+    }
+    unsafe {
+        let here = MonitorFromWindow(hwnd, 2);
+        let (device, hz, primary) = monitor_mode(here)?;
+        let mut all: Vec<isize> = Vec::new();
+        EnumDisplayMonitors(0, std::ptr::null(), collect, &mut all as *mut Vec<isize> as isize);
+        // The driver was seen keeping to the main monitor, which was also the
+        // fastest: on that one, or with all alike (59 and 60 count as alike), its
+        // own waiting is right
+        let own_pace = all.iter().filter(|m| **m != here).filter_map(|m| monitor_mode(*m)).any(|(_, other, _)| {
+            other.abs_diff(hz) > 1 && (other > hz || !primary)
+        });
+        Some(Screen { device, hz: exact_hz(hz), own_pace })
+    }
+}
+
+/// A monitor's name, refresh rate as Windows rounds it, and whether it's the main one
+unsafe fn monitor_mode(monitor: isize) -> Option<([u16; 32], u32, bool)> {
     #[repr(C)]
     struct MonitorInfoEx {
         info: MonitorInfo,
         device: [u16; 32],
     }
-    unsafe {
-        let mut mi: MonitorInfoEx = std::mem::zeroed();
-        mi.info.size = std::mem::size_of::<MonitorInfoEx>() as u32;
-        if GetMonitorInfoW(MonitorFromWindow(hwnd, 2), &mut mi as *mut MonitorInfoEx as *mut MonitorInfo) == 0 {
-            return None;
-        }
-        // DEVMODEW: 220 bytes; dmSize at byte 68, dmDisplayFrequency at byte 184
-        let mut dm = [0u32; 55];
-        dm[17] = 220; // dmSize (u16 at 68) + dmDriverExtra 0 (u16 at 70)
-        if EnumDisplaySettingsW(mi.device.as_ptr(), 0xFFFF_FFFF /* ENUM_CURRENT_SETTINGS */, dm.as_mut_ptr()) == 0 {
-            return None;
-        }
-        let hz = dm[46];
-        (hz > 1).then_some(hz)
+    let mut mi: MonitorInfoEx = std::mem::zeroed();
+    mi.info.size = std::mem::size_of::<MonitorInfoEx>() as u32;
+    if GetMonitorInfoW(monitor, &mut mi as *mut MonitorInfoEx as *mut MonitorInfo) == 0 {
+        return None;
+    }
+    // DEVMODEW: 220 bytes; dmSize at byte 68, dmDisplayFrequency at byte 184
+    let mut dm = [0u32; 55];
+    dm[17] = 220; // dmSize (u16 at 68) + dmDriverExtra 0 (u16 at 70)
+    if EnumDisplaySettingsW(mi.device.as_ptr(), 0xFFFF_FFFF /* ENUM_CURRENT_SETTINGS */, dm.as_mut_ptr()) == 0 {
+        return None;
+    }
+    let hz = dm[46];
+    (hz > 1).then_some((mi.device, hz, mi.info.flags & 1 != 0))
+}
+
+/// The rate Windows' whole number stands for: 59 is a TV's 59.94 (60 / 1.001),
+/// 23 its 23.976. (Measured with libmpv: told 59 on a 59.94 Hz screen, half of
+/// the refreshes of a 30 fps video were blends, and a frame hung every 3 s.)
+fn exact_hz(hz: u32) -> f64 {
+    match hz + 1 {
+        n @ (24 | 30 | 48 | 60 | 72 | 120 | 144 | 240) => n as f64 / 1.001,
+        _ => hz as f64,
     }
 }
 

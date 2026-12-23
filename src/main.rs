@@ -16,6 +16,7 @@ mod menus;
 mod online;
 mod visualizer;
 mod fonts;
+mod pace;
 use settings::*;
 use files::*;
 use controls::*;
@@ -1080,7 +1081,10 @@ struct FluentMediaPlayer {
     video_fps: f64,
     smooth_on: bool,
     /// The refresh rate mpv was last told for it (see `follow_monitor`)
-    smooth_hz: u32,
+    smooth_hz: f64,
+    /// Drawing in step with this monitor turned out not to work: smooth motion is
+    /// left off here (until another monitor or video)
+    smooth_failed: bool,
     /// The current video is small enough for Denoise (1080p or less); false while
     /// its size isn't known yet, so a 4K video never starts out denoised
     denoise_ok: bool,
@@ -1446,7 +1450,8 @@ impl FluentMediaPlayer {
             last_shader: None,
             video_fps: 0.0,
             smooth_on: false,
-            smooth_hz: 0,
+            smooth_hz: 0.0,
+            smooth_failed: false,
             denoise_ok: false,
             flatten: false,
             last_af: None,
@@ -2080,8 +2085,14 @@ impl FluentMediaPlayer {
     /// finished within one refresh of the monitor (7 ms at 144 Hz) rather than one
     /// frame of the video, which 4K video can't always manage.
     fn update_smooth(&mut self) {
-        let want = self.adjust.smooth && self.video_fps > 0.0 && self.video_fps < 40.0;
+        let suits = self.adjust.smooth && self.video_fps > 0.0 && self.video_fps < 40.0;
         let monitor_changed = taskbar::take_monitor_changed();
+        if monitor_changed || !suits {
+            self.smooth_failed = false;
+        } else if pace::take_broken() {
+            self.smooth_failed = true;
+        }
+        let want = suits && !self.smooth_failed;
         if want != self.smooth_on {
             self.smooth_on = want;
             self.apply_smooth();
@@ -2096,13 +2107,18 @@ impl FluentMediaPlayer {
     /// settings changed, during a video. (Measured with libmpv: a 30 fps
     /// video on a 60 Hz screen, mpv still told 144, lost 10-15 frames a second;
     /// the other way round, sound and picture were 90 ms apart. Told the right
-    /// rate, both stop within a second.)
+    /// rate, both stop within a second.) And draw at that rate: see pace.rs.
     fn follow_monitor(&mut self) {
-        let Some(hz) = taskbar::monitor_refresh_hz(self.hwnd) else { return };
-        if hz != self.smooth_hz {
-            self.smooth_hz = hz;
-            self.link.set("display-fps-override", hz);
-            self.link.set("display-fps", hz); // (older mpv's name)
+        let Some(screen) = taskbar::screen_of(self.hwnd) else { return };
+        if screen.own_pace {
+            pace::start(screen.device, screen.hz);
+        } else {
+            pace::stop();
+        }
+        if screen.hz != self.smooth_hz {
+            self.smooth_hz = screen.hz;
+            self.link.set("display-fps-override", screen.hz);
+            self.link.set("display-fps", screen.hz); // (older mpv's name)
         }
     }
 
@@ -2136,7 +2152,8 @@ impl FluentMediaPlayer {
             self.link.set("video-sync", "audio");
             self.link.set("display-fps-override", 0);
             self.link.set("display-fps", 0);
-            self.smooth_hz = 0;
+            self.smooth_hz = 0.0;
+            pace::stop();
         }
     }
 
@@ -3402,6 +3419,8 @@ impl eframe::App for FluentMediaPlayer {
 impl FluentMediaPlayer {
     /// Each frame. `root`: the window's whole area, for the video panel.
     fn update(&mut self, ctx: &egui::Context, root: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // (smooth motion on a second screen: this drawing waits for its refresh)
+        pace::add_wait(ctx);
         // No drop shadow round the window, as before egui 0.37: newer egui asks
         // Windows for one, and to get it the window's top pixel row is left to
         // Windows, a thin dark line across the top (in full screen too)
