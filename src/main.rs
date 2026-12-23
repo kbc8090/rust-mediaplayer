@@ -1079,10 +1079,8 @@ struct FluentMediaPlayer {
     /// The current video's frame rate, and whether smooth motion is active for it
     video_fps: f64,
     smooth_on: bool,
-    /// The refresh rate mpv was last told for it, and when the monitor was last
-    /// looked at (see `follow_monitor`)
+    /// The refresh rate mpv was last told for it (see `follow_monitor`)
     smooth_hz: u32,
-    smooth_hz_at: std::time::Instant,
     /// The current video is small enough for Denoise (1080p or less); false while
     /// its size isn't known yet, so a 4K video never starts out denoised
     denoise_ok: bool,
@@ -1449,7 +1447,6 @@ impl FluentMediaPlayer {
             video_fps: 0.0,
             smooth_on: false,
             smooth_hz: 0,
-            smooth_hz_at: std::time::Instant::now(),
             denoise_ok: false,
             flatten: false,
             last_af: None,
@@ -2084,23 +2081,23 @@ impl FluentMediaPlayer {
     /// frame of the video, which 4K video can't always manage.
     fn update_smooth(&mut self) {
         let want = self.adjust.smooth && self.video_fps > 0.0 && self.video_fps < 40.0;
+        let monitor_changed = taskbar::take_monitor_changed();
         if want != self.smooth_on {
             self.smooth_on = want;
             self.apply_smooth();
-        } else if want && self.smooth_hz_at.elapsed().as_millis() >= 500 {
+        } else if want && monitor_changed {
             self.follow_monitor();
         }
     }
 
     /// Tell mpv the refresh rate of the monitor the window is on (an embedded
-    /// player has to), if it isn't the one mpv has. Looked at twice a second while
-    /// smooth motion is active: the window can be moved to another monitor, or the
-    /// monitor's rate changed, during a video. (Measured with libmpv: a 30 fps
+    /// player has to), if it isn't the one mpv has: when smooth motion starts, and
+    /// when Windows says the window moved to another monitor or a monitor's
+    /// settings changed, during a video. (Measured with libmpv: a 30 fps
     /// video on a 60 Hz screen, mpv still told 144, lost 10-15 frames a second;
     /// the other way round, sound and picture were 90 ms apart. Told the right
     /// rate, both stop within a second.)
     fn follow_monitor(&mut self) {
-        self.smooth_hz_at = std::time::Instant::now();
         let Some(hz) = taskbar::monitor_refresh_hz(self.hwnd) else { return };
         if hz != self.smooth_hz {
             self.smooth_hz = hz;

@@ -334,6 +334,8 @@ const WM_SIZING: u32 = 0x0214;
 const WM_ENTERSIZEMOVE: u32 = 0x0231;
 const WM_EXITSIZEMOVE: u32 = 0x0232;
 const WM_GETMINMAXINFO: u32 = 0x0024;
+const WM_WINDOWPOSCHANGED: u32 = 0x0047;
+const WM_DISPLAYCHANGE: u32 = 0x007E;
 /// Marks our WM_COPYDATA messages ("RMP1")
 const COPYDATA_MAGIC: usize = 0x524D_5031;
 const WM_TIMER: u32 = 0x0113;
@@ -402,6 +404,17 @@ static FS_FAILED: AtomicBool = AtomicBool::new(false);
 /// True once if the last fullscreen request could not be carried out
 pub fn take_fullscreen_failed() -> bool {
     FS_FAILED.swap(false, Ordering::Relaxed)
+}
+
+/// The monitor the window was last on, and whether that changed (or a monitor's
+/// settings did) since last asked: smooth motion follows its refresh rate
+static MONITOR: AtomicIsize = AtomicIsize::new(0);
+static MONITOR_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// True once after the window moved to another monitor, or a monitor's settings
+/// (its refresh rate, say) changed
+pub fn take_monitor_changed() -> bool {
+    MONITOR_CHANGED.swap(false, Ordering::Relaxed)
 }
 
 /// Ask the window procedure to switch fullscreen on/off. The switch is *posted*, so it
@@ -1502,6 +1515,15 @@ unsafe extern "system" fn subclass_proc(
     } else if (msg == WM_MOVING || msg == WM_SIZING) && lparam != 0 {
         // (then carries on to the normal handling with the adjusted rectangle)
         snap_rect(hwnd, &mut *(lparam as *mut RectI), (msg == WM_SIZING).then_some(wparam));
+    }
+    if msg == WM_WINDOWPOSCHANGED {
+        // (only sent when the window moved, or changed size or order)
+        let monitor = MonitorFromWindow(hwnd, 2);
+        if MONITOR.swap(monitor, Ordering::Relaxed) != monitor {
+            MONITOR_CHANGED.store(true, Ordering::Relaxed);
+        }
+    } else if msg == WM_DISPLAYCHANGE {
+        MONITOR_CHANGED.store(true, Ordering::Relaxed);
     }
     if msg == WM_COPYDATA && lparam != 0 {
         let cds = &*(lparam as *const CopyDataStruct);
