@@ -65,6 +65,12 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
 - **Grey background** for pictures: #2B2C30.
 - **Hardware decoding** is off by default: software starts files faster, the
   RX 570 can't decode AV1, and AMD hardware decoding garbled frames.
+- **Smooth motion** (off by default; only under 40 fps): mpv must know the
+  monitor's refresh rate, so it's looked at twice a second while active
+  (`follow_monitor`, Dec 2026: Kyle's window went from the 144 Hz monitor to his
+  60 Hz 4K TV, mpv still at 144: 10-15 dropped frames a second). It only helps
+  where the rates don't divide (24 fps on 60 Hz); 30 on 60 and 24 on 144 are
+  even already. It also draws at every refresh, heavy for the RX 570 at 4K.
 - **Coming out of full screen** shows a one-frame glitch: an OpenGL/Windows
   limit. Tried and reverted: an erase fill, an extra paint on resize.
 - **Window placement** is remembered separately for videos, pictures and
