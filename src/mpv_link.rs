@@ -549,9 +549,12 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
         // Hardware decoding was asked for, but this file's format can't be decoded
         // by the GPU (AV1 on older cards, say): mpv quietly decodes it in software,
         // still held to the single thread meant for the hardware decoder, and 1440p
-        // or 4K at 60 fps can't keep up on one core. Give it all threads back and
-        // reload the video track. (Checked for the first seconds of each file: mpv
-        // can also give up on the GPU a moment into decoding.)
+        // or 4K at 60 fps can't keep up on one core. Give it all threads back: mpv
+        // restarts the decoder for that by itself, where it was. (No "video-reload":
+        // it does nothing for a file's own track, and a quality changed to, see
+        // quality.rs, would be read from the start of the video again: a picture
+        // standing still for half a minute.) (Checked for the first seconds of each
+        // file: mpv can also give up on the GPU a moment into decoding.)
         if fallback_check.0 != path {
             fallback_check = (path, Instant::now(), false);
         }
@@ -565,7 +568,6 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
                 && m.get_property::<i64>("vd-lavc-threads").unwrap_or(0) == 1
             {
                 let _ = m.set_property("vd-lavc-threads", 0_i64);
-                let _ = m.command("video-reload", &[]);
                 fallback_check.2 = true;
             }
         }

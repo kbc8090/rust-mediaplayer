@@ -87,6 +87,12 @@ pub(crate) struct Switcher {
     want: Option<Picture>,
     /// The stream playing (or starting) was added from a key frame on
     joined: Option<Joined>,
+    /// What was playing before mpv was switched over, until the new one shows: its
+    /// track (None: only the sound), and `joined` then. Gone back to if the new one
+    /// doesn't open after all.
+    before: Option<(Option<i64>, Option<Joined>)>,
+    /// Where a jump was going that only the whole stream can show, until that's there
+    jump: Option<f64>,
     /// The picture showing, as `Snapshot::picture` has it
     shown: Option<String>,
     /// Times a key frame was looked for, for this pick
@@ -99,7 +105,7 @@ pub(crate) struct Switcher {
 
 impl Switcher {
     pub(crate) fn new() -> Self {
-        Self { stage: Stage::Idle, want: None, joined: None, shown: None, looks: 0, failures: 0, keeps_vid: false }
+        Self { stage: Stage::Idle, want: None, joined: None, before: None, jump: None, shown: None, looks: 0, failures: 0, keeps_vid: false }
     }
 
     /// Another file is being opened
@@ -126,12 +132,14 @@ impl Switcher {
         }
         self.stop_looking();
         self.looks = 0;
+        self.jump = None;
         self.want = Some(p);
     }
 
     /// Before a jump to `to` (None: somewhere): a stream without anything before
     /// its key frame is replaced by the whole one
     pub(crate) fn before_jump(&mut self, m: &Mpv, to: Option<f64>) {
+        self.jump = None;
         let Some(j) = &self.joined else { return };
         if to.is_some_and(|t| t > j.key.at) {
             return;
@@ -139,8 +147,20 @@ impl Switcher {
         if let Some(id) = track(m, &j.url) {
             let _ = m.set_property("vid", id);
             self.joined = None;
+            return;
         }
-        // (not added yet: `tick` sees where the jump went)
+        // Not added yet (only just switched over): mpv will land on the key frame
+        // instead, the first picture there is. The jump is made once it's there.
+        self.jump = to;
+        self.want.get_or_insert(Picture::Stream(j.url.clone()));
+        if !matches!(self.stage, Stage::Whole { .. }) {
+            self.whole(m);
+        }
+    }
+
+    /// Where to go on from with another track: where the sound is, or a jump was going
+    fn here(&mut self, m: &Mpv, s: &Snapshot) -> f64 {
+        self.jump.take().or_else(|| m.get_property("time-pos").ok()).unwrap_or(s.time_pos)
     }
 
     /// Ten times a second, or sooner if this asks for it (how long until the next)
@@ -156,7 +176,8 @@ impl Switcher {
 
     fn step(&mut self, m: &Mpv, s: &Snapshot, info: Option<&Arc<LinkInfo>>, wake: impl Fn() + Send + 'static) -> Option<Duration> {
         // The picture mpv is on (one that's starting isn't showing yet)
-        let on = m.get_property::<i64>("current-tracks/video/id").ok().map(|_| m.get_property::<String>("current-tracks/video/external-filename").unwrap_or_default());
+        let playing = m.get_property::<i64>("current-tracks/video/id").ok();
+        let on = playing.map(|_| m.get_property::<String>("current-tracks/video/external-filename").unwrap_or_default());
         if !matches!(self.stage, Stage::Starting { .. } | Stage::Whole { .. }) {
             self.shown = match (&self.joined, &on) {
                 (Some(j), Some(on)) if *on == j.edl => Some(j.url.clone()),
@@ -212,23 +233,24 @@ impl Switcher {
                 }
             }
             Stage::Waiting { j, since } => {
-                let left = j.key.at - s.time_pos;
-                if !in_reach(left) {
+                let Some(wait) = switch_in(j.key.at - s.time_pos, speed, j.key.lead) else {
                     self.look(m, s, url, speed, info, wake);
                     return None;
-                }
+                };
                 let Some(id) = track(m, &j.edl) else {
                     if since.elapsed() > Duration::from_secs(10) {
                         self.whole(m);
                     }
                     return None;
                 };
-                let wait = left / speed - j.key.lead;
                 if wait > 0.01 {
                     return Some(Duration::from_secs_f64(wait.min(1.0)));
                 }
                 let _ = m.set_property("vid", id);
-                self.joined = Some(j.clone());
+                let joined = self.joined.replace(j.clone());
+                // (another one picked before the last had shown: still what was
+                // playing before that)
+                self.before.get_or_insert((playing, joined));
                 self.stage = Stage::Starting { since: Instant::now() };
             }
             Stage::Starting { since } => {
@@ -237,8 +259,7 @@ impl Switcher {
                     self.done(m, &want);
                     return None;
                 };
-                let picture = m.get_property::<i64>("video-params/w").is_ok();
-                if picture && s.time_pos >= key.at {
+                if picture_showing(m) && s.time_pos >= key.at {
                     self.done(m, &want);
                 } else if s.time_pos < key.at - 5.0 || (!s.paused && since.elapsed().as_secs_f64() > key.lead + 3.0) {
                     // (jumped back, or it's so late that mpv may never catch up)
@@ -247,16 +268,29 @@ impl Switcher {
             }
             Stage::Whole { since } => {
                 if let Some(id) = track(m, url) {
-                    let at = m.get_property::<f64>("time-pos").unwrap_or(s.time_pos);
+                    let at = self.here(m, s);
                     let _ = m.set_property("vid", id);
                     let _ = m.command("seek", &[&format!("{at:.3}"), "absolute+exact"]);
                     self.joined = None;
                     self.done(m, &want);
                 } else if since.elapsed() > Duration::from_secs(8) {
-                    // It doesn't open: stay with what's playing
+                    // It doesn't open: stay with what's playing, or was before mpv
+                    // was switched over (with a jump to now: mpv would read a stream
+                    // added while playing from its start)
                     self.want = None;
                     self.stage = Stage::Idle;
                     self.failures += 1;
+                    if let Some((id, joined)) = self.before.take() {
+                        self.joined = joined;
+                        if let Some(id) = id {
+                            let at = self.here(m, s);
+                            let _ = m.set_property("vid", id);
+                            let _ = m.command("seek", &[&format!("{at:.3}"), "absolute+exact"]);
+                        } else {
+                            let _ = m.set_property("vid", "no");
+                        }
+                    }
+                    self.jump = None;
                 }
             }
         }
@@ -310,6 +344,8 @@ impl Switcher {
     /// and read-ahead), and have the whole stream at hand for a jump back
     fn done(&mut self, m: &Mpv, now: &Picture) {
         self.want = None;
+        self.before = None;
+        self.jump = None;
         self.stage = Stage::Idle;
         self.shown = match now {
             Picture::Off => None,
@@ -331,9 +367,25 @@ impl Switcher {
     }
 }
 
-/// Whether a key frame this far ahead can still be waited for, in seconds
+/// Whether a key frame this far ahead can still be waited for, in seconds of the
+/// video. (Down to the last moment: at 0.25x, mpv is only switched over 0.03 s
+/// before it.)
 fn in_reach(ahead: f64) -> bool {
-    (0.05..TOO_FAR).contains(&ahead)
+    ahead > 0.0 && ahead < TOO_FAR
+}
+
+/// How long until mpv is to be switched over, in seconds, for a key frame this far
+/// ahead in the video (None: it's not one to wait for)
+fn switch_in(ahead: f64, speed: f64, lead: f64) -> Option<f64> {
+    in_reach(ahead).then(|| ahead / speed - lead)
+}
+
+/// Whether the track mpv was switched to has shown a picture. Worked out from the
+/// pictures shown, so mpv has it only then. (Not "video-params": the size is known
+/// before anything is decoded, the rest once something is. A PC that can't catch up
+/// decodes on and on without showing any of it.)
+fn picture_showing(m: &Mpv) -> bool {
+    m.get_property::<f64>("estimated-vf-fps").is_ok()
 }
 
 /// The file's picture tracks: mpv's number, and the address of one added while
@@ -519,5 +571,108 @@ mod tests {
     fn key_frames_in_reach() {
         assert!(in_reach(3.0) && in_reach(0.3));
         assert!(!in_reach(-0.1) && !in_reach(0.0) && !in_reach(60.0));
+    }
+
+    /// The moment to switch isn't missed at any speed in the menu, by a tick that
+    /// comes a little late either
+    #[test]
+    fn switched_at_every_speed() {
+        for (speed, _) in crate::SPEEDS {
+            for lead in [0.08, 0.14, 0.36, 1.5] {
+                let mut ahead = 4.0 * speed;
+                loop {
+                    let wait = switch_in(ahead, speed, lead).unwrap_or_else(|| panic!("missed at {speed}x, {lead} s before"));
+                    if wait <= 0.01 {
+                        break;
+                    }
+                    ahead -= (wait.min(0.1) + 0.06) * speed;
+                }
+            }
+        }
+    }
+
+    /// A small video written out in its address: `frames` pictures, 25 a second
+    /// (these tests run the real mpv, without a window or sound)
+    fn video(frames: usize) -> String {
+        format!("memory://YUV4MPEG2 W16 H16 F25:1 C420\n{}", format!("FRAME\n{}", "a".repeat(384)).repeat(frames))
+    }
+
+    fn mpv_playing(url: &str) -> Mpv {
+        let m = Mpv::with_initializer(|init| {
+            for (k, v) in [("vo", "null"), ("ao", "null"), ("keep-open", "yes"), ("load-scripts", "no"), ("ytdl", "no")] {
+                init.set_property(k, v)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        m.command("loadfile", &[url]).unwrap();
+        landed(&m, &AtomicBool::new(false)).expect("the test video plays");
+        m
+    }
+
+    fn within_a_second(what: impl Fn() -> bool) -> bool {
+        (0..20).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            what()
+        })
+    }
+
+    /// mpv knows a track's size before it has any picture of it
+    #[test]
+    fn showing_only_with_a_picture() {
+        let m = mpv_playing(&video(250));
+        assert!(within_a_second(|| picture_showing(&m)));
+        m.command("video-add", &[&video(0), "select"]).unwrap();
+        assert!(!within_a_second(|| picture_showing(&m)), "no picture in it, but counted as showing");
+    }
+
+    /// A quality that doesn't open after mpv was switched over: back to the one before
+    #[test]
+    fn back_to_the_old_one() {
+        let m = mpv_playing(&video(250));
+        let key = KeyFrame { at: 5.0, start: 0.0, lead: 0.1, size: (16, 16), fps: 25.0 };
+        let j = Joined { edl: video(0), url: "http://127.0.0.1:1/gone".to_owned(), key };
+        m.command("video-add", &[&j.edl, "auto"]).unwrap();
+        let mut q = Switcher::new();
+        q.want = Some(Picture::Stream(j.url.clone()));
+        q.stage = Stage::Waiting { j, since: Instant::now() };
+        let s = Snapshot { time_pos: 4.92, duration: 10.0, ..Snapshot::default() };
+        q.step(&m, &s, None, || {});
+        assert_eq!(m.get_property::<i64>("vid").unwrap(), 2, "switched over");
+        q.stage = Stage::Whole { since: Instant::now() - Duration::from_secs(9) };
+        q.step(&m, &s, None, || {});
+        assert_eq!(q.failures, 1);
+        assert_eq!(m.get_property::<i64>("vid").unwrap(), 1, "back to the old one");
+        assert!(q.joined.is_none());
+    }
+
+    /// Jumping back just as mpv is switched over, before the whole stream is there
+    #[test]
+    fn a_jump_back_while_switching() {
+        let m = mpv_playing(&video(250));
+        m.set_property("time-pos", 4.7).unwrap();
+        let key = KeyFrame { at: 5.0, start: 0.0, lead: 0.1, size: (16, 16), fps: 25.0 };
+        let url = video(250);
+        let j = Joined { edl: joined_at(&url, &key), url: url.clone(), key };
+        m.command("video-add", &[&j.edl, "auto"]).unwrap();
+        let mut q = Switcher::new();
+        q.want = Some(Picture::Stream(url));
+        q.stage = Stage::Waiting { j, since: Instant::now() };
+        let tick = |q: &mut Switcher| {
+            std::thread::sleep(Duration::from_millis(20));
+            let time_pos = m.get_property("time-pos").unwrap();
+            q.step(&m, &Snapshot { time_pos, duration: 10.0, ..Snapshot::default() }, None, || {});
+        };
+        while !matches!(q.stage, Stage::Starting { .. }) {
+            tick(&mut q);
+        }
+        q.before_jump(&m, Some(1.0));
+        m.set_property("time-pos", 1.0).unwrap();
+        for _ in 0..50 {
+            tick(&mut q);
+        }
+        let at = m.get_property::<f64>("time-pos").unwrap();
+        assert!((1.0..3.0).contains(&at), "jumped to 1 s, but at {at}");
+        assert!(picture_showing(&m) && q.want.is_none());
     }
 }

@@ -119,6 +119,16 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   a video of minutes, minutes in, and YouTube's kind of files (fragmented MP4,
   10 MB requests). Nor by opening the link again (4 s of silence), nor mpv's
   `all_formats` (sound gaps).
+- **Quality changes, found the hard way (Dec 2026):** `estimated-vf-fps` is the sign
+  that a new track has *shown* a picture; `video-params` is there before (its size
+  before anything is decoded), so a PC that couldn't keep up looked done with the
+  picture frozen. Never `video-reload`: an added stream is read from the video's
+  start again (H froze the picture); setting `vd-lavc-threads` restarts the decoder
+  by itself. A jump to before the key frame lands on the key frame: until the whole
+  stream is there, `jump` remembers where it was going. If the new one doesn't open
+  after mpv was switched over: back to the old one (`before`). The tests in
+  quality.rs run the real mpv (under Wine, see above), on videos written out in
+  their address.
 - **GIF / WebP:** always loop (`wants_loop`), also in a playlist (a still
   picture never ends either). The picture bar's play / pause slides in to the
   left (0.3 s; out in 0.16 s), with a highlight sliding over to it (Kyle's
