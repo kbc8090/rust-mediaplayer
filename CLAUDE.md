@@ -49,6 +49,7 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   placement, single instance, file-type registration, cursors.
 - `src/render.rs`: mpv's drawing calls for the main picture (its render API).
 - `src/pace.rs`: smooth motion on a second screen: waiting for its refresh.
+- `src/heavy.rs`: 4K60 files start once their first picture is drawn, decoding ahead.
 - `src/quality.rs`: changing an online video's quality while it plays (mpv's side).
 - `src/files.rs`: which files open, folder listing and sorting, playlists,
   picture header checks.
@@ -189,6 +190,16 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   background mode, resting in between, and only until anything else is opened
   (`drop_playlist`). The playlist panel draws only the rows in view (5000 took 15 ms a
   frame). Kyle: leave the reading of the neighbouring pictures as it is.
+- **4K60 stuttering at its start (Dec 2026, Kyle: 10-12 pictures, 20-40 in a playlist):**
+  in a playlist, reading the other files' lengths started a decoder for each (80 ms of
+  every core). Now they're read at mpv's `on_preloaded` hook, before any decoder (1 ms,
+  same values for every kind of file). Alone: the clock started before the slow first
+  drawing. `heavy.rs` (local videos from 300 million pixels a second: 4K from 48 fps;
+  Kyle: everything else opens as before) keeps mpv paused until that's drawn, unseen by
+  the player (`Snapshot::paused`), and decodes 12 pictures ahead (`vd-queue`, software
+  decoding only). Measured with libmpv and a made-up slow drawing: 6-49 dropped before,
+  0-1 after, moving 0.1-0.2 s later. Wine here has no graphics card: 0.5 s per 4K
+  drawing, so dropped pictures can't be judged in the real player.
 - **A file that doesn't open** is reported like a link (`Snapshot::failed`): a note
   names it, and a playlist (or a folder playing on by itself) goes on. mpv never says
   `eof` for one, except a song that starts well and is noise after (at its end at 0:00,

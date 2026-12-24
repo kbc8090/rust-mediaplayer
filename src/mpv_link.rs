@@ -14,6 +14,7 @@
 
 use libmpv2::Mpv;
 use std::collections::HashMap;
+use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -198,16 +199,36 @@ struct HookEvent {
     id: u64,
 }
 
-/// Have mpv stop for a moment when a file doesn't open, before it moves on: its
-/// yt-dlp script throws yt-dlp's answer away then, and with it the reason. (Only
-/// for one that fails, after the script's own turn at 10: opening a file that
-/// works waits for nothing.)
-fn listen_for_failures(m: &Mpv) {
-    unsafe { mpv_hook_add(m.ctx.as_ptr().cast(), 0, c"on_load_fail".as_ptr(), 20) };
+/// Have mpv stop at this point of opening a file (its "hooks") until `leave_hook`
+pub(crate) fn add_hook(m: &Mpv, name: &'static CStr, priority: i32) {
+    unsafe { mpv_hook_add(m.ctx.as_ptr().cast(), 0, name.as_ptr(), priority) };
 }
 
-/// mpv is waiting at that hook
-fn a_file_failed(m: &Mpv, id: u64, failed: &FailedToOpen) {
+/// Whether mpv is waiting at a hook: which one, and the number for `leave_hook`
+pub(crate) fn hook_reached(event: &libmpv2::events::Event) -> Option<(&'static CStr, u64)> {
+    let libmpv2::events::Event::Deprecated(e) = event else { return None };
+    if e.event_id as u32 != EVENT_HOOK || e.data.is_null() {
+        return None;
+    }
+    let hook = unsafe { &*e.data.cast::<HookEvent>() };
+    // (its name goes with the event; only these are ever asked for)
+    let name = unsafe { CStr::from_ptr(hook.name) };
+    Some((if name == ON_FAIL { ON_FAIL } else { ON_PRELOADED }, hook.id))
+}
+
+pub(crate) fn leave_hook(m: &Mpv, id: u64) {
+    unsafe { mpv_hook_continue(m.ctx.as_ptr().cast(), id) };
+}
+
+/// A file didn't open, and mpv hasn't moved on yet: its yt-dlp script throws yt-dlp's
+/// answer away then, and with it the reason. (Only for one that fails, after the
+/// script's own turn at 10: opening a file that works doesn't wait for this.)
+const ON_FAIL: &CStr = c"on_load_fail";
+/// A file is open, its tracks known, but no decoder has started yet
+pub(crate) const ON_PRELOADED: &CStr = c"on_preloaded";
+
+/// mpv is waiting at `ON_FAIL`
+fn a_file_failed(m: &Mpv, failed: &FailedToOpen) {
     // (-1: this was replaced by another file while it opened)
     let current = m.get_property::<i64>("playlist-playing-pos").is_ok_and(|p| p >= 0);
     if current {
@@ -215,7 +236,6 @@ fn a_file_failed(m: &Mpv, id: u64, failed: &FailedToOpen) {
         let answer = if link { m.get_property::<String>(crate::online::YTDL_RESULT).unwrap_or_default() } else { String::new() };
         *failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(answer);
     }
-    unsafe { mpv_hook_continue(m.ctx.as_ptr().cast(), id) };
 }
 
 pub struct MpvLink {
@@ -256,16 +276,18 @@ impl MpvLink {
         }
         let (tx, rx) = mpsc::channel();
         let gave_up = FailedToOpen::default();
+        let start = Arc::new(crate::heavy::Start::default());
         // mpv's events, on a thread of their own (only two things are listened
         // for: a file's first picture being ready, see PLAYBACK_RESTARTS and
-        // RESTART, and a file that doesn't open, see listen_for_failures). mpv
+        // RESTART, and a file that doesn't open, see ON_FAIL). mpv
         // takes calls from any thread, so this waits without holding the lock.
         if let Some(guard) = (!lite).then(|| mpv.lock().ok()).flatten() {
             // (mpv lives as long as the player: it's never dropped, the process
             // just ends)
             let events: &'static Mpv = unsafe { std::mem::transmute::<&Mpv, &'static Mpv>(&*guard) };
-            listen_for_failures(events);
-            let (wake, failed) = (tx.clone(), gave_up.clone());
+            add_hook(events, ON_FAIL, 20);
+            add_hook(events, ON_PRELOADED, 0);
+            let (wake, failed, start) = (tx.clone(), gave_up.clone(), start.clone());
             let _ = std::thread::Builder::new().name("mpv-events".into()).spawn(move || loop {
                 match events.wait_event(1.0) {
                     Some(Ok(libmpv2::events::Event::PlaybackRestart)) => {
@@ -281,14 +303,25 @@ impl MpvLink {
                             *RESTART.lock().unwrap_or_else(|e| e.into_inner()) = (path, w, h, rotate);
                         }
                         PLAYBACK_RESTARTS.fetch_add(1, Ordering::Relaxed);
+                        start.ready();
                         // (the position now, for the seek bar)
                         let _ = wake.send(Job::Wake);
                     }
-                    Some(Ok(libmpv2::events::Event::Deprecated(e))) if e.event_id as u32 == EVENT_HOOK && !e.data.is_null() => {
-                        let id = unsafe { (*e.data.cast::<HookEvent>()).id };
-                        a_file_failed(events, id, &failed);
-                    }
                     Some(Ok(libmpv2::events::Event::Shutdown)) => break,
+                    Some(Ok(event)) => {
+                        if let Some((hook, id)) = hook_reached(&event) {
+                            if hook == ON_FAIL {
+                                a_file_failed(events, &failed);
+                            } else {
+                                start.preloaded(events);
+                            }
+                            leave_hook(events, id);
+                            // (a heavy video's first picture is looked for from now on)
+                            if start.holds() {
+                                let _ = wake.send(Job::Wake);
+                            }
+                        }
+                    }
                     _ => {}
                 }
             });
@@ -299,7 +332,7 @@ impl MpvLink {
         let (st, wi, wd, wake) = (state.clone(), want_info.clone(), want_devices.clone(), tx.clone());
         std::thread::Builder::new()
             .name("mpv-link".into())
-            .spawn(move || run(mpv, rx, wake, st, wi, wd, gave_up, lite))
+            .spawn(move || run(mpv, rx, wake, st, wi, wd, gave_up, start, lite))
             .expect("could not start the mpv worker thread");
         Self { tx, state, want_info, want_devices }
     }
@@ -360,7 +393,7 @@ const RESIZE_SETTINGS: [(&str, &str); 2] = [("dither-depth", "no"), ("correct-do
 const REST_AFTER: Duration = Duration::from_millis(1500);
 
 #[allow(clippy::too_many_arguments)]
-fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, state: Arc<Mutex<Arc<Snapshot>>>, want_info: Arc<AtomicBool>, want_devices: Arc<AtomicBool>, gave_up: FailedToOpen, lite: bool) {
+fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, state: Arc<Mutex<Arc<Snapshot>>>, want_info: Arc<AtomicBool>, want_devices: Arc<AtomicBool>, gave_up: FailedToOpen, start: Arc<crate::heavy::Start>, lite: bool) {
     let mut resize_saved: Option<Vec<(String, String)>> = None;
     let mut dev = DeviceState::default();
     // Chapters are re-read only when the file or the chapter count changes
@@ -390,6 +423,8 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
     // Changing a link's quality, and how soon that has something to do
     let mut quality = crate::quality::Switcher::new();
     let mut quality_next: Option<Duration> = None;
+    // A heavy video waits for its first picture to be drawn (see heavy.rs)
+    let mut held = false;
     // Nothing moves by itself (paused, a picture, or nothing open), and since when nothing has
     // been asked of mpv
     let mut resting = false;
@@ -401,6 +436,7 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
         let rest = resting && last_job.elapsed() > REST_AFTER;
         let tick = Duration::from_millis(if quick { 25 } else if rest { 500 } else { 100 });
         let tick = quality_next.map_or(tick, |t| t.min(tick));
+        let tick = if held { Duration::from_millis(4) } else { tick };
         let mut jobs = Vec::new();
         match rx.recv_timeout(tick) {
             Ok(job) => jobs.push(job),
@@ -436,7 +472,9 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
                         if name == "time-pos" {
                             quality.before_jump(&m, value.parse().ok());
                         }
-                        let _ = m.set_property(&name, value.as_str());
+                        if !(name == "pause" && start.pause(value == "yes")) {
+                            let _ = m.set_property(&name, value.as_str());
+                        }
                     }
                     if name == "pause" && value == "no" {
                         // Until it moves (a moment later), for the seek bar
@@ -444,6 +482,11 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
                         quick_until = Some(quick_until.map_or(soon, |t| t.max(soon)));
                     }
                     if name == "hwdec" {
+                        // (the graphics card has only so many pictures to fill: none
+                        // decoded ahead)
+                        if value != "no" {
+                            let _ = m.set_property("vd-queue-max-samples", 1_i64);
+                        }
                         // New decoding method: check the fallback again
                         fallback_check = (String::new(), Instant::now(), false);
                     }
@@ -491,7 +534,13 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
                         quality.before_jump(&m, to.and_then(|t| t.parse().ok()));
                     }
                     let args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-                    let _ = m.command(&name, &args);
+                    if name == "loadfile" {
+                        start.replace(&m, || {
+                            let _ = m.command(&name, &args);
+                        });
+                    } else {
+                        let _ = m.command(&name, &args);
+                    }
                 }
                 Job::ResizeMode(true) => {
                     if resize_saved.is_none() {
@@ -528,6 +577,8 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
             }
         }
 
+        held = start.tick(&m);
+
         // (the thumbnails' mpv: only what they read, not some 30 properties a tick)
         if lite {
             let s = Snapshot {
@@ -553,7 +604,7 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
             time_pos: m.get_property::<f64>("time-pos").unwrap_or(0.0),
             duration: m.get_property::<f64>("duration").unwrap_or(0.0),
             volume: m.get_property::<f64>("volume").unwrap_or(0.0),
-            paused: m.get_property::<bool>("pause").unwrap_or(true),
+            paused: m.get_property::<bool>("pause").unwrap_or(true) && !start.holds(),
             moving: !m.get_property::<bool>("core-idle").unwrap_or(true),
             muted: m.get_property::<bool>("mute").unwrap_or(false),
             eof: m.get_property::<bool>("eof-reached").unwrap_or(false),

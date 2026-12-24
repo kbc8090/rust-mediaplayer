@@ -1,0 +1,272 @@
+//! A smoother start for videos an older PC only just keeps up with (4K at 60 fps).
+//!
+//! mpv starts the sound and the clock as soon as the first picture is decoded. Drawing
+//! that one takes much longer than the ones after it (the graphics driver prepares its
+//! programs and textures), so the video began behind, and dropped pictures to catch up
+//! while its decoder was still getting going. So for these videos mpv waits, paused,
+//! until the first picture is drawn, and decodes a few pictures ahead all along.
+//! Measured with 4K60 VP9 on 4 cores, 0.1-0.2 s for the first drawing: 6-49 pictures
+//! dropped at the start before, 0-1 now; it moves 0.1-0.2 s later.
+//!
+//! Every other video, and links, start as they always did.
+
+use libmpv2::Mpv;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// Pictures a second times their size, from which a video counts as heavy: 4K from
+/// 48 fps on, not 4K at 30 or 1440p at 60
+const HEAVY: f64 = 300e6;
+
+/// Pictures decoded ahead (12 MB each at 4K, twice that in 10 bits, and at most this much)
+const AHEAD: [(&str, &str); 4] = [
+    ("vd-queue-enable", "yes"),
+    ("vd-queue-max-samples", "12"),
+    ("vd-queue-max-secs", "1"),
+    ("vd-queue-max-bytes", "192MiB"),
+];
+
+/// Not drawn this long after its first picture was ready (the window is minimized): it
+/// starts anyway
+const UNDRAWN: Duration = Duration::from_millis(500);
+/// And whatever happens, it doesn't wait longer than this
+const LONGEST: Duration = Duration::from_secs(3);
+
+/// The window's thread is having mpv draw a picture that's waited for; how many of those
+/// it has drawn; and one is waited for
+static DRAWING: AtomicBool = AtomicBool::new(false);
+static DRAWN: AtomicU32 = AtomicU32::new(0);
+static WAITING: AtomicBool = AtomicBool::new(false);
+
+fn is_heavy(w: i64, h: i64, fps: f64) -> bool {
+    // (a file that doesn't say its frame rate: it may well be 60)
+    let fps = if fps > 0.0 { fps } else { 60.0 };
+    w.max(0) as f64 * h.max(0) as f64 * fps >= HEAVY
+}
+
+/// Whether a video waits for its first picture to be drawn
+pub fn waiting() -> bool {
+    WAITING.load(Ordering::SeqCst)
+}
+
+/// Lasts as long as mpv draws that picture
+pub struct Drawing;
+
+pub fn drawing() -> Drawing {
+    DRAWING.store(true, Ordering::SeqCst);
+    Drawing
+}
+
+impl Drop for Drawing {
+    fn drop(&mut self) {
+        DRAWN.fetch_add(1, Ordering::SeqCst);
+        DRAWING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// A heavy video held (paused) until its first picture is drawn
+struct Held {
+    since: Instant,
+    /// When its first picture was ready to be drawn
+    ready: Option<Instant>,
+    /// `DRAWN` as it opened
+    drawn: u32,
+    /// It should play then. (Not if mpv was paused already: after a video's end, say,
+    /// and the player's "play" for this one still has to come.)
+    play: bool,
+}
+
+/// Shared by the thread that talks to mpv and the one that gets its events
+#[derive(Default)]
+pub struct Start {
+    held: Mutex<Option<Held>>,
+}
+
+impl Start {
+    fn lock(&self) -> MutexGuard<'_, Option<Held>> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A file is open, its decoders not started yet (mpv waits meanwhile)
+    pub fn preloaded(&self, m: &Mpv) {
+        if !opens_heavy(m) {
+            return;
+        }
+        let mut held = self.lock();
+        // (-1: another file was opened meanwhile)
+        if m.get_property::<i64>("playlist-playing-pos").is_ok_and(|p| p < 0) {
+            return;
+        }
+        // (not with the graphics card decoding: it has only so many pictures to fill)
+        if m.get_property::<String>("hwdec").is_ok_and(|h| h == "no") {
+            for (name, value) in AHEAD {
+                let _ = m.set_property(&format!("file-local-options/{name}"), value);
+            }
+        }
+        let paused = m.get_property::<bool>("pause").unwrap_or(false);
+        let _ = m.set_property("pause", "yes");
+        *held = Some(Held { since: Instant::now(), ready: None, drawn: DRAWN.load(Ordering::SeqCst), play: !paused });
+        WAITING.store(true, Ordering::SeqCst);
+    }
+
+    /// mpv says playback (re)starts: the first picture is ready
+    pub fn ready(&self) {
+        if let Some(h) = self.lock().as_mut() {
+            h.ready.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Paused or played by the player. True: nothing to tell mpv, which is held.
+    pub fn pause(&self, on: bool) -> bool {
+        let mut held = self.lock();
+        let Some(h) = held.as_mut() else { return false };
+        if on {
+            Self::forget(&mut held);
+        } else {
+            h.play = true;
+        }
+        true
+    }
+
+    /// Have mpv open something (`open`): what was held isn't any more
+    pub fn replace(&self, m: &Mpv, open: impl FnOnce()) {
+        let mut held = self.lock();
+        open();
+        if held.as_ref().is_some_and(|h| h.play) {
+            let _ = m.set_property("pause", "no");
+        }
+        Self::forget(&mut held);
+    }
+
+    /// Let it play if its first picture is drawn. True: still held, look again soon.
+    pub fn tick(&self, m: &Mpv) -> bool {
+        let mut held = self.lock();
+        let Some(h) = held.as_ref() else { return false };
+        let drawn = !DRAWING.load(Ordering::SeqCst)
+            && h.ready.is_some_and(|r| DRAWN.load(Ordering::SeqCst) != h.drawn || r.elapsed() > UNDRAWN);
+        if !drawn && h.since.elapsed() < LONGEST {
+            return true;
+        }
+        if h.play {
+            let _ = m.set_property("pause", "no");
+        }
+        Self::forget(&mut held);
+        false
+    }
+
+    /// mpv is paused only because the video is held: not for the player to show
+    pub fn holds(&self) -> bool {
+        self.lock().as_ref().is_some_and(|h| h.play)
+    }
+
+    fn forget(held: &mut Option<Held>) {
+        *held = None;
+        WAITING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Whether the file being opened is a heavy video (never a link, a picture or a song)
+fn opens_heavy(m: &Mpv) -> bool {
+    use crate::files::{media_kind, MediaKind};
+    let path = m.get_property::<String>("path").unwrap_or_default();
+    if crate::online::is_url(&path) || matches!(media_kind(&path), Some(MediaKind::Image | MediaKind::Music)) {
+        return false;
+    }
+    let count = m.get_property::<i64>("track-list/count").unwrap_or(0);
+    (0..count).any(|i| {
+        let of = |what: &str| format!("track-list/{i}/{what}");
+        let size = |what: &str| m.get_property::<i64>(&of(what)).unwrap_or(0);
+        // (not a cover)
+        is_heavy(size("demux-w"), size("demux-h"), m.get_property::<f64>(&of("demux-fps")).unwrap_or(0.0))
+            && !m.get_property::<bool>(&of("image")).unwrap_or(false)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mpv_link::MpvLink;
+    use libmpv2::Mpv;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    #[test]
+    fn which_videos_are_heavy() {
+        for (w, h, fps) in [(3840, 2160, 60.0), (2160, 3840, 59.94), (3840, 2160, 50.0), (3840, 1600, 60.0), (2560, 1440, 120.0)] {
+            assert!(is_heavy(w, h, fps), "{w} x {h}, {fps}");
+        }
+        for (w, h, fps) in [(3840, 2160, 23.976), (3840, 2160, 30.0), (2560, 1440, 60.0), (1920, 1080, 60.0), (1920, 1080, 0.0), (0, 0, 60.0)] {
+            assert!(!is_heavy(w, h, fps), "{w} x {h}, {fps}");
+        }
+        // (a 4K file that doesn't say: it may well be)
+        assert!(is_heavy(3840, 2160, 0.0));
+    }
+
+    /// A 4K60 video starts once its first picture is drawn; others at once. (The real
+    /// mpv; the drawing is the test's.)
+    #[test]
+    fn a_heavy_video_waits_for_its_first_picture() {
+        const BIG: &str = "av://lavfi:color=s=3840x2160:r=60";
+        const SMALL: &str = "av://lavfi:color=s=64x64:r=60";
+        let mpv = Mpv::with_initializer(|init| {
+            for (k, v) in [("vo", "null"), ("ao", "null"), ("idle", "yes"), ("load-scripts", "no"), ("ytdl", "no")] {
+                init.set_property(k, v)?;
+            }
+            Ok(())
+        });
+        let mpv = Arc::new(Mutex::new(mpv.unwrap()));
+        let link = MpvLink::start(mpv.clone());
+        let get = |name: &str| mpv.lock().unwrap().get_property::<String>(name).unwrap_or_default();
+        let wait_for = |what: &dyn Fn() -> bool| {
+            let since = Instant::now();
+            while !what() {
+                assert!(since.elapsed() < Duration::from_secs(10), "waited too long");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let open = |file: &str| {
+            link.command("loadfile", &[file, "replace"]);
+            link.set("pause", "no"); // (as the player does)
+        };
+        // Open, its first picture ready, but not drawn yet
+        let open_big = || {
+            open(BIG);
+            wait_for(&|| get("path") == BIG && get("dwidth") == "3840");
+        };
+        let moves = || link.snapshot().moves(BIG);
+
+        open_big();
+        let first = drawing();
+        std::thread::sleep(UNDRAWN + Duration::from_millis(300)); // (a slow drawing is waited for)
+        assert!(!moves(), "it started before its picture was drawn");
+        assert!(!link.snapshot().paused, "the player shows it as paused");
+        assert_eq!(get("vd-queue-enable"), "yes");
+        drop(first);
+        let drawn = Instant::now();
+        wait_for(&moves);
+        assert!(drawn.elapsed() < Duration::from_millis(100));
+
+        // Paused meanwhile: it stays paused, until it's played
+        open_big();
+        link.set("pause", "yes");
+        wait_for(&|| link.snapshot().paused);
+        drop(drawing());
+        std::thread::sleep(UNDRAWN + Duration::from_millis(300));
+        assert!(link.snapshot().paused && !moves());
+        link.set("pause", "no");
+        wait_for(&moves);
+
+        // Nothing drawn at all (minimized): it plays anyway
+        open_big();
+        wait_for(&moves);
+
+        // Another one opened meanwhile, and one that isn't heavy: at once
+        open_big();
+        open(SMALL);
+        let asked = Instant::now();
+        wait_for(&|| link.snapshot().moves(SMALL));
+        assert!(asked.elapsed() < UNDRAWN);
+        assert_eq!(get("vd-queue-enable"), "no");
+    }
+}

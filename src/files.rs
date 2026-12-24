@@ -677,7 +677,7 @@ fn archive_entries(archive: &str) -> Option<Vec<String>> {
 
 /// A separate mpv that shows and plays nothing, for looking into files (an
 /// archive's list, a playlist entry's length)
-pub(crate) fn quiet_mpv() -> Option<libmpv2::Mpv> {
+fn quiet_mpv() -> Option<libmpv2::Mpv> {
     libmpv2::Mpv::with_initializer(|init| {
         for (k, v) in [
             ("config", "no"),
@@ -714,29 +714,48 @@ pub(crate) fn quiet_mpv() -> Option<libmpv2::Mpv> {
     .ok()
 }
 
-/// A file's length (and, with `title`, its title tag), as `mpv` (a quiet one)
+/// The quiet mpv for `media_length`
+pub(crate) fn length_mpv() -> Option<libmpv2::Mpv> {
+    let mpv = quiet_mpv()?;
+    crate::mpv_link::add_hook(&mpv, crate::mpv_link::ON_PRELOADED, 0);
+    Some(mpv)
+}
+
+/// A file's length (and, with `title`, its title tag), as `mpv` (from `length_mpv`)
 /// finds them when it opens the file: for the playlist panel's videos, and
 /// anything inside an archive (Symphonia reads songs on disk). Gives up after
 /// 3 s: a compressed video in a zip with its index at the end means unpacking
 /// all of it.
 pub(crate) fn media_length(mpv: &libmpv2::Mpv, path: &str, title: bool) -> (Option<String>, Option<f64>) {
+    use crate::mpv_link::{hook_reached, leave_hook};
     use libmpv2::events::Event;
-    // (with no picture or sound chosen, mpv ends the file before it counts as
-    // opened: none of its length)
-    let _ = mpv.set_property("vid", "auto");
-    let _ = mpv.set_property("aid", "auto");
     if mpv.command("loadfile", &[path]).is_err() {
         return (None, None);
     }
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    // Read where mpv has opened the file and is about to start its decoders. With no
+    // picture or sound chosen it starts none, and the file ends there. (Waiting until
+    // it counts as opened takes a decoder: for a 4K video, 80 ms of every core, and the
+    // video playing dropped frames.)
     let mut found = (None, None);
+    let mut until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut stopped = false;
     loop {
         let left = until.saturating_duration_since(std::time::Instant::now()).as_secs_f64();
         if left <= 0.0 {
-            break;
+            if stopped {
+                break;
+            }
+            // Too slow: stopped, and its "ended" waited for, else that would be taken
+            // for the next file's
+            let _ = mpv.command("stop", &[]);
+            until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            stopped = true;
+            continue;
         }
         match mpv.wait_event(left.min(0.5)) {
-            Some(Ok(Event::FileLoaded)) => {
+            Some(Ok(Event::EndFile(_))) | Some(Ok(Event::Shutdown)) | Some(Err(_)) => break,
+            Some(Ok(event)) => {
+                let Some((_, id)) = hook_reached(&event) else { continue };
                 let secs = mpv.get_property::<f64>("duration").ok().filter(|s| s.is_finite() && *s > 0.0);
                 let name = title
                     .then(|| mpv.get_property::<String>("metadata/by-key/title").ok())
@@ -744,22 +763,9 @@ pub(crate) fn media_length(mpv: &libmpv2::Mpv, path: &str, title: bool) -> (Opti
                     .map(|t| t.trim().to_owned())
                     .filter(|t| !t.is_empty());
                 found = (name, secs);
-                break;
+                leave_hook(mpv, id);
             }
-            // (it didn't open)
-            Some(Ok(Event::EndFile(_))) => return (None, None),
-            Some(Err(_)) | Some(Ok(Event::Shutdown)) => return (None, None),
-            _ => {}
-        }
-    }
-    // Stopped, and its "ended" waited for: it mustn't be taken for the next
-    // file's
-    let _ = mpv.command("stop", &[]);
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while std::time::Instant::now() < until {
-        match mpv.wait_event(0.25) {
-            Some(Ok(Event::EndFile(_))) | Some(Ok(Event::Shutdown)) | Some(Err(_)) => break,
-            _ => {}
+            None => {}
         }
     }
     found
@@ -1064,6 +1070,33 @@ fn parse_exif(t: &[u8]) -> PhotoDetails {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file's length and title, without a decoder being started for them: for a 4K
+    /// video those took the processor from the one playing. (The real mpv, by its log.)
+    #[test]
+    fn a_length_needs_no_decoder() {
+        // (2 seconds of silence, called "Quiet")
+        let mut wav = b"RIFF\xA2\x3E\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1F\0\0\x40\x1F\0\0\x01\0\x08\0".to_vec();
+        wav.extend_from_slice(b"LIST\x12\0\0\0INFOINAM\x06\0\0\0Quiet\0data\x80\x3E\0\0");
+        wav.resize(wav.len() + 16000, 0x80);
+        let temp = |name: &str| std::env::temp_dir().join(format!("rmp-length-{}-{name}", std::process::id())).to_string_lossy().into_owned();
+        let (song, gone, log) = (temp("a.wav"), temp("gone.wav"), temp("log.txt"));
+        std::fs::write(&song, wav).unwrap();
+        let mpv = length_mpv().unwrap();
+        mpv.set_property("log-file", log.as_str()).unwrap();
+        for _ in 0..3 {
+            assert_eq!(media_length(&mpv, &song, true), (Some("Quiet".to_owned()), Some(2.0)));
+            assert_eq!(media_length(&mpv, &gone, true), (None, None));
+        }
+        assert_eq!(media_length(&mpv, &song, false), (None, Some(2.0)));
+        drop(mpv);
+        let said = std::fs::read_to_string(&log).unwrap();
+        assert!(said.contains("a.wav"), "mpv's log is empty");
+        assert!(!said.contains("Opening decoder"), "a decoder was started");
+        for file in [song, log] {
+            let _ = std::fs::remove_file(file);
+        }
+    }
 
     /// What a dropped folder or an opened playlist plays
     #[test]

@@ -5,6 +5,7 @@ use libmpv2::Mpv;
 use egui_glow::glow::{self, HasContext};
 mod adjust;
 mod glass;
+mod heavy;
 mod mpv_link;
 mod splash;
 mod taskbar;
@@ -174,7 +175,14 @@ unsafe fn paint_video(gl: &glow::Context, rc: &Renderer, x: i32, y: i32, w: i32,
         let size_changed = VIDEO_SIZE.with(|s| s.replace((w, h)) != (w, h));
         let drew = fresh || new_frame || size_changed || WIN_MISSED.with(|m| m.get());
         if drew {
+            // (a heavy video waits for its first picture: on the graphics card for good,
+            // not just handed to the driver. Not the drawing before there is one.)
+            let first = (new_frame && heavy::waiting()).then(heavy::drawing);
             rc.draw(v.fbo.0.get() as i32, w, h);
+            if first.is_some() {
+                gl.finish();
+            }
+            drop(first);
             if new_frame {
                 WIN_FRAMES.with(|f| f.set(f.get().wrapping_add(1)));
             }
@@ -1948,7 +1956,7 @@ impl FluentMediaPlayer {
                     let visualizer::SongInfo { title, secs, .. } = taskbar::in_background(|| visualizer::song_info(p));
                     (title, secs)
                 } else {
-                    let Some(mpv) = probe.get_or_insert_with(files::quiet_mpv) else { continue };
+                    let Some(mpv) = probe.get_or_insert_with(files::length_mpv) else { continue };
                     let since = std::time::Instant::now();
                     let got = files::media_length(mpv, p, kind == Some(MediaKind::Music));
                     std::thread::sleep(since.elapsed().min(std::time::Duration::from_millis(500)));
