@@ -284,6 +284,13 @@ gain: scale / dscale "not separate" (dscale is hermite, High Quality doesn't tou
 the repeat setting while an arrow is held (harmless, tried both ways), headers read twice
 (0.1 ms), the neighbours' reading (Kyle keeps it; it's what makes the hard disk bearable).
 
+One of cold launches (each tried in a test copy, in turns): Explorer's answer was done
+already; the fonts are now waited for after mpv has started (20 ms, only when they're read
+later than the window is made). No gain: yt-dlp's script only for links (1 ms), opening the
+file before the window's first frame, no `gl.finish()` on the first picture (it's needed),
+reading the folder later (none with 5000 videos in it; mpv lists that folder itself, for
+subtitles, and next / previous would come late), the shader folder's removal (0.04 ms).
+
 ## Files from Explorer, and the window (Dec 2026, after a review of taskbar.rs)
 
 - **Several files opened together** start the player once per file. The later ones wait

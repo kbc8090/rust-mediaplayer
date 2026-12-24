@@ -1363,10 +1363,6 @@ fn gl_proc_address(_ctx: &*mut std::ffi::c_void, name: &str) -> *mut std::ffi::c
 
 impl FluentMediaPlayer {
     fn new(cc: &eframe::CreationContext<'_>, startup: Startup) -> Self {
-        // (the fonts were read from disk while the window was being made, see main)
-        let (base_fonts, caption_font, start_fonts) = startup.fonts.join().unwrap_or_else(|_| read_fonts());
-        let fonts = fonts::FontState::new(base_fonts, caption_font != CaptionFont::None, start_fonts);
-        cc.egui_ctx.set_fonts(fonts.definitions());
         // (as egui 0.27 drew: shapes where they're put. Newer egui moves rectangles
         // and straight lines onto whole pixels, which would shift the player's
         // carefully placed 1 px edges by half a pixel and blur them)
@@ -1493,6 +1489,12 @@ impl FluentMediaPlayer {
         });
 
         let adjust = adjust::Adjust::load(&adjust_path());
+        // The fonts were read from disk while the window and mpv were being made (see
+        // main). Waited for only now: nothing before this needs them, and a slow disk
+        // (the first launch after Windows starts) would hold up mpv as well.
+        let (base_fonts, caption_font, start_fonts) = startup.fonts.join().unwrap_or_else(|_| read_fonts());
+        let fonts = fonts::FontState::new(base_fonts, caption_font != CaptionFont::None, start_fonts);
+        cc.egui_ctx.set_fonts(fonts.definitions());
         let mut app = Self {
             mpv: mpv.clone(),
             link,
