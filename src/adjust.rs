@@ -266,7 +266,9 @@ impl Adjust {
     /// AMD card (random specks and stripes, new ones each time it was drawn at
     /// another size). Without it, it's drawn as a JPEG's colours are. The
     /// picture is unchanged (where it's solid, to the bit); see-through parts
-    /// show the grey around them, as they did.
+    /// show the grey around them, as they did. (It takes a while on the processor, 0.08 s
+    /// for 12 million pixels, so only where needed, see `needs_flatten`. In "gbrp", where
+    /// each colour is kept apart, it took 0.05 s more, to change the picture there and back.)
     /// `turn`: degrees clockwise to turn it here, after mirroring (only a HEIC /
     /// AVIF grid photo, see files::heif_grid_turn; everything else is turned by
     /// mpv's video-rotate)
@@ -274,7 +276,7 @@ impl Adjust {
         let mut f: Vec<String> = Vec::new();
         if flatten {
             f.push(format!(
-                "split[a][b];[b]format=gbrp,drawbox=c=0x{:02X}{:02X}{:02X}@1:t=fill[bg];[bg][a]overlay=format=gbrp,format=gbrp",
+                "split[a][b];[b]format=rgb24,drawbox=c=0x{:02X}{:02X}{:02X}@1:t=fill[bg];[bg][a]overlay=format=rgb,format=rgb24",
                 crate::PICTURE_GREY.0,
                 crate::PICTURE_GREY.1,
                 crate::PICTURE_GREY.2

@@ -89,8 +89,12 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   for good) and the home screen no longer redraw four times a second: only to hide the
   mouse and the bars (`still_wake`). Measuring this under Wine: count redraws, not
   CPU; any winit window, even an empty one, takes half a core there.
-- **PNG/WebP with transparency:** flattened onto the grey background by a
-  video filter first. The AMD driver speckled RGBA pictures without it.
+- **Pictures with transparency:** flattened onto the grey background by a
+  video filter first. The AMD driver speckled RGBA pictures without it. It's slow (12 MP:
+  0.14 s, more than opening a BMP), so since Dec 2026 only for files whose header says
+  they may have it (`may_have_alpha`: PNG, WebP, JPEG XL, TIFF, BMP; in doubt, yes), and
+  in rgb24, not gbrp (0.05 s less, same look). BMP 217 → 77 ms, TIFF 264 → 108, JPEG XL
+  265 → 122, RGBA PNG 319 → 265. JPEGs never had it.
 - **Grey background** for pictures: #2B2C30.
 - **Hardware decoding** is off by default: software starts files faster, the
   RX 570 can't decode AV1, and AMD hardware decoding garbled frames.
@@ -263,6 +267,11 @@ early-boot panics, Space after seeking at the end, the full-screen seek drag,
 settings read once at startup, fonts read on their own thread (`Startup`).
 Left unless Kyle notices: settings `sync_all` on the UI thread, glass textures
 remade when two frosted panels of different sizes show together.
+
+One of picture loading: only the transparency step (above) was worth doing. Wrong or no
+gain: scale / dscale "not separate" (dscale is hermite, High Quality doesn't touch it),
+the repeat setting while an arrow is held (harmless, tried both ways), headers read twice
+(0.1 ms), the neighbours' reading (Kyle keeps it; it's what makes the hard disk bearable).
 
 ## Files from Explorer, and the window (Dec 2026, after a review of taskbar.rs)
 

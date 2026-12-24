@@ -451,18 +451,29 @@ fn heif_meta_grid_turn(meta: &[u8]) -> Option<GridView> {
 }
 
 /// Whether a picture reaches mpv's drawing with a transparency channel, as far
-/// as its first bytes tell (a PNG or WebP's header). Not whether it looks
-/// see-through: an all-solid RGBA PNG has the channel all the same, and mpv
-/// turns palette PNGs and lossless WebPs into a format with one. Any other type,
-/// a file inside an archive or online, or one that can't be read or
-/// understood: it may.
+/// as its first bytes tell (the header of a PNG, WebP, JPEG XL, TIFF or BMP). Not
+/// whether it looks see-through: an all-solid RGBA PNG has the channel all the same,
+/// and mpv turns palette pictures and lossless WebPs into a format with one. Any
+/// other type (a GIF always has it), a file inside an archive or online, or one that
+/// can't be read or understood: it may.
 pub(crate) fn may_have_alpha(path: &str) -> bool {
-    let png = has_ext(path, &["png"]);
-    if !(png || has_ext(path, &["webp"])) || !on_disk(path) {
+    if !on_disk(path) {
         return true;
     }
-    let Some(head) = head_of(path) else { return true };
-    let says = if png { png_alpha(&head) } else { webp_alpha(&head) };
+    let head = |says: fn(&[u8]) -> Option<bool>| head_of(path).and_then(|b| says(&b));
+    let says = if has_ext(path, &["png"]) {
+        head(png_alpha)
+    } else if has_ext(path, &["webp"]) {
+        head(webp_alpha)
+    } else if has_ext(path, &["jxl"]) {
+        head(jxl_alpha)
+    } else if has_ext(path, &["bmp"]) {
+        head(bmp_alpha)
+    } else if has_ext(path, &["tif", "tiff"]) {
+        tiff_alpha(path)
+    } else {
+        None
+    };
     says.unwrap_or(true)
 }
 
@@ -559,6 +570,137 @@ fn webp_alpha(b: &[u8]) -> Option<bool> {
         i = i.checked_add(8 + len + (len & 1))?;
     }
     None
+}
+
+/// A BMP: 24 or 16 bits per dot have no room for it. (32 can; fewer are a palette.)
+/// None: not a BMP.
+fn bmp_alpha(b: &[u8]) -> Option<bool> {
+    if b.get(..2)? != b"BM" {
+        return None;
+    }
+    // (after the header's own size: 12 in OS/2's old kind, whose numbers are shorter)
+    let bits = if b.get(14..18)? == [12, 0, 0, 0] { 24 } else { 28 };
+    Some(!matches!(*b.get(bits)?, 16 | 24))
+}
+
+/// A TIFF's first picture, by its tags: three colours (or one grey) per dot and
+/// nothing more. They can stand anywhere in the file, often after the picture.
+/// None: not a TIFF (or a BigTIFF).
+fn tiff_alpha(path: &str) -> Option<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; 8];
+    f.read_exact(&mut head).ok()?;
+    let big = match &head[..4] {
+        b"II*\0" => false,
+        b"MM\0*" => true,
+        _ => return None,
+    };
+    let two = |b: &[u8]| if big { u16::from_be_bytes([b[0], b[1]]) } else { u16::from_le_bytes([b[0], b[1]]) };
+    let four = |b: &[u8]| {
+        let b = [b[0], b[1], b[2], b[3]];
+        if big { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }
+    };
+    f.seek(SeekFrom::Start(four(&head[4..]) as u64)).ok()?;
+    let mut count = [0u8; 2];
+    f.read_exact(&mut count).ok()?;
+    let mut tags = vec![0u8; two(&count) as usize * 12];
+    f.read_exact(&mut tags).ok()?;
+    let tag = |id: u16| {
+        let t = tags.chunks_exact(12).find(|t| two(t) == id)?;
+        // (a short number stands in the first half of its four bytes)
+        Some(if two(&t[2..]) == 3 { two(&t[8..]) as u32 } else { four(&t[8..]) })
+    };
+    let (bits, colours, per_dot) = (tag(258), tag(262)?, tag(277).unwrap_or(1));
+    // (2: RGB, 6: like a JPEG's; 0 and 1: grey, which in fewer than 8 bits is read as a
+    // palette)
+    let plain = matches!((colours, per_dot), (2 | 6, 3)) || matches!((colours, per_dot, bits), (0 | 1, 1, Some(8 | 16)));
+    Some(!plain)
+}
+
+/// A JPEG XL: whether it has channels besides its colours, which its header counts.
+/// None: not a JPEG XL, or one with a small preview in it (rare; not read).
+fn jxl_alpha(b: &[u8]) -> Option<bool> {
+    // Bare, or in boxes like an MP4's: the picture is in "jxlc", or in parts ("jxlp",
+    // each with its number first)
+    let picture = if b.starts_with(&[0xFF, 0x0A]) {
+        b
+    } else {
+        if b.get(4..8)? != b"JXL " {
+            return None;
+        }
+        let mut i = 0usize;
+        loop {
+            let size = u32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?) as usize;
+            match b.get(i + 4..i + 8)? {
+                b"jxlc" => break b.get(i + 8..)?,
+                b"jxlp" => break b.get(i + 12..)?,
+                // (0: to the end of the file; 1: a size too big for these bytes)
+                _ if size < 8 => return None,
+                _ => i = i.checked_add(size)?,
+            }
+        }
+    };
+    if !picture.starts_with(&[0xFF, 0x0A]) {
+        return None;
+    }
+    // Its header is counted in bits, the lowest of each byte first
+    let mut at = 16;
+    let mut bits = |n: usize| -> Option<u32> {
+        let mut v = 0;
+        for i in 0..n {
+            v |= ((*picture.get(at / 8)? >> (at % 8) & 1) as u32) << i;
+            at += 1;
+        }
+        Some(v)
+    };
+    // (a number stored in one of four ways: this many bits, after two that say which)
+    fn one_of(bits: &mut impl FnMut(usize) -> Option<u32>, ways: [usize; 4]) -> Option<(usize, u32)> {
+        let way = bits(2)? as usize;
+        Some((way, bits(ways[way])?))
+    }
+    fn skip_size(bits: &mut impl FnMut(usize) -> Option<u32>) -> Option<()> {
+        let small = bits(1)? == 1;
+        let side = |bits: &mut dyn FnMut(usize) -> Option<u32>| {
+            let n = if small { 5 } else { [9, 13, 18, 30][bits(2)? as usize] };
+            bits(n)
+        };
+        side(bits)?;
+        // (its shape, or its other side)
+        if bits(3)? == 0 {
+            side(bits)?;
+        }
+        Some(())
+    }
+    skip_size(&mut bits)?;
+    if bits(1)? == 1 {
+        return Some(false); // (all as usual: 8 bits, colours only)
+    }
+    if bits(1)? == 1 {
+        bits(3)?; // (its turn)
+        if bits(1)? == 1 {
+            skip_size(&mut bits)?; // (the size to show it at)
+        }
+        if bits(1)? == 1 {
+            return None; // (a preview)
+        }
+        if bits(1)? == 1 {
+            // (it moves: its speed, how many times, and whether it has time codes)
+            one_of(&mut bits, [0, 0, 10, 30])?;
+            one_of(&mut bits, [0, 0, 8, 10])?;
+            one_of(&mut bits, [0, 3, 16, 32])?;
+            bits(1)?;
+        }
+    }
+    let float = bits(1)? == 1;
+    one_of(&mut bits, [0, 0, 0, 6])?; // (bits per colour)
+    if float {
+        bits(4)?;
+    }
+    bits(1)?;
+    // How many more channels: 0, 1, or more
+    let (way, _) = one_of(&mut bits, [0, 0, 4, 12])?;
+    Some(way != 0)
 }
 
 pub(crate) fn is_media_file(path: &str) -> bool {
@@ -1097,6 +1239,90 @@ mod tests {
             let _ = std::fs::remove_file(file);
         }
     }
+
+    /// A picture that can't be see-through isn't laid onto grey first (twice as long to
+    /// open): known from its first bytes. When in doubt, it may be.
+    #[test]
+    fn which_pictures_may_be_see_through() {
+        let may = |name: &str, bytes: &[u8]| {
+            let file = std::env::temp_dir().join(format!("rmp-alpha-{}-{name}", std::process::id()));
+            std::fs::write(&file, bytes).unwrap();
+            let may = may_have_alpha(&file.to_string_lossy());
+            let _ = std::fs::remove_file(&file);
+            may
+        };
+        let bmp = |bits: u8| {
+            let mut b = b"BM".to_vec();
+            b.resize(54, 0);
+            (b[14], b[28]) = (40, bits);
+            b
+        };
+        for (bits, want) in [(24, false), (16, false), (32, true), (8, true), (4, true)] {
+            assert_eq!(may("a.bmp", &bmp(bits)), want, "BMP, {bits} bits");
+        }
+        // (OS/2's older header has it elsewhere)
+        let mut old = b"BM".to_vec();
+        old.resize(26, 0);
+        (old[14], old[24]) = (12, 24);
+        assert!(!may("a.bmp", &old));
+        assert!(may("a.bmp", b"BM") && may("a.bmp", b"not a picture, but a long enough file for one"));
+
+        // A TIFF's list of tags stands anywhere, often after the picture
+        let tiff = |big: bool, tags: &[(u16, u32)]| {
+            let two = |v: u16| if big { v.to_be_bytes() } else { v.to_le_bytes() };
+            let four = |v: u32| if big { v.to_be_bytes() } else { v.to_le_bytes() };
+            let mut b = if big { b"MM".to_vec() } else { b"II".to_vec() };
+            b.extend(two(42));
+            b.extend(four(100_000));
+            b.resize(100_000, 7);
+            b.extend(two(tags.len() as u16));
+            for (tag, value) in tags {
+                b.extend(two(*tag));
+                b.extend(two(3));
+                b.extend(four(1));
+                b.extend(two(*value as u16));
+                b.extend([0, 0]);
+            }
+            b
+        };
+        // (258: bits, 262: what the colours are, 277: how many per dot)
+        for (tags, want) in [
+            (&[(258, 8), (262, 2), (277, 3)][..], false),
+            (&[(258, 8), (262, 6), (277, 3)], false),
+            (&[(258, 8), (262, 2), (277, 4), (338, 2)], true),
+            (&[(258, 8), (262, 1)], false),
+            (&[(258, 16), (262, 0), (277, 1)], false),
+            (&[(258, 8), (262, 1), (277, 2)], true),
+            (&[(258, 8), (262, 3), (277, 1)], true),
+            (&[(258, 1), (262, 0)], true),
+            (&[], true),
+        ] {
+            assert_eq!(may("a.tif", &tiff(false, tags)), want, "{tags:?}");
+            assert_eq!(may("a.tiff", &tiff(true, tags)), want, "{tags:?}");
+        }
+        assert!(may("a.tif", b"II*\0\xFF\xFF\xFF\x7F") && may("a.tif", b"II"));
+
+        // JPEG XL (as cjxl writes them): plain, in a container, and one made from a JPEG
+        let jxl = |hex: &str| may("a.jxl", &hex.split(' ').map(|b| u8::from_str_radix(b, 16).unwrap()).collect::<Vec<_>>());
+        let boxed = "00 00 00 0C 4A 58 4C 20 0D 0A 87 0A 00 00 00 14 66 74 79 70 6A 78 6C 20 00 00 00 00 6A 78 6C 20";
+        for (what, hex, want) in [
+            ("colour", "FF 0A 09 41 42 71 21 00 12 08 01 00 24 04".to_owned(), false),
+            ("grey", "FF 0A 09 41 52 5C 08 00 12 08 01 00 60 02".to_owned(), false),
+            ("16 bits", "FF 0A 09 F1 93 50 5C 08 00 12 08 01 00 24".to_owned(), false),
+            ("1033 x 777", "FF 0A 42 18 08 81 80 84 E2 42 00 12 08 01".to_owned(), false),
+            ("300 x 300", "FF 0A 58 19 90 50 5C 08 00 12 08 01 00 64".to_owned(), false),
+            ("with alpha", "FF 0A 09 C1 86 E2 42 00 48 80 10 00 48 05".to_owned(), true),
+            ("grey with alpha", "FF 0A 09 C1 A6 B8 10 00 48 80 10 00 94 03".to_owned(), true),
+            ("moving, with alpha", "FF 0A 09 05 01 58 50 5C 12 08 08 A0 02 00".to_owned(), true),
+            ("boxed", format!("{boxed} 00 00 00 90 6A 78 6C 63 FF 0A 09 41 40 71 21 08 02 01 00 EC"), false),
+            ("boxed, with alpha", format!("{boxed} 00 00 00 B8 6A 78 6C 63 FF 0A 09 C1 82 E2 42 08 08 10 00 8C"), true),
+            ("from a JPEG", format!("{boxed} 00 00 00 11 6A 78 6C 70 00 00 00 00 FF 0A 09 41 24 00 00 00"), false),
+            ("cut short", "FF 0A 09".to_owned(), true),
+        ] {
+            assert_eq!(jxl(&hex), want, "JPEG XL, {what}");
+        }
+    }
+
 
     /// What a dropped folder or an opened playlist plays
     #[test]

@@ -1365,6 +1365,21 @@ mod tests {
         let _ = std::fs::remove_file(&file);
     }
 
+    /// A see-through picture laid onto grey (see `vf_chain`) comes out as a plain PNG's
+    /// colours, without going through a format of its own (slower by half: every dot of
+    /// the picture changed twice more). (The real mpv.)
+    #[test]
+    fn a_see_through_picture_is_laid_onto_grey() {
+        let m = test_mpv();
+        let flat = crate::adjust::Adjust::default().vf_chain(false, false, true, 0).unwrap();
+        m.command("vf", &["set", &flat]).unwrap();
+        for format in ["rgba", "yuva420p", "pal8", "rgba64le", "rgb24"] {
+            m.command("loadfile", &[&format!("av://lavfi:color=red@0.5:s=64x64,format={format}"), "replace"]).unwrap();
+            wait_for(&|| matches!(m.wait_event(0.1), Some(Ok(libmpv2::events::Event::PlaybackRestart))));
+            assert_eq!(m.get_property::<String>("video-out-params/pixelformat").as_deref(), Ok("rgb24"), "{format}");
+        }
+    }
+
     /// A JPEG whose filters change while it shows (that has mpv draw it again) stays
     /// open: with Repeat on, mpv opened it over and over, a hundred times a second.
     /// (The real mpv.)
