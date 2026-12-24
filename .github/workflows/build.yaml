@@ -23,7 +23,7 @@ jobs:
       # ahead in the stream), while full builds made from this commit work.
       # To update: any commit hash or tag from github.com/FFmpeg/FFmpeg.
       FFMPEG_VERSION: 11337618b235c8cfe529e44fe8559d9689024690
-      FFMPEG_RECIPE: "4"   # bump this after changing the configure line below
+      FFMPEG_RECIPE: "5"   # bump this after changing the configure line below
     steps:
       - name: Restore ffmpeg.exe from Cache
         id: cache
@@ -49,7 +49,8 @@ jobs:
           # downloading a clip's stretch of an online video.
           # The decoders: in .ts (HLS), .mpg, .flv and .aac the picture's size and
           # the sound's rate are only in the video and sound themselves, and
-          # without them no .mp4 or .mkv can be written. (mpegvideo, m4v, h264 and
+          # without them no .mp4 or .mkv can be written. vp9: its colour format, or an
+          # .mp4 with it (Instagram's) can't be read again. (mpegvideo, m4v, h264 and
           # hevc among the demuxers: to tell what's in an .mpg.) flac, wavpack, ape
           # and pcm, with the flac encoder: clips of lossless songs.
           ./configure \
@@ -61,7 +62,7 @@ jobs:
             --enable-network --enable-schannel \
             --enable-protocol=file,pipe,http,https,tls,tcp,crypto \
             --enable-demuxer=mov,matroska,mpegts,aac,mp3,ogg,flac,wav,flv,ac3,eac3,avi,asf,mpegps,mpegvideo,m4v,h264,hevc,hls,aiff,wv,ape \
-            --enable-decoder=h264,hevc,mpeg1video,mpeg2video,flv,aac,ac3,eac3,mp2,mp3 \
+            --enable-decoder=h264,hevc,vp9,mpeg1video,mpeg2video,flv,aac,ac3,eac3,mp2,mp3 \
             --enable-decoder=flac,wavpack,ape,pcm_s8,pcm_s16be,pcm_s16le,pcm_s24be,pcm_s24le,pcm_s32be,pcm_s32le,pcm_f32be,pcm_f32le \
             --enable-encoder=flac --enable-filter=aresample \
             --enable-muxer=mp4,mov,ipod,matroska,webm,mp3,ogg,opus,adts,flac,wav,mpegts \
@@ -346,6 +347,12 @@ jobs:
           & $ff -hide_banner -v error -y -i out.wav -c copy -c:a flac out.flac
           if ($LASTEXITCODE -ne 0) { Write-Error "The small ffmpeg can't write FLAC"; exit 1 }
           Write-Host "HLS sound and FLAC tests passed"
+          # A clip of an .mp4 with VP9 in it can be read again
+          [IO.File]::WriteAllBytes("$dir\vp9.mp4", [Convert]::FromBase64String("AAAAHGZ0eXBpc29tAAACAGlzb21pc28ybXA0MQAAAAhmcmVlAAAAMG1kYXSCSYNCAADwAPYAOCQcGEoAADBgAAAwagAAhgBAkpwAUAAAA2AAAEJAAAAC9m1vb3YAAABsbXZoZAAAAAAAAAAAAAAAAAAAA+gAAAGQAAEAAAEAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAJFdHJhawAAAFx0a2hkAAAAAwAAAAAAAAAAAAAAAQAAAAAAAAGQAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAQAAAAEAAAAAAAJGVkdHMAAAAcZWxzdAAAAAAAAAABAAABkAAAAAAAAQAAAAABvW1kaWEAAAAgbWRoZAAAAAAAAAAAAAAAAAAAKAAAABAAVcQAAAAAAC1oZGxyAAAAAAAAAAB2aWRlAAAAAAAAAAAAAAAAVmlkZW9IYW5kbGVyAAAAAWhtaW5mAAAAFHZtaGQAAAABAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAAEoc3RibAAAAKhzdHNkAAAAAAAAAAEAAACYdnAwOQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAQABAASAAAAEgAAAAAAAAAAQ9MYXZjIGxpYnZweC12cDkAAAAAAAAAAAAAAAAAAAAAABj//wAAABR2cGNDAQAAAAAKggICAgAAAAAACmZpZWwBAAAAABBwYXNwAAAAAQAAAAEAAAAUYnRydAAAAAAAAAMgAAADIAAAABhzdHRzAAAAAAAAAAEAAAACAAAIAAAAABRzdHNzAAAAAAAAAAEAAAABAAAAHHN0c2MAAAAAAAAAAQAAAAEAAAACAAAAAQAAABxzdHN6AAAAAAAAAAAAAAACAAAAGQAAAA8AAAAUc3RjbwAAAAAAAAABAAAALAAAAD11ZHRhAAAANW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAACGlsc3Q="))
+          & $ff -hide_banner -v error -y -i vp9.mp4 -c copy vp9-clip.mp4
+          & $ff -hide_banner -v error -y -i vp9-clip.mp4 -c copy vp9-again.mp4
+          if ($LASTEXITCODE -ne 0) { Write-Error "The small ffmpeg can't put VP9 into an .mp4"; exit 1 }
+          Write-Host "VP9 test passed"
 
       - name: Check ffmpeg.exe
         shell: pwsh

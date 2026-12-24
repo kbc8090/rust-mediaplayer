@@ -8,6 +8,13 @@
 //! Measured with 4K60 VP9 on 4 cores, 0.1-0.2 s for the first drawing: 6-49 pictures
 //! dropped at the start before, 0-1 now; it moves 0.1-0.2 s later.
 //!
+//! Videos without sound, or whose sound starts later (clips the player saved before
+//! 24 Dec 2026), wait for it too: with sound, starting that takes long enough to hide a
+//! slow first drawing, but here the clock runs at once, and a player just started
+//! dropped 9 pictures for a drawing of 0.15 s (the same file was fine in a playlist:
+//! only the first drawing is slow). Waiting costs these nothing: their first picture
+//! shows as soon as before. A normal video would start 0.2 s later, so it doesn't wait.
+//!
 //! Every other video, and links, start as they always did.
 
 use libmpv2::Mpv;
@@ -18,6 +25,10 @@ use std::time::{Duration, Instant};
 /// Pictures a second times their size, from which a video counts as heavy: 4K from
 /// 48 fps on, not 4K at 30 or 1440p at 60
 const HEAVY: f64 = 300e6;
+
+/// How much further mpv has read into the sound than into the picture as a video starts,
+/// in seconds, from which the sound starts late (0.4 at most when they start together)
+const LATE: f64 = 0.6;
 
 /// Pictures decoded ahead (12 MB each at 4K, twice that in 10 bits, and at most this much)
 const AHEAD: [(&str, &str); 4] = [
@@ -70,7 +81,7 @@ impl Drop for Drawing {
     }
 }
 
-/// A heavy video held (paused) until its first picture is drawn
+/// A video held (paused) until its first picture is drawn
 struct Held {
     since: Instant,
     /// When its first picture was ready to be drawn
@@ -86,6 +97,9 @@ struct Held {
 #[derive(Default)]
 pub struct Start {
     held: Mutex<Option<Held>>,
+    /// `DRAWN` as a video opened that isn't held, until it starts: held then if its sound
+    /// turns out to start late
+    watched: Mutex<Option<u32>>,
     /// The file that opened last, when, and whether it's a heavy video
     opened: Mutex<Option<(String, Instant, bool)>>,
     /// How many times playback has (re)started, and the last time's file and width:
@@ -101,26 +115,30 @@ impl Start {
     /// A file is open, its decoders not started yet (mpv waits meanwhile)
     pub fn preloaded(&self, m: &Mpv) {
         let path = m.get_property::<String>("path").unwrap_or_default();
-        let heavy = opens_heavy(m, &path);
+        let video = opens_video(m, &path);
+        let heavy = video.as_ref().is_some_and(|v| v.heavy);
         *self.opened.lock().unwrap_or_else(|e| e.into_inner()) = Some((path, Instant::now(), heavy));
-        if !heavy {
-            return;
-        }
+        let Some(video) = video else { return };
         let mut held = self.lock();
         // (-1: another file was opened meanwhile)
         if m.get_property::<i64>("playlist-playing-pos").is_ok_and(|p| p < 0) {
             return;
         }
+        let drawn = DRAWN.load(Ordering::SeqCst);
+        WAITING.store(true, Ordering::SeqCst);
+        if !heavy && !video.silent {
+            *self.watched.lock().unwrap_or_else(|e| e.into_inner()) = Some(drawn);
+            return;
+        }
         // (not with the graphics card decoding: it has only so many pictures to fill)
-        if m.get_property::<String>("hwdec").is_ok_and(|h| h == "no") {
+        if heavy && m.get_property::<String>("hwdec").is_ok_and(|h| h == "no") {
             for (name, value) in AHEAD {
                 let _ = m.set_property(&format!("file-local-options/{name}"), value);
             }
         }
         let paused = m.get_property::<bool>("pause").unwrap_or(false);
         let _ = m.set_property("pause", "yes");
-        *held = Some(Held { since: Instant::now(), ready: None, drawn: DRAWN.load(Ordering::SeqCst), play: !paused });
-        WAITING.store(true, Ordering::SeqCst);
+        *held = Some(Held { since: Instant::now(), ready: None, drawn, play: !paused });
     }
 
     /// Whether `path`, asked for `waited` ago, has had its start to itself, so that other
@@ -132,13 +150,24 @@ impl Start {
     }
 
     /// mpv says playback (re)starts: the first picture is ready
-    pub fn ready(&self, path: String, width: i64) {
+    pub fn ready(&self, m: &Mpv, path: String, width: i64) {
         {
             let mut s = self.starts.lock().unwrap_or_else(|e| e.into_inner());
             *s = (s.0 + 1, path, width);
         }
-        if let Some(h) = self.lock().as_mut() {
+        let mut held = self.lock();
+        if let Some(h) = held.as_mut() {
             h.ready.get_or_insert_with(Instant::now);
+            return;
+        }
+        let Some(drawn) = self.watched.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let paused = m.get_property::<bool>("pause").unwrap_or(true);
+        if DRAWN.load(Ordering::SeqCst) == drawn && !paused && sound_is_late(m) {
+            let _ = m.set_property("pause", "yes");
+            let now = Instant::now();
+            *held = Some(Held { since: now, ready: Some(now), drawn, play: true });
+        } else {
+            WAITING.store(false, Ordering::SeqCst);
         }
     }
 
@@ -167,6 +196,7 @@ impl Start {
             let _ = m.set_property("pause", "no");
         }
         Self::forget(&mut held);
+        *self.watched.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Let it play if its first picture is drawn. True: still held, look again soon.
@@ -196,20 +226,56 @@ impl Start {
     }
 }
 
-/// Whether the file being opened is a heavy video (never a link, a picture or a song)
-fn opens_heavy(m: &Mpv, path: &str) -> bool {
+/// A video being opened
+struct Video {
+    heavy: bool,
+    /// It has no sound at all
+    silent: bool,
+}
+
+/// None: not a video, or a link's
+fn opens_video(m: &Mpv, path: &str) -> Option<Video> {
     use crate::files::{media_kind, MediaKind};
     if crate::online::is_url(path) || matches!(media_kind(path), Some(MediaKind::Image | MediaKind::Music)) {
+        return None;
+    }
+    let mut video = None;
+    let mut silent = true;
+    for i in 0..m.get_property::<i64>("track-list/count").unwrap_or(0) {
+        let of = |what: &str| format!("track-list/{i}/{what}");
+        match m.get_property::<String>(&of("type")).unwrap_or_default().as_str() {
+            "audio" => silent = false,
+            // (not a cover)
+            "video" if !m.get_property::<bool>(&of("image")).unwrap_or(false) => {
+                let size = |what: &str| m.get_property::<i64>(&of(what)).unwrap_or(0);
+                let fps = m.get_property::<f64>(&of("demux-fps")).unwrap_or(0.0);
+                *video.get_or_insert(false) |= is_heavy(size("demux-w"), size("demux-h"), fps);
+            }
+            _ => {}
+        }
+    }
+    video.map(|heavy| Video { heavy, silent })
+}
+
+/// Whether the sound of the video just starting comes in later than its picture
+fn sound_is_late(m: &Mpv) -> bool {
+    // (it has begun: most often it hasn't quite, so that alone says little)
+    if m.get_property::<f64>("audio-pts").is_ok() {
         return false;
     }
-    let count = m.get_property::<i64>("track-list/count").unwrap_or(0);
-    (0..count).any(|i| {
-        let of = |what: &str| format!("track-list/{i}/{what}");
-        let size = |what: &str| m.get_property::<i64>(&of(what)).unwrap_or(0);
-        // (not a cover)
-        is_heavy(size("demux-w"), size("demux-h"), m.get_property::<f64>(&of("demux-fps")).unwrap_or(0.0))
-            && !m.get_property::<bool>(&of("image")).unwrap_or(false)
-    })
+    read_ahead_of_picture(&m.get_property::<String>("demuxer-cache-state").unwrap_or_default()).is_some_and(|s| s > LATE)
+}
+
+/// How much further mpv has read into the sound than into the picture, in seconds, from
+/// its "demuxer-cache-state" (`"ts-per-stream":[{"type":"video",…,"reader-pts":0.08,…}`)
+fn read_ahead_of_picture(state: &str) -> Option<f64> {
+    let streams = state.split_once("\"ts-per-stream\"")?.1;
+    let read = |kind: &str| {
+        let of = streams.split('{').find(|s| s.contains(&format!("\"type\":\"{kind}\"")))?.split('}').next()?;
+        let number = of.split_once("\"reader-pts\":")?.1;
+        number.split(',').next()?.trim().parse::<f64>().ok()
+    };
+    Some(read("audio")? - read("video")?)
 }
 
 #[cfg(test)]
@@ -232,8 +298,26 @@ mod tests {
         assert!(is_heavy(3840, 2160, 0.0));
     }
 
+    /// (as mpv 0.42 writes it)
+    #[test]
+    fn sound_that_starts_late() {
+        let state = |sound: &str| {
+            format!(r#"{{"cache-end":9.4,"ts-per-stream":[{{"type":"video","cache-duration":9.4,"reader-pts":0.083000,"cache-end":9.483}}{sound}],"bof-cached":false,"seekable-ranges":[]}}"#)
+        };
+        let sound = |at: &str| state(&format!(r#",{{"type":"audio","cache-duration":7.9,"reader-pts":{at},"cache-end":9.4}}"#));
+        assert!(read_ahead_of_picture(&sound("1.511306")).is_some_and(|s| s > LATE));
+        assert!(read_ahead_of_picture(&sound("0.386306")).is_some_and(|s| s < LATE));
+        assert_eq!(read_ahead_of_picture(&state("")), None);
+        assert_eq!(read_ahead_of_picture(""), None);
+    }
+
+    /// (what's drawn is counted for the whole program: one test at a time)
+    static DRAWS: Mutex<()> = Mutex::new(());
+
     const BIG: &str = "av://lavfi:color=s=3840x2160:r=60";
-    const SMALL: &str = "av://lavfi:color=s=64x64:r=60";
+    const SMALL: &str = "av://lavfi:color=s=64x64:r=60[out0];sine=300[out1]";
+    const SILENT: &str = "av://lavfi:color=s=64x64:r=60";
+    const LATE_SOUND: &str = "av://lavfi:color=s=64x64:r=60[out0];sine=300,asetpts=PTS+1.5/TB[out1]";
 
     fn test_mpv() -> Arc<Mutex<Mpv>> {
         let mpv = Mpv::with_initializer(|init| {
@@ -273,10 +357,37 @@ mod tests {
         assert!(start.settled(BIG, HEAD_START));
     }
 
+    /// A video without sound, or whose sound starts later, has nothing to hold the clock
+    /// back while a player just started draws its first picture: it waits for that. One
+    /// with sound doesn't. (The real mpv; the drawing is the test's.)
+    #[test]
+    fn a_video_without_sound_at_its_start_waits_too() {
+        let _one = DRAWS.lock().unwrap_or_else(|e| e.into_inner());
+        let link = MpvLink::start(test_mpv());
+        for (file, waits) in [(SILENT, true), (LATE_SOUND, true), (SMALL, false), (LATE_SOUND, true)] {
+            link.command("loadfile", &[file, "replace"]);
+            link.set("pause", "no");
+            let since = Instant::now();
+            while !(link.snapshot().plays(file) && link.snapshot().dwidth == 64) {
+                assert!(since.elapsed() < Duration::from_secs(10), "waited too long");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let first = drawing();
+            std::thread::sleep(UNDRAWN + Duration::from_millis(200));
+            let s = link.snapshot();
+            assert_eq!(s.time_pos < 0.1, waits, "{file}: at {}", s.time_pos);
+            assert!(!s.paused, "{file}: the player shows it as paused");
+            drop(first);
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(link.snapshot().moves(file), "{file}");
+        }
+    }
+
     /// A 4K60 video starts once its first picture is drawn; others at once. (The real
     /// mpv; the drawing is the test's.)
     #[test]
     fn a_heavy_video_waits_for_its_first_picture() {
+        let _one = DRAWS.lock().unwrap_or_else(|e| e.into_inner());
         let mpv = test_mpv();
         let link = MpvLink::start(mpv.clone());
         let get = |name: &str| mpv.lock().unwrap().get_property::<String>(name).unwrap_or_default();

@@ -49,7 +49,7 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   placement, single instance, file-type registration, cursors.
 - `src/render.rs`: mpv's drawing calls for the main picture (its render API).
 - `src/pace.rs`: smooth motion on a second screen: waiting for its refresh.
-- `src/heavy.rs`: 4K60 files start once their first picture is drawn, decoding ahead.
+- `src/heavy.rs`: which videos wait for their first picture to be drawn (4K60, no sound).
 - `src/quality.rs`: changing an online video's quality while it plays (mpv's side).
 - `src/files.rs`: which files open, folder listing and sorting, playlists,
   picture header checks.
@@ -201,6 +201,13 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   decoding only). Measured with libmpv and a made-up slow drawing: 6-49 dropped before,
   0-1 after, moving 0.1-0.2 s later. Wine here has no graphics card: 0.5 s per 4K
   drawing, so dropped pictures can't be judged in the real player.
+- **A clip stuttering only when opened cold (Dec 2026):** its sound starts 1.3 s after its
+  picture (saved before 476a179). With sound, starting that hides a slow first drawing; here,
+  or with no sound at all, the clock runs at once and a player just started drops 9 (0.15 s
+  drawing). So these wait like 4K60 (`sound_is_late`: how far mpv has read the sound;
+  `audio-pts` isn't there yet for normal videos either). Not every video: normal ones would
+  start 0.2 s later. This machine's own libmpv freezes 0.8 s on such files, the player's
+  doesn't: measure with the player's (under Wine).
 - **A file that doesn't open** is reported like a link (`Snapshot::failed`): a note
   names it, and a playlist (or a folder playing on by itself) goes on. mpv never says
   `eof` for one, except a song that starts well and is noise after (at its end at 0:00,
@@ -304,7 +311,8 @@ remade when two frosted panels of different sizes show together.
   than picked is fetched (`CLIP_LEAD`), and the clip is the last part of that
   (`Stretch::Last`). It still starts up to one key frame early (YouTube: 2-5 s):
   exactly the times picked would need re-encoding.
-- **ffmpeg.exe's decoders** (4.3 MB instead of 2.9): .ts / HLS, .mpg, .flv and .aac
+- **ffmpeg.exe's decoders** (4.8 MB instead of 2.9): vp9, or an .mp4 clip with VP9 in it
+  can't be opened (Kyle saves Instagram videos with Video DownloadHelper: often that). .ts / HLS, .mpg, .flv and .aac
   keep the picture's size and the sound's rate inside the video and sound
   themselves, and without them no .mp4 / .mkv can be written. The build's test
   tries it. FLAC, AIFF, WavPack and APE clips are written as new FLACs (a copied

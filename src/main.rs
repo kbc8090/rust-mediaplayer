@@ -175,8 +175,8 @@ unsafe fn paint_video(gl: &glow::Context, rc: &Renderer, x: i32, y: i32, w: i32,
         let size_changed = VIDEO_SIZE.with(|s| s.replace((w, h)) != (w, h));
         let drew = fresh || new_frame || size_changed || WIN_MISSED.with(|m| m.get());
         if drew {
-            // (a heavy video waits for its first picture: on the graphics card for good,
-            // not just handed to the driver. Not the drawing before there is one.)
+            // (some videos wait for their first picture, see heavy.rs: on the graphics card
+            // for good, not just handed to the driver. Not the drawing before there is one.)
             let first = (new_frame && heavy::waiting()).then(heavy::drawing);
             rc.draw(v.fbo.0.get() as i32, w, h);
             if first.is_some() {

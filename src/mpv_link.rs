@@ -304,7 +304,7 @@ impl MpvLink {
                             *RESTART.lock().unwrap_or_else(|e| e.into_inner()) = (path.clone(), w, h, rotate);
                         }
                         PLAYBACK_RESTARTS.fetch_add(1, Ordering::Relaxed);
-                        start.ready(path, w);
+                        start.ready(events, path, w);
                         // (the position now, for the seek bar)
                         let _ = wake.send(Job::Wake);
                     }
