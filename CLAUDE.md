@@ -297,6 +297,12 @@ gain: scale / dscale "not separate" (dscale is hermite, High Quality doesn't tou
 the repeat setting while an arrow is held (harmless, tried both ways), headers read twice
 (0.1 ms), the neighbours' reading (Kyle keeps it; it's what makes the hard disk bearable).
 
+One of JPEG loading: nothing worth doing. Measured (12 MP, 72 ms in all, 7 of them before
+decoding starts): the file's size and first two bytes take under 0.5 ms together, and the
+first bytes must be read: a WebP, PNG, HEIC or BMP named .jpg shows nothing without that.
+FFmpeg's `idct=simple` is the same code as its default on 64-bit PCs, `int` is slower, `xvid`
+0-2 ms quicker (within the noise). libjpeg-turbo decodes 10 ms quicker, progressive ones 40 ms slower.
+
 One of cold launches (each tried in a test copy, in turns): Explorer's answer was done
 already; the fonts are now waited for after mpv has started (20 ms, only when they're read
 later than the window is made). No gain: yt-dlp's script only for links (1 ms), opening the
