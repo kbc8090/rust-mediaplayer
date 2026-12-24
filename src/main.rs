@@ -884,9 +884,12 @@ struct FluentMediaPlayer {
     link_error: Option<(std::time::Instant, &'static str, String)>,
     /// A link that failed, being tried again once yt-dlp has updated
     link_retry: Option<LinkRetry>,
-    /// The link yt-dlp has already been updated for (one retry per link)
-    retried_url: Option<String>,
-    /// The link whose preview stream the thumbnails are using
+    /// How many links in a row a playlist has skipped because they didn't open
+    dead_links: usize,
+    /// For a link: the address mpv is on ("" until it is). Not always the link: a
+    /// YouTube playlist's turns into those of its videos.
+    link_now: String,
+    /// The address whose preview stream the thumbnails are using
     link_thumbs: Option<String>,
     /// YouTube's "most replayed" graph for the playing link (drawn over the seek
     /// bar while hovering it)
@@ -1363,7 +1366,8 @@ impl FluentMediaPlayer {
             media_title: String::new(),
             link_error: None,
             link_retry: None,
-            retried_url: None,
+            dead_links: 0,
+            link_now: String::new(),
             link_thumbs: None,
             heatmap: None,
             quality: None,
@@ -1767,6 +1771,14 @@ impl FluentMediaPlayer {
         });
     }
 
+    /// Another file is on: a drag along the seek bar was for the one before it
+    fn end_seek_drag(&mut self) {
+        if self.drag_frac.take().is_some() {
+            self.drag_rough = false;
+            self.drag_over = true;
+        }
+    }
+
     /// Start playing `path` (keeps the current previous / next list)
     fn load_entry(&mut self, path: &str) {
         self.archive_gen += 1; // (an archive still being read for another file: not wanted now)
@@ -1783,9 +1795,14 @@ impl FluentMediaPlayer {
         self.current_file = path.to_owned();
         self.has_file = true;
         self.media_title.clear();
-        if !is_url(path) {
-            self.url_load = None;
-            self.link_error = None;
+        // (a link that failed before this one: no longer of interest)
+        self.link_error = None;
+        self.link_retry = None;
+        self.dead_links = 0;
+        self.link_now.clear();
+        self.url_load = None;
+        if is_url(path) {
+            self.prepare_link();
         }
         // (each picture starts fitted to the window, set with the file below so
         // the one showing until then stays as it is; its size comes from mpv)
@@ -1858,10 +1875,7 @@ impl FluentMediaPlayer {
             .then(|| (self.time_pos, self.duration, std::time::Instant::now()));
         self.time_pos = 0.0;
         self.seek_target = None;
-        if self.drag_frac.take().is_some() {
-            self.drag_rough = false;
-            self.drag_over = true;
-        }
+        self.end_seek_drag();
         self.song_kbps_live = None;
         self.song_meta_ready = false;
         self.eof = false;
@@ -3643,11 +3657,20 @@ impl FluentMediaPlayer {
         self.last_tick = now;
         if snap.valid {
             self.track_url_load(ctx, &snap);
+            let is_link = is_url(&self.current_file);
+            let on = if is_link && snap.plays(&self.current_file) { snap.path.as_str() } else { "" };
+            if self.link_now != on {
+                // (a playlist's link moves on to its next video by itself)
+                self.end_seek_drag();
+                self.seek_target = None;
+                on.clone_into(&mut self.link_now);
+            }
+            // What yt-dlp said about it (not a failed answer: opening the same link
+            // again after it failed, the old one can still be around for a frame or two)
+            let link_info = snap.link_info.as_ref().filter(|li| is_link && li.url == self.link_now && li.error.is_none());
             // A link's thumbnails: from the small preview stream yt-dlp found
-            if is_url(&self.current_file) && self.link_thumbs.as_deref() != Some(self.current_file.as_str()) {
-                // (not from a failed answer: opening the same link again after it
-                // failed, the old answer can still be around for a frame or two)
-                if let Some(li) = snap.link_info.as_ref().filter(|li| li.url == self.current_file && li.error.is_none()) {
+            if self.link_thumbs.as_deref() != Some(self.link_now.as_str()) {
+                if let Some(li) = link_info {
                     // (YouTube's storyboard when there is one: quicker and surer
                     // than seeking in a video stream over the internet)
                     if let Some(sb) = &li.storyboard {
@@ -3655,17 +3678,12 @@ impl FluentMediaPlayer {
                     } else if let Some(pv) = &li.preview {
                         self.thumbs.load_stream(&pv.url, pv.user_agent.clone(), pv.headers.clone());
                     }
-                    self.link_thumbs = Some(self.current_file.clone());
+                    self.link_thumbs = Some(self.link_now.clone());
                 }
             }
-            self.live = is_url(&self.current_file)
-                && snap.link_info.as_ref().is_some_and(|li| li.url == self.current_file && li.live);
-            self.heatmap = snap
-                .link_info
-                .as_ref()
-                .filter(|li| is_url(&self.current_file) && li.url == self.current_file && li.error.is_none())
-                .and_then(|li| li.heatmap.clone());
-            if is_url(&self.current_file) && snap.path == self.current_file && !snap.media_title.is_empty() {
+            self.live = link_info.is_some_and(|li| li.live);
+            self.heatmap = link_info.and_then(|li| li.heatmap.clone());
+            if !self.link_now.is_empty() && !snap.media_title.is_empty() {
                 self.media_title = snap.media_title.clone();
             }
             self.follow_quality(ctx, &snap);
@@ -3683,10 +3701,9 @@ impl FluentMediaPlayer {
                     self.pic_animated_known = true;
                 }
             }
-            // (A link can turn into other addresses, e.g. a YouTube playlist into
-            // its videos: then whatever mpv is playing counts. While a link opens
-            // the screen stays black anyway, see url_load.)
-            if snap.path == self.current_file || (is_url(&self.current_file) && !snap.path.is_empty()) {
+            // (While a link opens the screen stays black, see url_load.)
+            let same_file = snap.plays(&self.current_file);
+            if same_file {
                 self.video_kind = snap.video_kind;
                 for (mine, theirs) in [
                     (&mut self.song_title, &snap.media_title),
@@ -3698,14 +3715,14 @@ impl FluentMediaPlayer {
                         mine.clone_from(theirs);
                     }
                 }
-                if snap.path == self.current_file && (snap.duration > 0.0 || snap.eof) {
+                if snap.duration > 0.0 || snap.eof {
                     self.song_meta_ready = true;
                 }
                 if self.song_codec != snap.audio_codec {
                     self.song_codec.clone_from(&snap.audio_codec);
                 }
                 self.song_rate = snap.audio_rate;
-                if snap.path == self.current_file && snap.audio_bitrate > 0.0 && !snap.paused {
+                if snap.audio_bitrate > 0.0 && !snap.paused {
                     let due = now.saturating_duration_since(self.song_kbps_at) >= std::time::Duration::from_millis(1000);
                     if self.song_kbps_live.is_none() || due {
                         self.song_kbps_live = Some((snap.audio_bitrate / 1000.0).round() as u32);
@@ -3725,7 +3742,6 @@ impl FluentMediaPlayer {
             // Denoise only up to 1080p, counted in pixels (so a 1080x1920 phone
             // video counts too); larger videos play without it. (Sizes still
             // from the previous file, just after switching, don't count.)
-            let same_file = snap.path == self.current_file;
             if self.time_kept.is_some_and(|(.., since)| (same_file && snap.duration > 0.0) || since.elapsed().as_secs_f64() > 1.0) {
                 self.time_kept = None;
             }

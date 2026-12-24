@@ -63,6 +63,14 @@ pub struct Snapshot {
     pub picture: Option<String>,
     /// How many times a quality picked couldn't be shown (it goes up by one then)
     pub picture_failures: u32,
+    /// The link it was told to open, once mpv is on it ("" for a file). `path` can
+    /// be another address then: a playlist's link turns into those of its videos.
+    pub link: String,
+    /// A still picture is open (not a song's cover): it has no length or position
+    pub still: bool,
+    /// Links that didn't open: how many so far, and the last one (`link_info` has
+    /// the reason, if yt-dlp gave one)
+    pub failed: (u32, String),
     /// The last link's details from yt-dlp (or why it failed), once known
     pub link_info: Option<Arc<crate::online::LinkInfo>>,
     /// What the picture is: a real video, a song's cover art, or nothing (a song
@@ -85,6 +93,13 @@ pub struct Snapshot {
     /// The sound devices to play on (mpv's name, a short name to show), without
     /// "Windows default". Only kept up to date while asked for (`want_devices`).
     pub audio_devices: Arc<Vec<(String, String)>>,
+}
+
+impl Snapshot {
+    /// mpv is on `file`, or on something that link turned into
+    pub fn plays(&self, file: &str) -> bool {
+        if crate::online::is_url(file) { self.link == file && !self.path.is_empty() } else { self.path == file }
+    }
 }
 
 /// What is in the current file's picture
@@ -144,6 +159,43 @@ pub static PLAYBACK_RESTARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// ones when mpv says it's showing it again.)
 pub static RESTART: Mutex<(String, i64, i64, i64)> = Mutex::new((String::new(), 0, 0, 0));
 
+/// What yt-dlp said about the link opened last, if it didn't open (kept here by
+/// `listen_for_failures`; taken by the mpv thread)
+static FAILED_LINK: Mutex<Option<String>> = Mutex::new(None);
+
+// (libmpv2 has no call for mpv's hooks)
+unsafe extern "C" {
+    fn mpv_hook_add(ctx: *mut std::ffi::c_void, reply_userdata: u64, name: *const std::ffi::c_char, priority: i32) -> i32;
+    fn mpv_hook_continue(ctx: *mut std::ffi::c_void, id: u64) -> i32;
+}
+
+/// mpv's "a hook has been reached" event: which, and the number to go on with
+const EVENT_HOOK: u32 = 25;
+#[repr(C)]
+struct HookEvent {
+    name: *const std::ffi::c_char,
+    id: u64,
+}
+
+/// Have mpv stop for a moment when a file doesn't open, before it moves on: its
+/// yt-dlp script throws yt-dlp's answer away then, and with it the reason. (Only
+/// for one that fails, after the script's own turn at 10: opening a file that
+/// works waits for nothing.)
+fn listen_for_failures(m: &Mpv) {
+    unsafe { mpv_hook_add(m.ctx.as_ptr().cast(), 0, c"on_load_fail".as_ptr(), 20) };
+}
+
+/// mpv is waiting at that hook
+fn a_file_failed(m: &Mpv, id: u64) {
+    // (-1: this was replaced by another file while it opened)
+    let current = m.get_property::<i64>("playlist-playing-pos").is_ok_and(|p| p >= 0);
+    if current && m.get_property::<String>("path").is_ok_and(|p| crate::online::is_url(&p)) {
+        let answer = m.get_property::<String>(crate::online::YTDL_RESULT).unwrap_or_default();
+        *FAILED_LINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(answer);
+    }
+    unsafe { mpv_hook_continue(m.ctx.as_ptr().cast(), id) };
+}
+
 pub struct MpvLink {
     tx: mpsc::Sender<Job>,
     state: Arc<Mutex<Arc<Snapshot>>>,
@@ -180,14 +232,15 @@ impl MpvLink {
                 }
             }
         }
-        // mpv's events, on a thread of their own (only one thing is listened
+        // mpv's events, on a thread of their own (only two things are listened
         // for: a file's first picture being ready, see PLAYBACK_RESTARTS and
-        // RESTART). mpv takes calls from any thread, so this waits without
-        // holding the lock.
+        // RESTART, and a file that doesn't open, see listen_for_failures). mpv
+        // takes calls from any thread, so this waits without holding the lock.
         if let Some(guard) = (!lite).then(|| mpv.lock().ok()).flatten() {
             // (mpv lives as long as the player: it's never dropped, the process
             // just ends)
             let events: &'static Mpv = unsafe { std::mem::transmute::<&Mpv, &'static Mpv>(&*guard) };
+            listen_for_failures(events);
             let _ = std::thread::Builder::new().name("mpv-events".into()).spawn(move || loop {
                 match events.wait_event(1.0) {
                     Some(Ok(libmpv2::events::Event::PlaybackRestart)) => {
@@ -203,6 +256,10 @@ impl MpvLink {
                             *RESTART.lock().unwrap_or_else(|e| e.into_inner()) = (path, w, h, rotate);
                         }
                         PLAYBACK_RESTARTS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Some(Ok(libmpv2::events::Event::Deprecated(e))) if e.event_id as u32 == EVENT_HOOK && !e.data.is_null() => {
+                        let id = unsafe { (*e.data.cast::<HookEvent>()).id };
+                        a_file_failed(events, id);
                     }
                     Some(Ok(libmpv2::events::Event::Shutdown)) => break,
                     _ => {}
@@ -285,9 +342,13 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
     let mut quick_until: Option<Instant> = None;
     // Software fallback check (see below): which file, since when, and whether done
     let mut fallback_check: (String, Instant, bool) = (String::new(), Instant::now(), false);
-    // yt-dlp's answer about the last link: which link was read, the link being
-    // opened (kept while mpv is idle after a failure), and what was found
-    let (mut link_read, mut last_link) = (String::new(), String::new());
+    // yt-dlp's answer about the last link: the link opened ("" for a file), the
+    // address read about (that link, or a video of its playlist), what was found
+    let (mut link, mut link_read) = (String::new(), String::new());
+    // Links that didn't open (`Snapshot::failed`), and when the link being opened
+    // was handed to mpv (None: it plays, or has failed)
+    let mut failed = (0_u32, String::new());
+    let mut opening: Option<Instant> = None;
     let mut link_info: Option<Arc<crate::online::LinkInfo>> = None;
     // Changing a link's quality, and how soon that has something to do
     let mut quality = crate::quality::Switcher::new();
@@ -362,13 +423,10 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
                         // and has since gone private kept its old "no error".)
                         link_read.clear();
                         link_info = None;
+                        *FAILED_LINK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        link = args.first().filter(|f| crate::online::is_url(f)).cloned().unwrap_or_default();
+                        opening = (!link.is_empty()).then(Instant::now);
                         quality.reset();
-                        // (and the last link mpv was on: right after this command
-                        // mpv still reports itself idle, which read as "that link
-                        // gave up" and, for the same link opened again after it
-                        // failed, took the not-yet-there answer as final: no
-                        // thumbnails or details for the attempt that worked)
-                        last_link.clear();
                         // A previous file may have needed software threads (see below);
                         // a hardware decoder gets its single thread back
                         if m.get_property::<String>("hwdec").is_ok_and(|h| h != "no") {
@@ -463,6 +521,9 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
             media_title: m.get_property::<String>("media-title").unwrap_or_default(),
             picture: None,
             picture_failures: 0,
+            link: String::new(),
+            still: false,
+            failed: (0, String::new()),
             link_info: None,
             // (current-tracks/... only exist once the file has opened and its
             // tracks are chosen)
@@ -505,6 +566,11 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
         s.audio_devices = dev.list.clone();
         let path = key.0.clone();
         s.path = path.clone();
+        s.still = s.video_kind == VideoKind::Video && s.duration <= 0.0 && m.get_property::<bool>("current-tracks/video/image").unwrap_or(false);
+        // (-1: mpv is still closing what was open before)
+        if !link.is_empty() && m.get_property::<i64>("playlist-playing-pos").is_ok_and(|p| p >= 0) {
+            s.link.clone_from(&link);
+        }
         if key != chapter_key {
             let mut list = Vec::new();
             for i in 0..key.1 {
@@ -573,35 +639,35 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
         }
         // A link: once it plays (or mpv gives up on it), read what yt-dlp said
         // about it, once. (The app clears mpv's copy before opening each link.)
-        if crate::online::is_url(&s.path) {
-            last_link.clone_from(&s.path);
-        } else if !s.path.is_empty() {
-            last_link.clear();
+        if !s.path.is_empty() && link_info.as_ref().is_some_and(|i| i.url != s.path) {
+            // (a file, or the next video of a link's playlist)
             link_info = None;
+            quality.reset();
         }
-        // (playing: it has a length or a position. Not the picture size, which is
-        // still the previous video's while a link is being looked up.)
-        let ready = if crate::online::is_url(&s.path) && (s.duration > 0.0 || s.time_pos > 0.0) {
-            Some(s.path.clone())
-        } else if s.idle && !last_link.is_empty() {
-            Some(last_link.clone())
-        } else {
-            None
-        };
-        if let Some(url) = ready.filter(|u| *u != link_read) {
+        if crate::online::is_url(&s.path) && s.path != link_read && (s.duration > 0.0 || s.time_pos > 0.0) {
+            // (playing: it has a length or a position. Not the picture size, which
+            // is still the previous video's while a link is being looked up.)
+            opening = None;
             let text = m.get_property::<String>(crate::online::YTDL_RESULT).unwrap_or_default();
             let parsed = crate::online::parse_link_result(&text);
-            // Nothing there yet: try again next time. (Unless mpv gave up, or it
-            // has been playing a while: a direct link to a media file never goes
-            // through yt-dlp, so there's nothing to wait for.)
-            if parsed.is_some() || s.idle || s.time_pos > 5.0 {
-                link_info = parsed.map(|mut info| {
-                    info.url.clone_from(&url);
-                    Arc::new(info)
-                });
-                link_read = url;
+            // Nothing there yet: try again next time. (Unless it has been playing a
+            // while: a direct link to a media file never goes through yt-dlp, so
+            // there's nothing to wait for.)
+            if parsed.is_some() || s.time_pos > 5.0 {
+                link_info = parsed.map(|info| Arc::new(crate::online::LinkInfo { url: s.path.clone(), ..info }));
+                link_read.clone_from(&s.path);
+            }
+        } else if let (true, Some(since)) = (s.idle, opening) {
+            // mpv gave up on it. (Just handed over, it still says it's idle: then
+            // only if it said so at its hook. Not everything that fails gets there.)
+            let answer = FAILED_LINK.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if answer.is_some() || since.elapsed() > Duration::from_secs(1) {
+                link_info = crate::online::parse_link_result(&answer.unwrap_or_default()).map(|info| Arc::new(crate::online::LinkInfo { url: link.clone(), ..info }));
+                failed = (failed.0 + 1, link.clone());
+                opening = None;
             }
         }
+        s.failed.clone_from(&failed);
         s.link_info = link_info.clone();
         let w = wake.clone();
         quality_next = quality.tick(&m, &mut s, link_info.as_ref(), move || {
@@ -610,7 +676,7 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
         if want_info.load(Ordering::Relaxed) {
             let li = link_info.as_ref().filter(|li| li.url == s.path && li.error.is_none());
             let stream = li.and_then(|li| li.stream_showing(s.picture.as_deref()));
-            let mut info = read_info(&m, stream.map(|v| v.codec_name.as_str()));
+            let mut info = read_info(&m, stream.map(|v| v.codec_name.as_str()).filter(|c| !c.is_empty()));
             if let Some(li) = li {
                 info.push(InfoRow::Section("Online"));
                 for (label, value) in li.info_rows(stream) {
@@ -1048,7 +1114,7 @@ fn short_device_names(all: Vec<(String, String)>) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::short_device_names;
+    use super::*;
 
     #[test]
     fn device_names() {
@@ -1062,5 +1128,47 @@ mod tests {
         ]);
         let shown: Vec<&str> = got.iter().map(|(_, s)| s.as_str()).collect();
         assert_eq!(shown, ["Speakers", "SAMSUNG", "Headphones (USB Audio)", "Headphones (Bluetooth)", "wasapi/5"]);
+    }
+
+    /// Why a link didn't open is known (and that it didn't, at once), though mpv's
+    /// yt-dlp script throws the answer away as the file ends. (The real mpv, with a
+    /// small script in that one's place.)
+    #[test]
+    fn says_why_a_link_failed() {
+        let script = std::env::temp_dir().join(format!("rmp-test-{}.lua", std::process::id()));
+        let lua = r#"
+            local name = "user-data/mpv/ytdl/json-subprocess-result"
+            mp.add_hook("on_load_fail", 10, function()
+                mp.set_property_native(name, { status = 1, stdout = "", stderr = "ERROR: [youtube] abc: Private video" })
+            end)
+            mp.add_hook("on_after_end_file", 50, function() mp.del_property(name) end)
+            mp.set_property("user-data/ready", "yes")
+        "#;
+        std::fs::write(&script, lua).unwrap();
+        let m = Mpv::with_initializer(|init| {
+            for (k, v) in [("vo", "null"), ("ao", "null"), ("idle", "yes"), ("load-scripts", "no"), ("ytdl", "no")] {
+                init.set_property(k, v)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        m.command("load-script", &[&script.to_string_lossy()]).unwrap();
+        let wait_for = |what: &dyn Fn() -> bool| {
+            let since = Instant::now();
+            while !what() {
+                assert!(since.elapsed() < Duration::from_secs(20), "waited too long");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_for(&|| m.get_property::<String>("user-data/ready").is_ok_and(|v| v.contains("yes")));
+        let link = MpvLink::start(Arc::new(Mutex::new(m)));
+        for times in 1..=2 {
+            link.command("loadfile", &["http://127.0.0.1:1/film", "replace"]);
+            wait_for(&|| link.snapshot().failed.0 == times);
+            let s = link.snapshot();
+            assert_eq!(s.failed.1, "http://127.0.0.1:1/film");
+            assert_eq!(s.link_info.as_ref().and_then(|i| i.error.as_deref()), Some("Private video"));
+        }
+        let _ = std::fs::remove_file(&script);
     }
 }

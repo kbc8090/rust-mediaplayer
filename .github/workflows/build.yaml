@@ -9,8 +9,9 @@ jobs:
   # ffmpeg.exe for Save video as… and Save clip as…: yt-dlp uses it to join the
   # downloaded video and audio into one file, and to download just a clip's
   # stretch of a video; the player uses it to cut clips out of files on the PC.
-  # Built from FFmpeg's source with only what that needs (no codecs: it copies,
-  # never re-encodes), so it's a few MB instead of 100+. Cached: it only builds
+  # Built from FFmpeg's source with only what that needs (it copies, and only
+  # writes clips of lossless songs anew, as FLAC), so it's a few MB instead of
+  # 100+. Cached: it only builds
   # again when FFMPEG_VERSION or FFMPEG_RECIPE changes. If this job ever fails,
   # the Windows build bundles a ready-made full ffmpeg instead.
   ffmpeg:
@@ -22,7 +23,7 @@ jobs:
       # ahead in the stream), while full builds made from this commit work.
       # To update: any commit hash or tag from github.com/FFmpeg/FFmpeg.
       FFMPEG_VERSION: 11337618b235c8cfe529e44fe8559d9689024690
-      FFMPEG_RECIPE: "3"   # bump this after changing the configure line below
+      FFMPEG_RECIPE: "4"   # bump this after changing the configure line below
     steps:
       - name: Restore ffmpeg.exe from Cache
         id: cache
@@ -40,12 +41,17 @@ jobs:
           cd ffmpeg-src
           git fetch -q --depth 1 https://github.com/FFmpeg/FFmpeg.git "$FFMPEG_VERSION"
           git checkout -q FETCH_HEAD
-          # Cross-compiled for 64-bit Windows, one self-contained .exe. Stream copy
-          # only: reads the usual containers (mp4/m4a/mov, webm/mkv, ts, avi, wmv,
-          # mpg, flv, mp3, ogg/opus, flac, wav; HLS streams) and writes mp4/m4a,
-          # webm/mkv, ts, mp3, ogg/opus, flac, wav, with their parsers and bitstream
-          # filters. HTTPS through Windows' own TLS (SChannel), for downloading a
-          # clip's stretch of an online video.
+          # Cross-compiled for 64-bit Windows, one self-contained .exe: reads the
+          # usual containers (mp4/m4a/mov, webm/mkv, ts, avi, wmv, mpg, flv, mp3,
+          # ogg/opus, flac, wav, aiff, ape, wavpack; HLS streams) and writes
+          # mp4/m4a, webm/mkv, ts, mp3, ogg/opus, flac, wav, with their parsers and
+          # bitstream filters. HTTPS through Windows' own TLS (SChannel), for
+          # downloading a clip's stretch of an online video.
+          # The decoders: in .ts (HLS), .mpg, .flv and .aac the picture's size and
+          # the sound's rate are only in the video and sound themselves, and
+          # without them no .mp4 or .mkv can be written. (mpegvideo, m4v, h264 and
+          # hevc among the demuxers: to tell what's in an .mpg.) flac, wavpack, ape
+          # and pcm, with the flac encoder: clips of lossless songs.
           ./configure \
             --target-os=mingw32 --arch=x86_64 --cross-prefix=x86_64-w64-mingw32- \
             --disable-w32threads --enable-pthreads --extra-ldflags=-static --disable-x86asm \
@@ -54,7 +60,10 @@ jobs:
             --enable-small \
             --enable-network --enable-schannel \
             --enable-protocol=file,pipe,http,https,tls,tcp,crypto \
-            --enable-demuxer=mov,matroska,mpegts,aac,mp3,ogg,flac,wav,flv,ac3,eac3,avi,asf,mpegps,hls \
+            --enable-demuxer=mov,matroska,mpegts,aac,mp3,ogg,flac,wav,flv,ac3,eac3,avi,asf,mpegps,mpegvideo,m4v,h264,hevc,hls,aiff,wv,ape \
+            --enable-decoder=h264,hevc,mpeg1video,mpeg2video,flv,aac,ac3,eac3,mp2,mp3 \
+            --enable-decoder=flac,wavpack,ape,pcm_s8,pcm_s16be,pcm_s16le,pcm_s24be,pcm_s24le,pcm_s32be,pcm_s32le,pcm_f32be,pcm_f32le \
+            --enable-encoder=flac --enable-filter=aresample \
             --enable-muxer=mp4,mov,ipod,matroska,webm,mp3,ogg,opus,adts,flac,wav,mpegts \
             --enable-parser=aac,ac3,av1,flac,h264,hevc,mpegaudio,mpegvideo,opus,vorbis,vp8,vp9 \
             --enable-bsfs
@@ -329,6 +338,14 @@ jobs:
           }
           if ($test.ExitCode -ne 0 -or -not (Test-Path out.wav)) { Write-Error "The small ffmpeg couldn't download over HTTPS"; exit 1 }
           Write-Host ("Clip download test passed ({0:N0} bytes)" -f (Get-Item out.wav).Length)
+          # Sound as HLS streams have it (a second of silence, AAC without a file
+          # around it) into an .m4a, and a song's clip written as FLAC
+          [IO.File]::WriteAllBytes("$dir\t.aac", [Convert]::FromBase64String("//FgQAOf/N4CAExhdmM2MC4zMS4xMDIAAjBADv/xYEABf/wBGCAH" + ("//FgQAF//AEYIAf/8WBAAX/8ARggB//xYEABf/wBGCAH" * 5)))
+          & $ff -hide_banner -v error -y -i t.aac -c copy -bsf:a aac_adtstoasc out.m4a
+          if ($LASTEXITCODE -ne 0) { Write-Error "The small ffmpeg can't put HLS sound into an .m4a"; exit 1 }
+          & $ff -hide_banner -v error -y -i out.wav -c copy -c:a flac out.flac
+          if ($LASTEXITCODE -ne 0) { Write-Error "The small ffmpeg can't write FLAC"; exit 1 }
+          Write-Host "HLS sound and FLAC tests passed"
 
       - name: Check ffmpeg.exe
         shell: pwsh

@@ -105,12 +105,25 @@ impl Online {
     /// picture up to 1080p; `vcodec:vp9` = VP9, else the codecs ranked below it
     /// (H.264), and only then the ones above it (AV1).
     pub(crate) fn sort(&self) -> String {
+        self.sort_with(None)
+    }
+
+    /// The same for a clip: of the streams with the best picture, a WebM one (VP9 /
+    /// Opus) before the codec chosen. ffmpeg can jump straight to the clip in
+    /// those, while in YouTube's MP4 streams (H.264 / AV1) it has to read
+    /// everything before the clip first.
+    fn clip_sort(&self) -> String {
+        self.sort_with(Some("vext:webm,aext:webm"))
+    }
+
+    fn sort_with(&self, before_codec: Option<&str>) -> String {
         let mut s = Vec::new();
         if self.max_height > 0 {
             s.push(format!("res:{}", self.max_height));
         }
         s.push(if self.hfr { "fps" } else { "fps:30" }.to_owned());
         s.push(if self.hdr { "hdr:12" } else { "hdr:sdr" }.to_owned());
+        s.extend(before_codec.map(str::to_owned));
         s.push(
             match self.codec {
                 VideoCodec::H264 => "vcodec:h264",
@@ -119,6 +132,10 @@ impl Online {
             }
             .to_owned(),
         );
+        // (between pictures alike in all that, one without sound in it: the sound
+        // codec below, meant for the separate sound, would favour a small file with
+        // both in it, and the sound's own settings didn't count)
+        s.push("+hasaud".to_owned());
         s.push(
             match self.audio {
                 AudioCodec::Aac => "acodec:aac",
@@ -251,6 +268,15 @@ pub(crate) fn short_url(s: &str) -> String {
     t.strip_prefix("www.").unwrap_or(t).to_owned()
 }
 
+/// The link as yt-dlp takes it: without the "ytdl://" that tells mpv to use yt-dlp
+fn page_address(url: &str) -> &str {
+    let url = url.trim_start();
+    match url.get(..7) {
+        Some(p) if p.eq_ignore_ascii_case("ytdl://") => &url[7..],
+        _ => url,
+    }
+}
+
 /// yt-dlp.exe beside the player, if it's there
 pub(crate) fn ytdlp_path() -> Option<PathBuf> {
     let p = std::env::current_exe().ok()?.parent()?.join("yt-dlp.exe");
@@ -368,6 +394,8 @@ pub(crate) struct LinkInfo {
     pub(crate) storyboard: Option<std::sync::Arc<Storyboard>>,
     /// A live stream (Twitch, a YouTube live...): no end, so no seeking along a bar
     pub(crate) live: bool,
+    /// The site has it in several parts, one video all the same
+    pub(crate) parts: bool,
     /// YouTube's "most replayed" graph, when it has one
     pub(crate) heatmap: Option<std::sync::Arc<Heatmap>>,
 }
@@ -388,7 +416,7 @@ pub(crate) struct VideoStream {
     pub(crate) hdr: bool,
     /// H.264 1, HEVC 2, VP9 3, AV1 4 (yt-dlp's order), others 0
     codec: i64,
-    /// "VP9"
+    /// "VP9" ("" if the site doesn't say)
     pub(crate) codec_name: String,
     /// The picture alone, without sound in the same stream
     alone: bool,
@@ -408,17 +436,20 @@ impl VideoStream {
         format!("{}p{fps}", self.lines)
     }
 
-    /// One of yt-dlp's formats (None: no picture in it)
+    /// One of yt-dlp's formats (None: no picture in it; a site that says nothing
+    /// about it: see `known`)
     fn read(f: &serde_json::Value) -> Option<Self> {
         let text = |k: &str| f[k].as_str().filter(|s| !s.trim().is_empty() && *s != "none").map(str::to_owned);
-        let vcodec = text("vcodec")?;
+        if f["vcodec"].as_str() == Some("none") {
+            return None;
+        }
         let id = text("format_id").unwrap_or_default();
         let fps = f["fps"].as_f64().unwrap_or(0.0);
         let mut parts = vec![id.clone()];
         if let Some(h) = f["height"].as_u64() {
             parts.push(if fps > 31.0 { format!("{h}p{}", fps.round()) } else { format!("{h}p") });
         }
-        let codec = codec_label(&vcodec);
+        let codec = text("vcodec").map(|c| codec_label(&c)).unwrap_or_default();
         let rank = match codec.as_str() {
             "H.264" => 1,
             "HEVC" => 2,
@@ -426,7 +457,7 @@ impl VideoStream {
             "AV1" => 4,
             _ => 0,
         };
-        parts.push(codec.clone());
+        parts.extend(Some(codec.clone()).filter(|c| !c.is_empty()));
         let range = text("dynamic_range").filter(|d| d != "SDR");
         parts.extend(range.clone());
         let kbps = f["vbr"].as_f64().or_else(|| f["tbr"].as_f64()).unwrap_or(0.0);
@@ -449,12 +480,18 @@ impl VideoStream {
             hdr: range.is_some(),
             codec: rank,
             codec_name: codec,
-            alone: text("acodec").is_none(),
+            alone: f["acodec"].as_str() == Some("none"),
             direct: Self::playable(f),
             kbps,
             size: f["filesize"].as_f64().or_else(|| f["filesize_approx"].as_f64()),
             details: parts.join(" \u{b7} "),
         })
+    }
+
+    /// The site says something about its picture (some leave out the codec, some
+    /// say nothing at all: then it could just as well be a song)
+    fn known(&self) -> bool {
+        self.lines > 0 || !self.codec_name.is_empty()
     }
 
     /// Something mpv can switch to by its address alone: a plain file or an HLS
@@ -473,10 +510,15 @@ impl VideoStream {
 
 impl LinkInfo {
     /// The qualities to choose from, largest first: one stream for each, the one
-    /// the Online video settings would take (or the one it opened with)
-    pub(crate) fn qualities(&self, o: &Online) -> Vec<VideoStream> {
+    /// the Online video settings would take (or the one it opened with). `size`:
+    /// the picture it opened with, for a site that doesn't say (`sizeless`).
+    pub(crate) fn qualities(&self, o: &Online, size: Option<(i64, i64)>) -> Vec<VideoStream> {
+        let own = self.sizeless().zip(size).map(|(s, (w, h))| {
+            let lines = w.min(h).clamp(0, 100_000) as u32;
+            VideoStream { lines, res: lines, ..s.clone() }
+        });
         let mut best: Vec<&VideoStream> = Vec::new();
-        for s in self.streams.iter().filter(|s| s.lines > 0) {
+        for s in self.streams.iter().chain(&own).filter(|s| s.lines > 0) {
             match best.iter_mut().find(|b| b.lines == s.lines) {
                 Some(b) => {
                     if s.id == self.opened || (b.id != self.opened && o.rank(s) > o.rank(b)) {
@@ -490,6 +532,11 @@ impl LinkInfo {
         best.into_iter().cloned().collect()
     }
 
+    /// The stream it opened with, if the site doesn't say how large its picture is
+    fn sizeless(&self) -> Option<&VideoStream> {
+        self.stream_showing(Some("")).filter(|s| s.lines == 0)
+    }
+
     /// The stream whose picture is showing (`picture`: see `Snapshot::picture`)
     pub(crate) fn stream_showing(&self, picture: Option<&str>) -> Option<&VideoStream> {
         match picture? {
@@ -501,7 +548,7 @@ impl LinkInfo {
     /// The info panel's lines, with `video` as the picture playing
     pub(crate) fn info_rows(&self, video: Option<&VideoStream>) -> Vec<(&'static str, String)> {
         let mut rows = self.rows.clone();
-        if let Some(v) = video {
+        if let Some(v) = video.filter(|v| !v.details.is_empty()) {
             rows.push(("Video stream", v.details.clone()));
         }
         if let Some(a) = &self.sound {
@@ -691,7 +738,11 @@ pub(crate) fn parse_link_result(text: &str) -> Option<LinkInfo> {
     }
     // The other qualities it comes in
     for f in j["formats"].as_array().into_iter().flatten() {
-        streams.extend(VideoStream::read(f).filter(|v| v.direct && v.id != opened));
+        streams.extend(VideoStream::read(f).filter(|v| v.direct && v.known() && v.id != opened));
+    }
+    // (nothing known about any, as for a plain video file: nothing to choose or tell)
+    if !streams.iter().any(VideoStream::known) {
+        streams.clear();
     }
 
     // Thumbnails: a small video-only stream that can be opened straight (not a
@@ -723,9 +774,10 @@ pub(crate) fn parse_link_result(text: &str) -> Option<LinkInfo> {
         })
     };
     let live = j["is_live"].as_bool() == Some(true) || text(&j["live_status"]).as_deref() == Some("is_live");
+    let parts = j["_type"].as_str() == Some("multi_video");
     let heatmap = if live { None } else { parse_heatmap(&j) };
     let storyboard = if live { None } else { parse_storyboard(&j) };
-    Some(LinkInfo { url: String::new(), error: None, rows, streams, opened, user_agent, headers, sound, sound_size, preview, live, heatmap, storyboard })
+    Some(LinkInfo { url: String::new(), error: None, rows, streams, opened, user_agent, headers, sound, sound_size, preview, live, parts, heatmap, storyboard })
 }
 
 /// The user agent and the other HTTP headers ("Name: value") a stream is asked for with
@@ -819,12 +871,13 @@ pub(crate) struct UrlBox {
 /// The Open URL box's text field (it keeps the keyboard; nothing else does)
 pub(crate) const URL_FIELD: &str = "url_field";
 
-/// A link being opened: since when, and whether mpv has started on it
+/// A link being opened
 pub(crate) struct UrlLoad {
     pub(crate) since: std::time::Instant,
-    pub(crate) seen: bool,
-    /// When mpv gave up on it (the message waits a moment for yt-dlp's reason)
-    pub(crate) failed_at: Option<std::time::Instant>,
+    /// How many links hadn't opened by then (`Snapshot::failed`)
+    pub(crate) failures: u32,
+    /// Its second try, after yt-dlp was updated
+    pub(crate) again: bool,
 }
 
 /// The qualities of the online video playing (the quality button and its menu)
@@ -894,15 +947,16 @@ impl FluentMediaPlayer {
         self.folder_files = Vec::new();
         self.folder_index = None;
         self.scan_gen += 1; // a folder scan still running is no longer wanted
-        self.media_title.clear();
-        self.link_error = None;
+        self.load_entry(url);
+    }
+
+    /// A link is about to be handed to mpv: opened by itself, or from a playlist
+    pub(crate) fn prepare_link(&mut self) {
         self.apply_online();
-        self.link_retry = None;
         // (mpv's copy of yt-dlp's answer is for the previous link: clear it, so
         // whatever is there after this one has loaded or failed is about this one)
         self.link.command("del", &[YTDL_RESULT]);
-        self.url_load = Some(UrlLoad { since: std::time::Instant::now(), seen: false, failed_at: None });
-        self.load_entry(url);
+        self.url_load = Some(UrlLoad { since: std::time::Instant::now(), failures: self.link.snapshot().failed.0, again: false });
     }
 
     /// Hand the Online video choices to mpv's yt-dlp support (used for the next
@@ -918,43 +972,37 @@ impl FluentMediaPlayer {
     /// Follow a link being opened: done once mpv is playing it, failed if mpv gave
     /// up on it (yt-dlp couldn't find a video there, no internet, ...)
     pub(crate) fn track_url_load(&mut self, ctx: &egui::Context, snap: &Snapshot) {
-        let Some(load) = self.url_load.as_mut() else { return };
+        let Some(load) = &self.url_load else { return };
         // (the first moment can still show the previous file: the same link
         // opened again would look loaded already)
         if load.since.elapsed() < std::time::Duration::from_millis(150) {
             return;
         }
-        if snap.path == self.current_file {
-            load.seen = true;
-            // (not the picture size: mpv keeps the previous video's while a link is
-            // still being looked up, which looked like the link had loaded)
-            if snap.duration > 0.0 || snap.time_pos > 0.0 {
-                self.url_load = None;
-                return;
-            }
-        }
-        if !(load.seen && snap.idle) {
+        // (not the picture size: mpv keeps the previous video's while a link is
+        // still being looked up, which looked like the link had loaded)
+        if snap.plays(&self.current_file) && (snap.duration > 0.0 || snap.time_pos > 0.0 || snap.still) {
+            self.url_load = None;
+            self.dead_links = 0;
             return;
         }
-        // Failed. Wait a moment for yt-dlp's answer, to say why.
-        let info = snap.link_info.as_ref().filter(|i| i.url == self.current_file);
-        let failed_at = *load.failed_at.get_or_insert_with(std::time::Instant::now);
-        if info.is_none() && failed_at.elapsed() < std::time::Duration::from_millis(1500) {
+        if snap.failed.0 == load.failures || snap.failed.1 != self.current_file {
             return;
         }
-        let reason = info.and_then(|i| i.error.clone());
+        let again = load.again;
         self.url_load = None;
-        self.has_file = false;
         let url = self.current_file.clone();
+        let reason = snap.link_info.as_ref().filter(|i| i.url == url).and_then(|i| i.error.clone());
         if ytdlp_path().is_none() {
-            self.show_link_error("Couldn't open this link", "yt-dlp.exe isn't in the player's folder".to_owned());
+            self.link_failed("yt-dlp.exe isn't in the player's folder".to_owned());
         } else if reason.as_deref().is_some_and(update_wont_help) {
             // (private, removed, a bad link...: updating yt-dlp wouldn't change that)
-            self.show_link_error("Couldn't open this link", reason.unwrap_or_default());
-        } else if self.retried_url.as_deref() != Some(url.as_str()) {
-            // First failure for this link: maybe yt-dlp is out of date. Update it
-            // and try again once.
-            self.retried_url = Some(url.clone());
+            self.link_failed(reason.unwrap_or_default());
+        } else if again {
+            let why = reason.unwrap_or_else(|| "yt-dlp couldn't play it".to_owned());
+            self.link_failed(format!("{why} (even with the newest yt-dlp)"));
+        } else {
+            // Maybe yt-dlp is out of date. Update it and try the link once more.
+            self.has_file = false;
             let outcome = Arc::new(std::sync::Mutex::new(None));
             let (slot, ctx) = (outcome.clone(), ctx.clone());
             std::thread::spawn(move || {
@@ -965,14 +1013,29 @@ impl FluentMediaPlayer {
                 ctx.request_repaint();
             });
             self.link_retry = Some(LinkRetry { url, since: std::time::Instant::now(), reason, outcome });
-        } else {
-            let why = reason.unwrap_or_else(|| "yt-dlp couldn't play it".to_owned());
-            self.show_link_error("Couldn't open this link", format!("{why} (even with the newest yt-dlp)"));
         }
     }
 
+    /// The link didn't open, and that's final: say so. In a playlist, on to the
+    /// next entry (unless none of them opens).
+    fn link_failed(&mut self, detail: String) {
+        self.has_file = false;
+        let mut detail = detail;
+        if let (Some(_), Some(i)) = (&self.playlist, self.folder_index) {
+            let name = self.playlist_rows.get(i).map_or_else(String::new, |r| if is_url(&r.title) { short_url(&r.title) } else { r.title.clone() });
+            detail = format!("{name}: {detail}");
+            let dead = self.dead_links + 1;
+            if let Some(next) = self.step_index(1).filter(|_| dead < self.folder_files.len()) {
+                self.play_index(next);
+                self.dead_links = dead;
+            }
+        }
+        self.show_link_error("Couldn't open this link", detail);
+    }
+
     /// yt-dlp has finished updating after a link failed: try the link again, or
-    /// say why not
+    /// say why not (not if something else has been opened meanwhile: load_entry
+    /// forgets the retry)
     pub(crate) fn poll_link_retry(&mut self) {
         let Some(outcome) = self.link_retry.as_ref().and_then(|r| r.outcome.lock().ok().and_then(|mut o| o.take())) else {
             return;
@@ -980,15 +1043,14 @@ impl FluentMediaPlayer {
         let Some(retry) = self.link_retry.take() else { return };
         let why = retry.reason.unwrap_or_else(|| "yt-dlp couldn't play it".to_owned());
         match outcome {
-            // (unless something else has been opened in the meantime)
-            UpdateOutcome::Updated if self.current_file == retry.url && !self.has_file => self.open_url(&retry.url),
-            UpdateOutcome::Updated => {}
-            UpdateOutcome::UpToDate => {
-                self.show_link_error("Couldn't open this link", format!("{why} (yt-dlp is already the newest version)"));
+            UpdateOutcome::Updated => {
+                self.load_entry(&retry.url);
+                if let Some(load) = self.url_load.as_mut() {
+                    load.again = true;
+                }
             }
-            UpdateOutcome::Failed => {
-                self.show_link_error("Couldn't open this link", format!("{why} (updating yt-dlp didn't work: offline?)"));
-            }
+            UpdateOutcome::UpToDate => self.link_failed(format!("{why} (yt-dlp is already the newest version)")),
+            UpdateOutcome::Failed => self.link_failed(format!("{why} (updating yt-dlp didn't work: offline?)")),
         }
     }
 
@@ -1005,13 +1067,29 @@ impl FluentMediaPlayer {
             return;
         };
         if !self.quality.as_ref().is_some_and(|q| Arc::ptr_eq(&q.info, info)) {
-            let list = info.qualities(&self.online);
+            let mut size = None;
+            if info.sizeless().is_some() && snap.video_kind != mpv_link::VideoKind::None {
+                // (as mpv said it when it showed this video's first picture)
+                let r = mpv_link::RESTART.lock().unwrap_or_else(|e| e.into_inner());
+                if r.0 != snap.path || r.1 <= 0 || r.2 <= 0 {
+                    drop(r);
+                    self.quality = None;
+                    return;
+                }
+                size = Some((r.1, r.2));
+            }
+            let list = info.qualities(&self.online, size);
             self.quality = (!list.is_empty()).then(|| Quality { info: info.clone(), list, now: None, wanted: None, changed: None });
         }
         let Some(q) = self.quality.as_mut() else { return };
         // (no picture for a moment while the file opens is not "Audio only")
         if snap.picture.is_some() || snap.video_kind == mpv_link::VideoKind::None {
             q.now = snap.picture.as_deref().and_then(|p| info.stream_showing(Some(p))).and_then(|s| q.list.iter().position(|l| l.id == s.id));
+            if q.now.is_none() && snap.picture.is_some() {
+                // (a picture that isn't in the list: no button rather than "Audio")
+                self.quality = None;
+                return;
+            }
         }
         let Some((wanted, failures)) = q.wanted else { return };
         if q.now == wanted {
@@ -1050,9 +1128,9 @@ impl FluentMediaPlayer {
         let mut o = self.online;
         if let Some(q) = self.quality.as_ref().filter(|q| q.info.url == source) {
             match q.shown() {
-                Some(i) if q.list[i].id != q.info.opened => o.max_height = q.list[i].res,
-                Some(_) => {}
-                None => o.max_height = 0,
+                Some(i) if q.list[i].id != q.info.opened => o.max_height = if q.list[i].res > 0 { q.list[i].res } else { q.list[i].lines },
+                None if q.opening() || self.video_kind == VideoKind::None => o.max_height = 0,
+                _ => {}
             }
         }
         o
@@ -1225,9 +1303,111 @@ impl SaveRun {
 /// How one run of yt-dlp went
 struct Attempt {
     saved: Option<String>,
-    /// The file's name, for tidying up after a failure
-    file: Option<String>,
     error: Option<String>,
+}
+
+/// One download at a time: one that was cancelled can still be tidying up when the
+/// same video is saved again
+static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// What to tell yt-dlp to save a link: the formats from `o`, `clip` to download
+/// only that stretch, `parts` for a video the site has in several (`LinkInfo`)
+fn save_args(url: &str, o: &Online, clip: Option<(f64, f64)>, parts: bool) -> Vec<String> {
+    let audio_only = o.max_height == 0;
+    let mut args: Vec<String> = Vec::new();
+    let mut add = |list: &[&str]| args.extend(list.iter().map(|a| (*a).to_owned()));
+    add(&["--no-playlist", "--newline", "--no-mtime", "--encoding", "utf-8"]);
+    if !parts {
+        // (a page with several videos: the first, not all of them)
+        add(&["--playlist-items", "1"]);
+    }
+    add(&["-f", &o.format(), "-S", &if clip.is_some() { o.clip_sort() } else { o.sort() }]);
+    add(&["--merge-output-format", "mp4/webm/mkv"]);
+    // A clip: only that stretch is downloaded (yt-dlp has ffmpeg fetch just that
+    // part of the streams), cut at the nearest keyframes, no re-encoding
+    let mut tag = String::new();
+    if let Some((a, b)) = clip {
+        add(&["--download-sections", &format!("*{a:.2}-{b:.2}")]);
+        // The clip starts at the keyframe before its start, so its first
+        // moments have negative times; players then show the wrong length and
+        // jump ahead when it starts. This moves the clip's start to 0:00.
+        add(&["--downloader-args", "ffmpeg_o:-avoid_negative_ts make_zero"]);
+        tag = format!(" [{}]", clip_tag(a, b));
+    }
+    let audio = if audio_only { " (audio)" } else { "" };
+    add(&["-o", &format!("%(title).140B{audio}{tag}.%(ext)s")]);
+    // Progress, the file's name before it downloads (to watch it grow), and where
+    // it ended up; one line each, easy to read back
+    add(&["--progress", "--progress-template", PROGRESS_TEMPLATE]);
+    add(&["--print", "before_dl:RMP-FILE %(filename)s", "--print", "after_move:RMP-SAVED %(filepath)s", "--no-simulate"]);
+    if audio_only {
+        add(&["-x"]); // the sound on its own: .opus or .m4a rather than .webm
+    }
+    add(&["--", page_address(url)]);
+    args
+}
+
+/// The folder a download is put together in, inside the one picked: yt-dlp takes a
+/// file that's there already under the video's name for the finished download (the
+/// same video saved at another quality, say). Always the same for the same video
+/// and settings: a save cut short by closing the player carries on from its pieces.
+fn work_folder(folder: &Path, args: &[String]) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    args.hash(&mut h);
+    folder.join(format!("saving-{:08x}", h.finish() as u32))
+}
+
+/// `name`.`ext` in `folder`, or "`name` (2).`ext`" and so on if that's taken
+fn free_name(folder: &Path, name: &str, ext: &str) -> PathBuf {
+    let mut out = folder.join(format!("{name}.{ext}"));
+    let mut n = 2;
+    while out.exists() {
+        out = folder.join(format!("{name} ({n}).{ext}"));
+        n += 1;
+    }
+    out
+}
+
+/// The finished download out of its work folder and into the one picked, never
+/// over a file that's there. `saved`: where yt-dlp said it is. None: it isn't there.
+fn take_out(work: &Path, folder: &Path, saved: &str) -> Option<PathBuf> {
+    let mut file = PathBuf::from(saved);
+    if !file.is_file() {
+        // (a video in parts: yt-dlp joins them, and names only the last part)
+        file = std::fs::read_dir(work).ok()?.flatten().map(|e| e.path()).find(|p| p.is_file() && !is_piece(p))?;
+    }
+    let (name, ext) = (file.file_stem()?.to_string_lossy().into_owned(), file.extension()?.to_string_lossy().into_owned());
+    // (it can stay locked for a moment, by a virus scanner for one)
+    for _ in 0..10 {
+        let out = free_name(folder, &name, &ext);
+        if std::fs::rename(&file, &out).is_ok() {
+            remove_work(work);
+            return Some(out);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    Some(file)
+}
+
+/// One of the pieces yt-dlp makes on the way ("Title.f303.webm",
+/// "Title.f303.webm.part", "Title.temp.webm", …)
+fn is_piece(path: &Path) -> bool {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let before_ext = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let format = before_ext.rsplit_once(".f").is_some_and(|(_, id)| !id.contains(' ') && id.bytes().any(|b| b.is_ascii_digit()));
+    name.ends_with(".part") || name.ends_with(".ytdl") || name.contains(".part-Frag") || before_ext.ends_with(".temp") || format
+}
+
+/// The work folder with whatever is in it (after a cancel or failure: its pieces)
+fn remove_work(work: &Path) {
+    // (the files can stay locked for a moment after yt-dlp has been ended)
+    for _ in 0..10 {
+        if std::fs::remove_dir_all(work).is_ok() || !work.exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
 }
 
 impl SaveJob {
@@ -1261,9 +1441,9 @@ impl SaveJob {
         }
     }
 
-    /// Start yt-dlp saving `url` into `folder`, with the formats from `o`. If it
-    /// fails, yt-dlp updates itself and it's tried once more.
-    fn start(ctx: &egui::Context, url: &str, title: String, folder: &str, o: Online, clip: Option<(f64, f64)>) -> Self {
+    /// Start yt-dlp saving into `folder` (`args`: see `save_args`). If it fails,
+    /// yt-dlp updates itself and it's tried once more.
+    fn start(ctx: &egui::Context, title: String, folder: &str, args: Vec<String>) -> Self {
         let Some(exe) = ytdlp_path() else {
             return Self::failed(title, "yt-dlp.exe isn't in the player's folder");
         };
@@ -1271,57 +1451,11 @@ impl SaveJob {
         if !tools.join("ffmpeg.exe").is_file() {
             return Self::failed(title, "ffmpeg.exe isn't in the player's folder");
         }
-        let audio_only = o.max_height == 0;
-        let mut args: Vec<std::ffi::OsString> = Vec::new();
-        let mut add = |a: &str| args.push(a.into());
-        for a in ["--no-playlist", "--newline", "--no-mtime", "--encoding", "utf-8"] {
-            add(a);
-        }
-        add("-f");
-        add(&o.format());
-        add("-S");
-        // A clip prefers WebM streams (VP9 / Opus): ffmpeg can jump straight to
-        // the clip in those, while in YouTube's MP4 streams (H.264 / AV1) it has to
-        // read everything before the clip first. Same quality settings otherwise;
-        // sites without WebM still get MP4.
-        add(&if clip.is_some() { format!("vext:webm,aext:webm,{}", o.sort()) } else { o.sort() });
-        add("--merge-output-format");
-        add("mp4/webm/mkv");
-        add("-P");
-        add(folder);
-        // A clip: only that stretch is downloaded (yt-dlp has ffmpeg fetch just that
-        // part of the streams), cut at the nearest keyframes, no re-encoding
-        let mut tag = String::new();
-        if let Some((a, b)) = clip {
-            add("--download-sections");
-            add(&format!("*{a:.2}-{b:.2}"));
-            // The clip starts at the keyframe before its start, so its first
-            // moments have negative times; players then show the wrong length and
-            // jump ahead when it starts. This moves the clip's start to 0:00.
-            add("--downloader-args");
-            add("ffmpeg_o:-avoid_negative_ts make_zero");
-            tag = format!(" [{}]", clip_tag(a, b));
-        }
-        add("-o");
-        // (audio gets its own name: as "Title.webm" it would be taken for an earlier
-        // save of the video, and that file used and deleted)
-        let audio = if audio_only { " (audio)" } else { "" };
-        add(&format!("%(title).140B{audio}{tag}.%(ext)s"));
-        // Progress, the file's name before it downloads (to tidy up after a cancel),
-        // and where it ended up; one line each, easy to read back
-        for a in ["--progress", "--progress-template", PROGRESS_TEMPLATE] {
-            add(a);
-        }
-        for a in ["--print", "before_dl:RMP-FILE %(filename)s", "--print", "after_move:RMP-SAVED %(filepath)s", "--no-simulate"] {
-            add(a);
-        }
-        if audio_only {
-            add("-x"); // the sound on its own: .opus or .m4a rather than .webm
-        }
-        add("--ffmpeg-location");
-        args.push(tools.into_os_string());
-        args.push("--".into());
-        args.push(url.into());
+        let folder = PathBuf::from(folder);
+        let work = work_folder(&folder, &args);
+        // (first, as `args` ends with the link)
+        let mut all: Vec<std::ffi::OsString> = vec!["-P".into(), work.clone().into(), "--ffmpeg-location".into(), tools.into()];
+        all.extend(args.into_iter().map(Into::into));
 
         let stage = Arc::new(std::sync::Mutex::new(SaveStage::Starting));
         let run = Arc::new(SaveRun::default());
@@ -1333,7 +1467,12 @@ impl SaveJob {
                 }
                 ctx.request_repaint();
             };
-            let mut attempt = run_ytdlp(&exe, &args, &shared, &set);
+            let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+            if std::fs::create_dir_all(&work).is_err() {
+                set(SaveStage::Failed("Files can't be written to that folder".to_owned()));
+                return;
+            }
+            let mut attempt = run_ytdlp(&exe, &all, &shared, &set);
             let mut note = "";
             // Failed (not cancelled): maybe yt-dlp is out of date. Update, try again.
             // (Not when the error is about the video itself: private, removed...)
@@ -1341,13 +1480,11 @@ impl SaveJob {
                 set(SaveStage::Updating);
                 match update_ytdlp() {
                     UpdateOutcome::Updated if !shared.cancelled() => {
-                        // (the first try's half-downloaded pieces: the new yt-dlp
-                        // may pick other formats, under other names)
-                        if let Some(f) = &attempt.file {
-                            remove_leftovers(f);
-                        }
+                        // (not with the first try's pieces: the new yt-dlp may
+                        // pick other formats)
+                        remove_work(&work);
                         set(SaveStage::Starting);
-                        attempt = run_ytdlp(&exe, &args, &shared, &set);
+                        attempt = run_ytdlp(&exe, &all, &shared, &set);
                         note = " (even with the newest yt-dlp)";
                     }
                     UpdateOutcome::Updated => {}
@@ -1355,12 +1492,10 @@ impl SaveJob {
                     UpdateOutcome::Failed => note = " (updating yt-dlp didn't work: offline?)",
                 }
             }
-            match attempt.saved {
-                Some(path) => set(SaveStage::Done(path)),
+            match attempt.saved.and_then(|p| take_out(&work, &folder, &p)) {
+                Some(path) => set(SaveStage::Done(path.to_string_lossy().into_owned())),
                 None => {
-                    if let Some(f) = &attempt.file {
-                        remove_leftovers(f);
-                    }
+                    remove_work(&work);
                     let why = attempt.error.unwrap_or_else(|| "yt-dlp stopped before the video was saved".to_owned());
                     set(SaveStage::Failed(format!("{why}{note}")));
                 }
@@ -1380,7 +1515,7 @@ fn run_ytdlp(exe: &Path, args: &[std::ffi::OsString], run: &Arc<SaveRun>, set: &
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let failed = |why: &str| Attempt { saved: None, file: None, error: Some(why.to_owned()) };
+    let failed = |why: &str| Attempt { saved: None, error: Some(why.to_owned()) };
     if run.cancelled() {
         return failed("Cancelled");
     }
@@ -1398,7 +1533,7 @@ fn run_ytdlp(exe: &Path, args: &[std::ffi::OsString], run: &Arc<SaveRun>, set: &
         run.end();
     }
     let errors = child.stderr.take().map(|e| std::thread::spawn(move || last_error(e)));
-    let (mut file, mut saved) = (None, None);
+    let mut saved = None;
     let (mut had_video, mut had_audio) = (false, false);
     if let Some(out) = child.stdout.take() {
         for line in std::io::BufReader::new(out).split(b'\n') {
@@ -1410,7 +1545,6 @@ fn run_ytdlp(exe: &Path, args: &[std::ffi::OsString], run: &Arc<SaveRun>, set: &
                     set(s);
                 }
             } else if let Some(p) = line.strip_prefix("RMP-FILE ") {
-                file = Some(p.to_owned());
                 // (found the video; downloading starts. Clips report no progress:
                 // watch the file grow instead, "<name>.part" while ffmpeg writes it)
                 set(SaveStage::Downloading(SavePart::Both, None));
@@ -1436,7 +1570,7 @@ fn run_ytdlp(exe: &Path, args: &[std::ffi::OsString], run: &Arc<SaveRun>, set: &
         *g = None;
     }
     run.pid.store(0, Ordering::Relaxed);
-    Attempt { saved: saved.filter(|_| ok), file, error }
+    Attempt { saved: saved.filter(|_| ok), error }
 }
 
 impl Drop for SaveJob {
@@ -1561,43 +1695,6 @@ fn error_from_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Option<String> 
     last
 }
 
-/// After a cancel or failure: delete the half-downloaded pieces of `file`
-/// ("Title.f303.webm", "Title.f303.webm.part", "Title.temp.webm", …), and only those
-fn remove_leftovers(file: &str) {
-    let path = Path::new(file);
-    let (Some(dir), Some(stem)) = (path.parent(), path.file_stem().map(|s| s.to_string_lossy().into_owned())) else {
-        return;
-    };
-    let leftover = |name: &str| -> bool {
-        let Some(rest) = name.strip_prefix(stem.as_str()) else { return false };
-        if !rest.starts_with('.') {
-            return false;
-        }
-        if rest.ends_with(".part") || rest.ends_with(".ytdl") || rest.contains(".part-Frag") || rest.starts_with(".temp.") {
-            return true;
-        }
-        // ".f<format id>.<ext>": one downloaded part, never joined
-        rest.strip_prefix(".f")
-            .and_then(|r| r.split_once('.'))
-            .is_some_and(|(id, ext)| !id.is_empty() && id.bytes().any(|b| b.is_ascii_digit()) && !id.contains(' ') && !ext.contains('.'))
-    };
-    // (the files can stay locked for a moment after yt-dlp has been ended)
-    for _ in 0..5 {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
-        let mut left = false;
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if leftover(&name) && std::fs::remove_file(e.path()).is_err() {
-                left = true;
-            }
-        }
-        if !left {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(400));
-    }
-}
-
 /// Open the file's folder in Explorer with the file selected
 pub(crate) fn show_in_folder(path: &str) {
     #[cfg(windows)]
@@ -1620,47 +1717,76 @@ pub(crate) fn show_in_folder(path: &str) {
 }
 
 impl FluentMediaPlayer {
+    /// Something is being saved already: one at a time (says so)
+    fn busy_saving(&mut self) -> bool {
+        let Some(job) = self.save.as_ref().filter(|j| j.running()) else { return false };
+        let detail = format!("Wait until \u{201c}{}\u{201d} is done, or close its card to cancel it.", job.title);
+        self.show_link_error("Still saving", detail);
+        true
+    }
+
+    /// A live stream has no end to save up to (says so)
+    fn live_now(&mut self) -> bool {
+        if self.live {
+            self.show_link_error("A live stream can't be saved", "It can be once the stream has ended.".to_owned());
+        }
+        self.live
+    }
+
+    /// What's playing, to save it: for a link the address mpv is on (a playlist's
+    /// link has turned into its videos')
+    fn to_save(&self, clip: Option<(f64, f64)>) -> SavePending {
+        let source = if self.link_now.is_empty() { &self.current_file } else { &self.link_now }.clone();
+        let parts = self.link.snapshot().link_info.as_ref().is_some_and(|i| i.url == source && i.parts);
+        SavePending { source, title: self.file_name(), clip, parts }
+    }
+
     /// Save video as…: ask for a folder (the save starts once one is picked)
     pub(crate) fn ask_save_folder(&mut self) {
-        if !self.has_file || !is_url(&self.current_file) {
+        if !self.has_file || !is_url(&self.current_file) || self.live_now() || self.busy_saving() {
             return;
         }
-        self.save_pending = Some(SavePending { source: self.current_file.clone(), title: self.file_name(), clip: None });
+        self.save_pending = Some(self.to_save(None));
         taskbar::folder_dialog(self.hwnd);
     }
 
     /// Save clip as…: ask for a folder for the clip being set up
     pub(crate) fn ask_clip_folder(&mut self) {
-        let Some(c) = &self.clip else { return };
-        if !self.has_file {
+        let Some(range) = self.clip.as_ref().map(|c| (c.start, c.end)) else { return };
+        if !self.has_file || self.busy_saving() {
             return;
         }
-        self.save_pending = Some(SavePending { source: self.current_file.clone(), title: self.file_name(), clip: Some((c.start, c.end)) });
+        self.save_pending = Some(self.to_save(Some(range)));
         taskbar::folder_dialog(self.hwnd);
     }
 
     /// A folder was picked for Save video as… / Save clip as…
     pub(crate) fn start_save(&mut self, ctx: &egui::Context, folder: &str) {
         let Some(p) = self.save_pending.take() else { return };
-        let online = self.save_settings(&p.source);
-        // (one at a time: a save still running is replaced, which cancels it)
+        // (again: the folder was asked for a while ago)
+        if self.busy_saving() || (p.clip.is_none() && p.source == self.link_now && self.live_now()) {
+            return;
+        }
+        let mut title = p.title;
+        if let Some((a, b)) = p.clip {
+            self.clip = None;
+            title = format!("{title} \u{b7} {}\u{2013}{}", fmt_tenths(a), fmt_tenths(b));
+        }
         self.save = Some(match p.clip {
-            Some((a, b)) => {
-                self.clip = None;
-                let title = format!("{} \u{b7} {}\u{2013}{}", p.title, fmt_tenths(a), fmt_tenths(b));
-                if is_url(&p.source) {
-                    SaveJob::start(ctx, &p.source, title, folder, online, Some((a, b)))
-                } else {
-                    SaveJob::cut_local(ctx, &p.source, title, folder, a, b)
-                }
-            }
-            None => SaveJob::start(ctx, &p.source, p.title, folder, online, None),
+            Some((a, b)) if !is_url(&p.source) => SaveJob::cut_local(ctx, &p.source, title, folder, a, b),
+            _ => SaveJob::start(ctx, title, folder, save_args(&p.source, &self.save_settings(&p.source), p.clip, p.parts)),
         });
+    }
+
+    /// A clip can be saved of what's playing (a link or a file here; not a file
+    /// inside an archive, which ffmpeg can't read, nor a moving picture)
+    pub(crate) fn can_clip(&self) -> bool {
+        self.has_file && self.duration > 1.0 && !self.live && !self.is_picture() && !is_archive_entry(&self.current_file)
     }
 
     /// Save clip as…: start setting up a clip, from the playhead
     pub(crate) fn start_clip(&mut self) {
-        if self.has_file && self.duration > 1.0 && !self.live && self.clip.is_none() && !is_archive_entry(&self.current_file) {
+        if self.can_clip() && self.clip.is_none() {
             self.clip = Some(ClipUi::new(self.time_pos, self.duration));
             self.main_menu = false;
         }
@@ -1680,6 +1806,8 @@ pub(crate) struct SavePending {
     title: String,
     /// A clip (start, end in seconds), or None for the whole video
     clip: Option<(f64, f64)>,
+    /// See `LinkInfo::parts`
+    parts: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1818,7 +1946,42 @@ fn clip_tag(a: f64, b: f64) -> String {
 }
 
 /// Containers a clip of a file here keeps (others become .mkv, which holds anything)
-const CLIP_KEEPS: [&str; 14] = ["mp4", "m4v", "mov", "mkv", "webm", "ts", "m2ts", "mts", "mp3", "m4a", "flac", "ogg", "opus", "wav"];
+const CLIP_KEEPS: [&str; 13] = ["mp4", "m4v", "mov", "mkv", "webm", "ts", "m2ts", "mts", "mp3", "m4a", "ogg", "opus", "wav"];
+/// Songs whose clip is written anew as .flac, which loses nothing. FLAC copied as it
+/// is keeps the whole song's length in its header; the others ffmpeg can only read.
+const CLIP_TO_FLAC: [&str; 5] = ["flac", "aiff", "aif", "ape", "wv"];
+
+/// What a clip of `path` is saved as: its ending
+fn clip_ext(path: &str) -> String {
+    let ext = Path::new(path).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        e if CLIP_TO_FLAC.contains(&e) => "flac".to_owned(),
+        e if CLIP_KEEPS.contains(&e) => ext,
+        _ => "mkv".to_owned(),
+    }
+}
+
+/// What to tell ffmpeg to cut `start`..`end` out of `path` into `out`
+fn cut_args(path: &str, out: &Path, start: f64, end: f64) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
+    let mut add = |list: &[&str]| args.extend(list.iter().map(Into::into));
+    add(&["-hide_banner", "-nostdin", "-loglevel", "error", "-nostats", "-progress", "pipe:1"]);
+    // (.avi and .mpg don't store a time for every picture, and .mkv needs one)
+    add(&["-fflags", "+genpts"]);
+    add(&["-ss", &format!("{start:.3}"), "-to", &format!("{end:.3}"), "-i", path]);
+    // The pictures and sound (not cover art, subtitles or data), copied as they are
+    add(&["-map", "0:V?", "-map", "0:a?", "-c", "copy", "-avoid_negative_ts", "make_zero", "-map_metadata", "0"]);
+    match out.extension().and_then(|e| e.to_str()) {
+        Some("flac") => add(&["-c:a", "flac"]),
+        // (by itself ffmpeg writes .m4v for iPods, which can't have HEVC in it)
+        Some("m4v") => add(&["-f", "mp4", "-movflags", "+faststart"]),
+        Some("mp4" | "mov" | "m4a") => add(&["-movflags", "+faststart"]),
+        _ => {}
+    }
+    add(&["-n"]);
+    args.push(out.into());
+    args
+}
 
 impl SaveJob {
     /// Cut `start`..`end` out of the file at `path` into `folder` with ffmpeg
@@ -1830,40 +1993,10 @@ impl SaveJob {
         else {
             return Self::failed(title, "ffmpeg.exe isn't in the player's folder");
         };
-        let src = Path::new(path);
-        let stem = src.file_stem().map_or_else(|| "clip".to_owned(), |s| s.to_string_lossy().into_owned());
-        let ext = src
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            .filter(|e| CLIP_KEEPS.contains(&e.as_str()))
-            .unwrap_or_else(|| "mkv".to_owned());
+        let stem = Path::new(path).file_stem().map_or_else(|| "clip".to_owned(), |s| s.to_string_lossy().into_owned());
         // "Name [12m30s-13m15s].mp4", or "... (2).mp4" if that's taken
-        let base = format!("{stem} [{}]", clip_tag(start, end));
-        let mut out = Path::new(folder).join(format!("{base}.{ext}"));
-        let mut n = 2;
-        while out.exists() {
-            out = Path::new(folder).join(format!("{base} ({n}).{ext}"));
-            n += 1;
-        }
-        let mut args: Vec<std::ffi::OsString> = Vec::new();
-        for a in ["-hide_banner", "-nostdin", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-ss"] {
-            args.push(a.into());
-        }
-        args.push(format!("{start:.3}").into());
-        args.push("-to".into());
-        args.push(format!("{end:.3}").into());
-        args.push("-i".into());
-        args.push(path.into());
-        // The pictures and sound (not cover art, subtitles or data), copied as they are
-        for a in ["-map", "0:V?", "-map", "0:a?", "-c", "copy", "-avoid_negative_ts", "make_zero", "-map_metadata", "0"] {
-            args.push(a.into());
-        }
-        if matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "m4a") {
-            args.push("-movflags".into());
-            args.push("+faststart".into());
-        }
-        args.push("-n".into());
-        args.push(out.clone().into_os_string());
+        let out = free_name(Path::new(folder), &format!("{stem} [{}]", clip_tag(start, end)), &clip_ext(path));
+        let args = cut_args(path, &out, start, end);
 
         let stage = Arc::new(std::sync::Mutex::new(SaveStage::Cutting(None)));
         let run = Arc::new(SaveRun::default());
@@ -1989,9 +2122,9 @@ mod tests {
     #[test]
     fn one_stream_for_each_quality() {
         let info = link();
-        let ids = |o: &Online| info.qualities(o).iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+        let ids = |o: &Online| info.qualities(o, None).iter().map(|s| s.id.clone()).collect::<Vec<_>>();
         let o = Online::default();
-        assert_eq!(info.qualities(&o).iter().map(VideoStream::label).collect::<Vec<_>>(), ["1440p60", "1080p60", "360p30"]);
+        assert_eq!(info.qualities(&o, None).iter().map(VideoStream::label).collect::<Vec<_>>(), ["1440p60", "1080p60", "360p30"]);
         assert_eq!(ids(&o), ["308", "303", "243"]);
         // (1080p stays the one it opened with, whatever the settings say now)
         assert_eq!(ids(&Online { codec: VideoCodec::H264, ..o }), ["308", "303", "134"]);
@@ -2008,5 +2141,102 @@ mod tests {
         assert!(row(Some("https://x/308"), "Video stream").unwrap().starts_with("308 \u{b7} 1072p60"));
         assert_eq!(row(Some(""), "Size to save").unwrap(), "about 6 MB");
         assert_eq!((row(None, "Video stream"), row(None, "Size to save").unwrap()), (None, "about 1 MB".to_owned()));
+    }
+
+    /// yt-dlp's answer for a site's formats, the one opened first
+    fn answer(formats: &[serde_json::Value]) -> LinkInfo {
+        let j = serde_json::json!({ "requested_formats": [formats[0]], "formats": formats });
+        parse_link_result(&serde_json::json!({ "status": 0, "stdout": j.to_string() }).to_string()).unwrap()
+    }
+
+    /// A stream whose codec the site doesn't say (Rumble's MP4 files) is a picture
+    /// all the same; without its size too, it has the one mpv shows
+    #[test]
+    fn a_stream_without_a_codec_is_in_the_list() {
+        let hls = serde_json::json!({ "format_id": "hls-720", "vcodec": "avc1.4d401f", "acodec": "mp4a.40.2", "width": 1280, "height": 720,
+            "protocol": "m3u8_native", "url": "https://x/720.m3u8" });
+        let mp4 = serde_json::json!({ "format_id": "mp4-1080p", "width": 1920, "height": 1080, "fps": 30, "protocol": "https", "url": "https://x/1080.mp4" });
+        let info = answer(&[mp4, hls.clone()]);
+        let labels = |i: &LinkInfo, size| i.qualities(&Online::default(), size).iter().map(VideoStream::label).collect::<Vec<_>>();
+        assert_eq!(labels(&info, None), ["1080p30", "720p"]);
+        assert_eq!(info.stream_showing(Some("")).unwrap().details, "mp4-1080p \u{b7} 1080p");
+
+        let info = answer(&[serde_json::json!({ "format_id": "source", "protocol": "https", "url": "https://x/s.mp4" }), hls]);
+        assert!(info.sizeless().is_some());
+        assert_eq!(labels(&info, Some((1920, 1080))), ["1080p", "720p"]);
+        assert_eq!(labels(&info, None), ["720p"]);
+
+        // (a plain file, nothing known about it: no list; and a song isn't a picture)
+        assert!(answer(&[serde_json::json!({ "format_id": "0", "protocol": "https", "url": "https://x/a.mp4" })]).streams.is_empty());
+        assert!(answer(&[serde_json::json!({ "format_id": "a", "vcodec": "none", "acodec": "opus", "protocol": "https", "url": "https://x/a" })]).streams.is_empty());
+    }
+
+    /// The order yt-dlp is asked to choose streams in
+    #[test]
+    fn streams_are_chosen_by_picture_first() {
+        let o = Online { codec: VideoCodec::H264, max_height: 360, ..Online::default() };
+        assert_eq!(o.sort(), "res:360,fps,hdr:sdr,vcodec:h264,+hasaud,acodec:opus");
+        assert_eq!(o.clip_sort(), "res:360,fps,hdr:sdr,vext:webm,aext:webm,vcodec:h264,+hasaud,acodec:opus");
+    }
+
+    #[test]
+    fn saving_asks_for_one_video_by_its_address() {
+        let has = |args: &[String], pair: [&str; 2]| args.windows(2).any(|w| w == pair);
+        let one = save_args("YTDL://youtu.be/abc", &Online::default(), None, false);
+        assert!(has(&one, ["--", "youtu.be/abc"]) && has(&one, ["--playlist-items", "1"]));
+        // (one video in several parts: all of them)
+        let parts = save_args("https://x/1", &Online::default(), None, true);
+        assert!(has(&parts, ["--", "https://x/1"]) && !parts.iter().any(|a| a == "--playlist-items"));
+        // The same save carries on in the same folder; another quality or clip has its own
+        let work = |args: &[String]| work_folder(Path::new("d"), args);
+        assert_eq!(work(&one), work(&save_args("YTDL://youtu.be/abc", &Online::default(), None, false)));
+        let other = Online { max_height: 720, ..Online::default() };
+        assert_ne!(work(&one), work(&save_args("YTDL://youtu.be/abc", &other, None, false)));
+        assert_ne!(work(&one), work(&save_args("YTDL://youtu.be/abc", &Online::default(), Some((1.0, 2.0)), false)));
+    }
+
+    /// A folder of its own for a test, emptied
+    fn test_folder(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rmp-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("saving-1")).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_finished_download_never_replaces_a_file() {
+        let folder = test_folder("save");
+        let work = folder.join("saving-1");
+        std::fs::write(folder.join("Film.webm"), "720p").unwrap();
+        std::fs::write(work.join("Film.webm"), "1080p").unwrap();
+        std::fs::write(work.join("Film.f303.webm.part"), "a piece").unwrap();
+        let out = take_out(&work, &folder, &work.join("Film.webm").to_string_lossy()).unwrap();
+        assert_eq!(out, folder.join("Film (2).webm"));
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "1080p");
+        assert_eq!(std::fs::read_to_string(folder.join("Film.webm")).unwrap(), "720p");
+        assert!(!work.exists());
+
+        // (a video in parts: yt-dlp names the last part, gone once they're joined)
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("Show.f12.mp4"), "a piece").unwrap();
+        std::fs::write(work.join("Show.mp4"), "joined").unwrap();
+        let out = take_out(&work, &folder, &work.join("Show part 2.mp4").to_string_lossy()).unwrap();
+        assert_eq!(std::fs::read_to_string(out).unwrap(), "joined");
+        assert_eq!(take_out(&work, &folder, "gone.mp4"), None);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn clips_are_cut_to_a_kind_that_can_hold_them() {
+        let args = |path: &str| {
+            let out = PathBuf::from(format!("clip.{}", clip_ext(path)));
+            cut_args(path, &out, 1.0, 2.5).iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
+        };
+        for song in ["a.flac", "a.AIFF", "a.wv", "a.ape"] {
+            assert!(args(song).ends_with("-c:a flac -n clip.flac"), "{}", args(song));
+        }
+        assert!(args("a.m4v").ends_with("-f mp4 -movflags +faststart -n clip.m4v"));
+        assert!(args("a.mp3").ends_with("-map_metadata 0 -n clip.mp3"));
+        assert!(args("a.avi").contains("-fflags +genpts -ss 1.000 -to 2.500 -i a.avi ") && args("a.avi").ends_with("clip.mkv"));
     }
 }

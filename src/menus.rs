@@ -402,17 +402,17 @@ pub(crate) fn draw_main_menu(app: &mut FluentMediaPlayer, ctx: &egui::Context) {
         MenuRow::Item { key: "open", label: "Open file(s)\u{2026}", hint: Some("Ctrl+O"), mark: Mark::None },
         MenuRow::Item { key: "open_url", label: "Open URL\u{2026}", hint: Some("Ctrl+U"), mark: Mark::None },
     ];
-    // Save As… while an online video is playing (Cancel saving while one saves)
+    // Save As… while an online video is playing (not a live one: it has no end to
+    // save up to); Cancel saving while one saves
     if app.has_file && is_url(&app.current_file) {
-        rows.push(if app.save.as_ref().is_some_and(|j| j.running()) {
-            MenuRow::Item { key: "cancel_save", label: "Cancel saving", hint: None, mark: Mark::None }
-        } else {
-            MenuRow::Item { key: "save", label: "Save video as\u{2026}", hint: Some("Ctrl+S"), mark: Mark::None }
-        });
+        if app.save.as_ref().is_some_and(|j| j.running()) {
+            rows.push(MenuRow::Item { key: "cancel_save", label: "Cancel saving", hint: None, mark: Mark::None });
+        } else if !app.live {
+            rows.push(MenuRow::Item { key: "save", label: "Save video as\u{2026}", hint: Some("Ctrl+S"), mark: Mark::None });
+        }
     }
-    // Save clip as… for anything playing (a link or a file here; not a file
-    // inside an archive, which ffmpeg can't read)
-    if app.has_file && app.duration > 1.0 && !app.live && !is_archive_entry(&app.current_file) {
+    // Save clip as… for whatever a clip can be cut from
+    if app.can_clip() {
         rows.push(MenuRow::Item { key: "clip", label: "Save clip as\u{2026}", hint: Some("Ctrl+Shift+S"), mark: Mark::None });
     }
     // Set as wallpaper, for a picture that's a file here (not one inside an archive)

@@ -56,8 +56,8 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
 - `menus.rs`, `glass.rs` (frosted backgrounds), `thumbs.rs` (seek thumbnails),
   `visualizer.rs`, `splash.rs`.
 - `build.rs`: icons (ids 2 = picture, 3 = music) and the libmpv delay-load.
-- `.github/workflows/build.yaml`: builds a small ffmpeg.exe (copy/join only,
-  no decoders), downloads the newest libmpv, builds and bundles everything.
+- `.github/workflows/build.yaml`: builds a small ffmpeg.exe (copies and joins;
+  see "Links and saving" for its few decoders), downloads the newest libmpv, builds and bundles everything.
 
 ## Decisions already made (don't undo without asking)
 
@@ -189,6 +189,31 @@ settings read once at startup, fonts read on their own thread (`Startup`).
 Left unless Kyle notices: settings `sync_all` on the UI thread, glass textures
 remade when two frosted panels of different sizes show together.
 
+## Links and saving (Dec 2026, after a review of online.rs)
+
+- **Why a link failed:** mpv's yt-dlp script throws yt-dlp's answer away as the
+  file ends, so `mpv_link.rs` has a hook of its own (`on_load_fail`, priority 20,
+  after the script's 10) that reads it first. Without it every private video set
+  off a yt-dlp update. Its test runs the real mpv.
+- **A link isn't always what mpv plays:** a YouTube playlist's link turns into
+  those of its videos. `Snapshot::plays` says whether mpv is on what was opened,
+  `link_now` is the address it's on (what gets saved, and whose thumbnails show).
+- **A playlist (.m3u)** skips links that don't open, with a note naming them, and
+  stops once none of them does (`dead_links`).
+- **Saving** happens in a `saving-…` folder inside the one picked, and the finished
+  file moves out of it, "Title (2)" if the name is taken: yt-dlp takes a file that's
+  there under that name for the finished download. One save at a time ("Still
+  saving"); live streams can't be saved; `--playlist-items 1`, or a page with
+  several videos is downloaded whole.
+- **Choosing streams:** `+hasaud` stands before the sound codec (else YouTube's
+  360p file with its own sound won, whatever sound was picked); for clips WebM
+  comes first only among streams of the same size.
+- **ffmpeg.exe's decoders** (4.3 MB instead of 2.9): .ts / HLS, .mpg, .flv and .aac
+  keep the picture's size and the sound's rate inside the video and sound
+  themselves, and without them no .mp4 / .mkv can be written. The build's test
+  tries it. FLAC, AIFF, WavPack and APE clips are written as new FLACs (a copied
+  one says it's as long as the whole song).
+
 ## Wallpaper
 
 - "Set as wallpaper": a JPG (not turned / mirrored) goes to Windows untouched.
@@ -206,7 +231,7 @@ remade when two frosted panels of different sizes show together.
   changes how mpv and the drawing wait on each other), so it always falls back
   to the decoder's copy: no video-rotate / file turns, HDR left in PQ values
   (an HDR JPEG XL came out washed out). The bundled ffmpeg.exe can't either
-  (no decoders).
+  (no picture decoders or filters for it).
 
 ## HEIC / AVIF grid photos (every iPhone photo)
 

@@ -1169,7 +1169,7 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
 
                 // Thumbnail of that moment, above the time (for a link, once its
                 // small preview stream is known)
-                let thumbs_ok = !is_url(&app.current_file) || app.link_thumbs.as_deref() == Some(app.current_file.as_str());
+                let thumbs_ok = !is_url(&app.current_file) || app.link_thumbs.as_deref() == Some(app.link_now.as_str());
                 if thumbs_ok {
                     app.thumbs.request(ctx, secs);
                 }
