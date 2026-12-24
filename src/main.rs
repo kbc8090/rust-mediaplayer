@@ -720,6 +720,18 @@ fn wants_loop(path: &str, repeat: bool, playlist: bool) -> bool {
     (repeat && !playlist && !has_ext(path, &JPEG_EXTS)) || has_ext(path, &["gif", "webp"])
 }
 
+/// Whether the picture at `path`, which `snap` is about, is animated: it has more than
+/// one frame, or it's a GIF / WebP that mpv doesn't take for a still picture (it gives no
+/// number of frames for a very short one). None: not known yet.
+fn picture_moves(path: &str, snap: &mpv_link::Snapshot) -> Option<bool> {
+    match snap.image {
+        _ if snap.frames > 1 => Some(true),
+        Some(false) if has_ext(path, &["gif", "webp"]) => Some(true),
+        Some(true) => Some(false),
+        _ => None,
+    }
+}
+
 /// Whether Denoise is used on something of this many pixels (0: not known yet): on
 /// videos up to 1080p, as it runs on the processor. Not on pictures: it's made for a
 /// video's grain, and only takes detail out of a photo.
@@ -3954,16 +3966,9 @@ impl FluentMediaPlayer {
             self.follow_quality(ctx, &snap);
             self.duration = snap.duration;
             self.video_fps = snap.fps;
-            // (an animated picture: more than one frame; or, should mpv not know
-            // the count, a GIF / WebP with a length)
             if self.is_picture() && snap.path == self.current_file {
-                let gif_with_length = has_ext(&self.current_file, &["gif", "webp"]) && snap.duration > 0.2 && snap.duration.is_finite();
-                if snap.frames > 1 || gif_with_length {
-                    self.pic_animated = true;
-                    self.pic_animated_known = true;
-                } else if snap.frames == 1 {
-                    self.pic_animated = false;
-                    self.pic_animated_known = true;
+                if let Some(moves) = picture_moves(&self.current_file, &snap) {
+                    (self.pic_animated, self.pic_animated_known) = (moves, true);
                 }
             }
             // (While a link opens the screen stays black, see url_load.)

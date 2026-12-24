@@ -162,7 +162,8 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   left (0.3 s; out in 0.16 s), with a highlight sliding over to it (Kyle's
   pick, "C", after the claude.ai chat/code switch). From GIF to GIF it stays
   open until mpv says whether the new one moves (`pic_animated_known`, at most
-  1.5 s); any other kind of picture closes it at once.
+  1.5 s); any other kind of picture closes it at once. For a still one mpv never gives a
+  number of frames (it stayed 1.5 s): "image" on its track says it (`Snapshot::image`).
 - **Top bar text (Dec 2026):** the file name, the menu button's lines and, for
   a picture, its "4096 × 2519 · 667 KB" on a line under the name (12.5 px,
   near-white, aligned with the name) have a soft dark glow (`glow_text`,

@@ -91,9 +91,12 @@ pub struct Snapshot {
     /// The sound's bitrate as it plays (bits/s; mpv works it out from the
     /// packets and refreshes it about once a second), for variable-bitrate songs
     pub audio_bitrate: f64,
-    /// How many frames the file has, as mpv reckons it (1 for a still picture,
-    /// more for an animated GIF / WebP; 0 if unknown)
+    /// How many frames the file has, as mpv reckons it (0 if unknown: a still picture,
+    /// or a very short animated one)
     pub frames: i64,
+    /// Whether mpv takes its picture for a still one (it says so as soon as the file is
+    /// open; None: not yet, or there's no picture)
+    pub image: Option<bool>,
     /// The sound devices to play on (mpv's name, a short name to show), without
     /// "Windows default". Only kept up to date while asked for (`want_devices`).
     pub audio_devices: Arc<Vec<(String, String)>>,
@@ -659,6 +662,7 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
             audio_rate: m.get_property::<i64>("audio-params/samplerate").unwrap_or(0),
             audio_bitrate: m.get_property::<f64>("audio-bitrate").unwrap_or(0.0),
             frames: m.get_property::<i64>("estimated-frame-count").unwrap_or(0),
+            image: m.get_property::<bool>("current-tracks/video/image").ok(),
             audio_devices: Arc::new(Vec::new()),
         };
         // The sound devices: listed while the Sound tab shows them (twice a
@@ -683,7 +687,10 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
         // isn't about this one)
         let same = on == path;
         (s.eof, s.moving) = (s.eof && same, s.moving && same);
-        s.still = s.video_kind == VideoKind::Video && s.duration <= 0.0 && m.get_property::<bool>("current-tracks/video/image").unwrap_or(false);
+        if !same {
+            (s.frames, s.image) = (0, None);
+        }
+        s.still = s.video_kind == VideoKind::Video && s.duration <= 0.0 && s.image == Some(true);
         // (-1: mpv is still closing what was open before)
         if !link.is_empty() && m.get_property::<i64>("playlist-playing-pos").is_ok_and(|p| p >= 0) {
             s.link.clone_from(&link);
@@ -1377,6 +1384,37 @@ mod tests {
             m.command("loadfile", &[&format!("av://lavfi:color=red@0.5:s=64x64,format={format}"), "replace"]).unwrap();
             wait_for(&|| matches!(m.wait_event(0.1), Some(Ok(libmpv2::events::Event::PlaybackRestart))));
             assert_eq!(m.get_property::<String>("video-out-params/pixelformat").as_deref(), Ok("rgb24"), "{format}");
+        }
+    }
+
+    /// A still GIF or WebP is known for one as soon as it shows (its picture bar has no
+    /// play button; the player used to wait 1.5 s for mpv's number of frames, which it
+    /// only says of moving ones). (The real mpv.)
+    #[test]
+    fn a_still_gif_or_webp_is_known_at_once() {
+        // (2 x 2, one frame or two)
+        let files: [(&str, bool, &[u8]); 5] = [
+            ("still.gif", false, b"GIF89a\x02\0\x02\0\xF0\0\0\xFF\0\0\0\0\0!\xF9\x04\0\0\0\0\0!\xFF\x0BImageMagick\x0Egamma=0.454545\0,\0\0\0\0\x02\0\x02\0\0\x02\x02\x84Q\0;"),
+            // (one that says it shows for a second)
+            ("slow.gif", false, b"GIF89a\x02\0\x02\0\xF0\0\0\xFF\0\0\0\0\0!\xF9\x04\0d\0\0\0!\xFF\x0BImageMagick\x0Egamma=0.454545\0,\0\0\0\0\x02\0\x02\0\0\x02\x02\x84Q\0;"),
+            ("moving.gif", true, b"GIF89a\x02\0\x02\0\xF0\0\0\xFF\0\0\0\0\0!\xFF\x0BNETSCAPE2.0\x03\x01\0\0\0!\xF9\x04\0\x14\0\0\0!\xFF\x0BImageMagick\x0Egamma=0.454545\0,\0\0\0\0\x02\0\x02\0\0\x02\x02\x84Q\0!\xF9\x04\0\x14\0\0\0!\xFF\x0BImageMagick\x0Egamma=0.454545\0,\0\0\0\0\x02\0\x02\0\x80\0\0\xFF\0\0\0\x02\x02\x84Q\0;"),
+            ("still.webp", false, b"RIFF<\0\0\0WEBPVP8 0\0\0\0\xD0\x01\0\x9D\x01*\x02\0\x02\0\x02\04%\xA0\x02t\xBA\x01\xF8\0\x03\xB0\0\xFE\xF0\xC4\x0B\xFF \xB9au\xC8\xD7\xFF ?\xE4\x07\xFC\x80\xFF\xF8\xF2\0\0\0"),
+            ("moving.webp", true, b"RIFF\x84\0\0\0WEBPVP8X\x0A\0\0\0\x02\0\0\0\x01\0\0\x01\0\0ANIM\x06\0\0\0\xFF\xFF\xFF\xFF\0\0ANMF(\0\0\0\0\0\0\0\0\0\x01\0\0\x01\0\0\xC8\0\0\x02VP8L\x0F\0\0\0/\x01@\0\0\x07\x10\xFD\x8F\xFE\x07\x22\xA2\xFF\x01\0ANMF(\0\0\0\0\0\0\0\0\0\x01\0\0\x01\0\0\xC8\0\0\0VP8L\x0F\0\0\0/\x01@\0\0\x07\x10\xD1\xFF\xFE\x07\x22\xA2\xFF\x01\0"),
+        ];
+        let m = test_mpv();
+        m.set_property("image-display-duration", "inf").unwrap();
+        let link = MpvLink::start(Arc::new(Mutex::new(m)));
+        for (name, moves, bytes) in files {
+            let file = std::env::temp_dir().join(format!("rmp-moves-{}-{name}", std::process::id()));
+            std::fs::write(&file, bytes).unwrap();
+            let path = file.to_string_lossy().into_owned();
+            link.command("loadfile", &[&path, "replace", "-1", crate::picture_options(&path)]);
+            wait_for(&|| link.snapshot().path == path && link.snapshot().dwidth == 2);
+            // (what's read right after it shows)
+            let shown = link.snapshot().taken;
+            wait_for(&|| link.snapshot().taken != shown);
+            assert_eq!(crate::picture_moves(&path, &link.snapshot()), Some(moves), "{name}");
+            let _ = std::fs::remove_file(&file);
         }
     }
 

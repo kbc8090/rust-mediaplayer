@@ -2208,8 +2208,8 @@ pub(crate) fn draw_picture_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context,
     // again) over a moment, and as it opens a soft highlight slides from where
     // its left end was over to the new button, then fades: there's a play
     // button now.
-    // (while mpv hasn't said yet whether a GIF / WebP moves, it stays as it was:
-    // from GIF to GIF it doesn't close and open again. Any other picture can't
+    // (while mpv hasn't said yet whether a GIF / WebP moves, which it does as it opens,
+    // it stays as it was: from GIF to GIF it doesn't close and open again. Any other can't
     // be animated: it closes at once.)
     let open_id = egui::Id::unique("pic_play_open");
     let was_open = ctx.data(|d| d.get_temp::<bool>(open_id));
