@@ -248,6 +248,8 @@ unsafe extern "system" {
     fn MapViewOfFile(mapping: isize, access: u32, offset_high: u32, offset_low: u32, bytes: usize) -> *mut u64;
     fn GetTickCount64() -> u64;
     fn GetCurrentProcessId() -> u32;
+    fn GetCurrentThread() -> isize;
+    fn SetThreadPriority(thread: isize, priority: i32) -> i32;
 }
 
 #[link(name = "user32")]
@@ -525,21 +527,65 @@ pub fn prepare_maximized(hwnd: isize) -> Option<WindowPlacement> {
 /// maximized with `rect` as the size it restores to, in one step
 pub fn place_window(hwnd: isize, rect: [i32; 4], maximized: bool) {
     unsafe {
-        let mut wp: WindowPlacement = std::mem::zeroed();
-        wp.length = std::mem::size_of::<WindowPlacement>() as u32;
-        let mut mi: MonitorInfo = std::mem::zeroed();
-        mi.size = std::mem::size_of::<MonitorInfo>() as u32;
-        if GetWindowPlacement(hwnd, &mut wp) == 0 || GetMonitorInfoW(MonitorFromWindow(hwnd, 2), &mut mi) == 0 {
-            return;
+        if let Some(wp) = placement_at(hwnd, rect, maximized) {
+            SetWindowPlacement(hwnd, &wp);
         }
-        // (the size it restores to is counted from the work area's corner)
-        let (dx, dy) = (mi.work.left - mi.monitor.left, mi.work.top - mi.monitor.top);
-        let [l, t, r, b] = rect;
-        wp.normal = RectI { left: l - dx, top: t - dy, right: r - dx, bottom: b - dy };
-        wp.flags = 0;
-        wp.show_cmd = if maximized { 3 } else { 1 }; // SW_SHOWMAXIMIZED / SW_SHOWNORMAL
-        SetWindowPlacement(hwnd, &wp);
     }
+}
+
+/// Put the still hidden window at `rect` (screen pixels), without showing it. (It's
+/// made there already, unless it was last closed on a screen with another scaling
+/// than the main one's: Windows' scaling of the screen it will be on isn't known
+/// until it's there.)
+pub fn place_hidden(hwnd: isize, rect: [i32; 4]) {
+    let [l, t, r, b] = rect;
+    // (twice at most: moved to a screen with another scaling, it's resized to that)
+    for _ in 0..2 {
+        let mut now = RectI::default();
+        unsafe {
+            if GetWindowRect(hwnd, &mut now) == 0 {
+                return;
+            }
+            // (a pixel or two off is only its frame: left alone)
+            if [now.left, now.top, now.right, now.bottom].iter().zip(rect).all(|(a, b)| (a - b).abs() <= 2) {
+                return;
+            }
+            // SWP_NOZORDER | SWP_NOACTIVATE
+            SetWindowPos(hwnd, 0, l, t, r - l, b - t, 0x0004 | 0x0010);
+        }
+    }
+}
+
+/// In full screen: where the window goes when it's left (as `place_window`), rather
+/// than back to where it was
+pub fn place_after_fullscreen(hwnd: isize, rect: [i32; 4], maximized: bool) {
+    let placement = maximized.then(|| unsafe { placement_at(hwnd, rect, true) }).flatten();
+    FS_WAS_MAX.store(placement.is_some(), Ordering::Relaxed);
+    if let Ok(mut p) = FS_PLACEMENT.lock() {
+        *p = placement;
+    }
+    if let Ok(mut r) = FS_RESTORE.lock() {
+        *r = Some(rect);
+    }
+}
+
+/// The window's placement at `rect`, or maximized with `rect` as the size it
+/// restores to
+unsafe fn placement_at(hwnd: isize, rect: [i32; 4], maximized: bool) -> Option<WindowPlacement> {
+    let mut wp: WindowPlacement = std::mem::zeroed();
+    wp.length = std::mem::size_of::<WindowPlacement>() as u32;
+    let mut mi: MonitorInfo = std::mem::zeroed();
+    mi.size = std::mem::size_of::<MonitorInfo>() as u32;
+    if GetWindowPlacement(hwnd, &mut wp) == 0 || GetMonitorInfoW(MonitorFromWindow(hwnd, 2), &mut mi) == 0 {
+        return None;
+    }
+    // (the size it restores to is counted from the work area's corner)
+    let (dx, dy) = (mi.work.left - mi.monitor.left, mi.work.top - mi.monitor.top);
+    let [l, t, r, b] = rect;
+    wp.normal = RectI { left: l - dx, top: t - dy, right: r - dx, bottom: b - dy };
+    wp.flags = 0;
+    wp.show_cmd = if maximized { 3 } else { 1 }; // SW_SHOWMAXIMIZED / SW_SHOWNORMAL
+    Some(wp)
 }
 
 /// Once shown: maximize it (nothing moves: it's that size already), and put
@@ -2667,6 +2713,21 @@ pub fn cursor_over(hwnd: isize) -> Option<(i32, i32)> {
     }
 }
 
+/// Read something nobody is waiting for: in Windows' background mode, where the
+/// disk serves everything else first (a video playing from it). Only the reading
+/// itself: anything shared with the window's thread must not wait in here.
+pub fn in_background<T>(read: impl FnOnce() -> T) -> T {
+    struct Normal;
+    impl Drop for Normal {
+        fn drop(&mut self) {
+            unsafe { SetThreadPriority(GetCurrentThread(), 0x0002_0000) }; // THREAD_MODE_BACKGROUND_END
+        }
+    }
+    unsafe { SetThreadPriority(GetCurrentThread(), 0x0001_0000) }; // THREAD_MODE_BACKGROUND_BEGIN
+    let _normal = Normal;
+    read()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2674,6 +2735,55 @@ mod tests {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn GetRegisteredRawInputDevices(devices: *mut RawDevice, count: *mut u32, size: u32) -> u32;
+        fn CreateWindowExW(ex: u32, class: *const u16, name: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: isize, menu: isize, instance: isize, param: *const c_void) -> isize;
+        fn DestroyWindow(hwnd: isize) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+    }
+
+    /// A bare window of 300 x 200 at 50, 60, hidden
+    fn window() -> isize {
+        let hwnd = unsafe { CreateWindowExW(0, wide("STATIC").as_ptr(), std::ptr::null(), 0x8000_0000 /* WS_POPUP */, 50, 60, 300, 200, 0, 0, 0, std::ptr::null()) };
+        assert_ne!(hwnd, 0);
+        hwnd
+    }
+
+    fn place(hwnd: isize) -> [i32; 4] {
+        let mut r = RectI::default();
+        unsafe { GetWindowRect(hwnd, &mut r) };
+        [r.left, r.top, r.right, r.bottom]
+    }
+
+    /// The window is put where it was, in real pixels, before it shows
+    #[test]
+    fn placed_before_it_shows() {
+        let hwnd = window();
+        place_hidden(hwnd, [400, 200, 1000, 700]);
+        assert_eq!(place(hwnd), [400, 200, 1000, 700]);
+        assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
+        unsafe { DestroyWindow(hwnd) };
+    }
+
+    /// A photo opened over a video in full screen: leaving it goes to the photos'
+    /// own place, not the video's
+    #[test]
+    fn leaving_full_screen_goes_to_the_new_kinds_place() {
+        let hwnd = window();
+        unsafe {
+            ShowWindow(hwnd, 1);
+            enter_fullscreen_now(hwnd);
+            assert!(place(hwnd)[2] > 1000);
+            place_after_fullscreen(hwnd, [400, 200, 1000, 700], false);
+            exit_fullscreen_now(hwnd);
+            assert_eq!(place(hwnd), [400, 200, 1000, 700]);
+            // (and maximized, if that's how photos were left)
+            enter_fullscreen_now(hwnd);
+            place_after_fullscreen(hwnd, [400, 200, 1000, 700], true);
+            exit_fullscreen_now(hwnd);
+            assert_ne!(IsZoomed(hwnd), 0);
+            ShowWindow(hwnd, 9); // SW_RESTORE
+            assert_eq!(place(hwnd), [400, 200, 1000, 700]);
+            DestroyWindow(hwnd);
+        }
     }
 
     /// The mouse's raw reports are given up, and nothing else is

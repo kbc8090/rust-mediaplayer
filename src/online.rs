@@ -943,7 +943,8 @@ impl FluentMediaPlayer {
     /// thumbnails (they'd need yt-dlp run a second time)
     pub(crate) fn open_url(&mut self, url: &str) {
         self.url_box = None;
-        self.playlist = None;
+        self.window_for(Some(MediaKind::Video));
+        self.drop_playlist();
         self.folder_files = Vec::new();
         self.folder_index = None;
         self.scan_gen += 1; // a folder scan still running is no longer wanted
@@ -1024,11 +1025,7 @@ impl FluentMediaPlayer {
         if let (Some(_), Some(i)) = (&self.playlist, self.folder_index) {
             let name = self.playlist_rows.get(i).map_or_else(String::new, |r| if is_url(&r.title) { short_url(&r.title) } else { r.title.clone() });
             detail = format!("{name}: {detail}");
-            let dead = self.dead_links + 1;
-            if let Some(next) = self.step_index(1).filter(|_| dead < self.folder_files.len()) {
-                self.play_index(next);
-                self.dead_links = dead;
-            }
+            self.skip_dead();
         }
         self.show_link_error("Couldn't open this link", detail);
     }
@@ -1136,7 +1133,7 @@ impl FluentMediaPlayer {
         o
     }
 
-    fn show_link_error(&mut self, title: &'static str, detail: String) {
+    pub(crate) fn show_link_error(&mut self, title: &'static str, detail: String) {
         self.link_error = Some((std::time::Instant::now(), title, detail));
     }
 }

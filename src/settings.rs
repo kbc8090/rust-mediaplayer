@@ -299,9 +299,19 @@ pub(crate) fn state_path(kind: MediaKind) -> Option<PathBuf> {
     settings_dir().map(|d| d.join(name))
 }
 
-/// The kind of the file the player was started with (videos when none)
-pub(crate) fn start_kind() -> MediaKind {
-    std::env::args().skip(1).find_map(|a| opened_kind(&a)).unwrap_or(MediaKind::Video)
+/// The kind of the file the player was started with (videos when none), of the
+/// `files` it was given
+pub(crate) fn start_kind(files: &[String]) -> MediaKind {
+    files.iter().find_map(|a| opened_kind(a)).unwrap_or(MediaKind::Video)
+}
+
+impl WinState {
+    /// Where the window goes, in screen pixels: left, top, right, bottom
+    pub(crate) fn pixels(&self) -> [i32; 4] {
+        let px = |v: f32| (v * self.ppp).round() as i32;
+        let (x, y) = (px(self.x), px(self.y));
+        [x, y, x + px(self.w.max(480.0)), y + px(self.h.max(300.0))]
+    }
 }
 
 pub(crate) fn save_window_state(kind: MediaKind, s: &WinState) {

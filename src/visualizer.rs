@@ -35,6 +35,25 @@ const BAR_RADIUS: f32 = 4.0;
 
 // ── The second decoder ────────────────────────────────────────────────────────
 
+thread_local! {
+    /// This thread is in `guarded`
+    static GUARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Read a file that may be damaged: None if that panics (Symphonia can, on a
+/// damaged song). Then it's a file that can't be read, not the end of the player.
+pub(crate) fn guarded<T>(read: impl FnOnce() -> T) -> Option<T> {
+    let before = GUARDED.replace(true);
+    let got = catch_unwind(AssertUnwindSafe(read)).ok();
+    GUARDED.set(before);
+    got
+}
+
+/// A panic now is one `guarded` catches (asked by the panic message box, see main)
+pub(crate) fn is_guarded() -> bool {
+    GUARDED.get()
+}
+
 /// Whether the song can be shown as bars
 #[derive(Clone, Copy, PartialEq, Default, Debug)]
 pub(crate) enum State {
@@ -158,8 +177,8 @@ fn worker(sh: &Shared) {
         if src.as_ref().map(|s| s.path.as_str()) != Some(path.as_str()) && broken != path {
             src = None;
             broken.clear();
-            // (Symphonia can panic on a damaged file: treat that as unreadable)
-            let opened = catch_unwind(|| Source::open(&path)).ok().flatten();
+            // (a damaged file: treated as unreadable)
+            let opened = guarded(|| Source::open(&path)).flatten();
             let mut b = sh.buf.lock().unwrap_or_else(|e| e.into_inner());
             *b = Buffer { path: path.clone(), ..Buffer::default() };
             match opened {
@@ -187,7 +206,7 @@ fn worker(sh: &Shared) {
         let empty = end <= start;
         // The playing time jumped (a seek): start again from there
         if empty || time < start || time > end + 1.0 {
-            if catch_unwind(AssertUnwindSafe(|| s.seek((time - 0.15).max(0.0)))).is_err() {
+            if guarded(|| s.seek((time - 0.15).max(0.0))).is_none() {
                 give_up(sh, &mut src, &mut broken, &path);
                 continue;
             }
@@ -199,7 +218,7 @@ fn worker(sh: &Shared) {
             let mut got = false;
             let mut failed = false;
             for _ in 0..8 {
-                let Ok(next) = catch_unwind(AssertUnwindSafe(|| s.next(&mut mono))) else {
+                let Some(next) = guarded(|| s.next(&mut mono)) else {
                     failed = true;
                     break;
                 };
@@ -1019,6 +1038,10 @@ pub(crate) struct SongInfo {
 }
 
 pub(crate) fn song_info(path: &str) -> SongInfo {
+    guarded(|| read_song_info(path)).unwrap_or_default()
+}
+
+fn read_song_info(path: &str) -> SongInfo {
     use symphonia::core::codecs::CodecParameters;
     use symphonia::core::formats::probe::Hint;
     use symphonia::core::formats::{FormatOptions, TrackType};
@@ -1176,4 +1199,19 @@ pub(crate) fn song_format(path: &str, codec: &str, rate: Option<u32>, info: Opti
         details.push(String::new());
     }
     Some((name.to_owned(), details))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A song that trips the reader is a song that can't be read, and only then is
+    /// the message box kept back
+    #[test]
+    fn a_damaged_song_is_only_unreadable() {
+        assert_eq!(guarded(|| 7), Some(7));
+        assert_eq!(guarded(|| -> i32 { panic!("damaged, at {}", is_guarded()) }), None);
+        assert!(!is_guarded());
+        assert!(guarded(is_guarded).unwrap());
+    }
 }

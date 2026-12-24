@@ -2323,13 +2323,20 @@ pub fn draw_playlist(
             let sc = &mut ui.spacing_mut().scroll;
             sc.dormant_handle_opacity = sc.active_handle_opacity;
             sc.dormant_background_opacity = sc.active_background_opacity;
-            egui::ScrollArea::vertical().id_salt("playlist_rows").max_height(list.height()).auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("playlist_rows").max_height(list.height()).auto_shrink([false, false]).show_viewport(ui, |ui, view| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 // (short of the right edge, room for the scroll bar, only when it
                 // scrolls: otherwise the same 6 px gap both sides)
                 let scrolls = rows.len() as f32 * ITEM_H > list.height() + 0.5;
-                for (i, row) in rows.iter().enumerate() {
-                    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width() - if scrolls { 8.0 } else { 0.0 }, ITEM_H), Sense::click_and_drag());
+                let width = ui.available_width() - if scrolls { 8.0 } else { 0.0 };
+                let (_, all) = ui.allocate_space(vec2(width, rows.len() as f32 * ITEM_H));
+                let row_rect = |i: usize| Rect::from_min_size(all.min + vec2(0.0, i as f32 * ITEM_H), vec2(width, ITEM_H));
+                // (only the rows in view: all 5000 of a long list took longer to lay
+                // out than a frame lasts, and the video is drawn by the same thread)
+                let seen = (view.min.y / ITEM_H).floor().max(0.0) as usize..((view.max.y / ITEM_H).ceil().max(0.0) as usize).min(rows.len());
+                for i in seen {
+                    let (r, row) = (row_rect(i), &rows[i]);
+                    let resp = ui.interact(r, ui.scope_id().with(("row", i)), Sense::click_and_drag());
                     let p = ui.painter();
                     let cur = i == current;
                     // (highlights 1 px in from the top and bottom: a 2 px gap between
@@ -2382,10 +2389,14 @@ pub fn draw_playlist(
                             action = PlaylistAction::PlayFrom(i, ((pos.x - hl.left()) / hl.width()).clamp(0.0, 0.99));
                         }
                     }
+                }
+                // (the playing one, in view or not)
+                if current < rows.len() {
+                    let r = row_rect(current);
                     let in_view = next_door || ui.clip_rect().intersects(r);
-                    if cur && (scroll_to_current || (follow && !in_view)) {
+                    if scroll_to_current || (follow && !in_view) {
                         ui.scroll_to_rect(r, Some(egui::Align::Center));
-                    } else if cur && follow {
+                    } else if follow {
                         ui.scroll_to_rect(r.expand2(vec2(0.0, ITEM_H)), None);
                     }
                 }
@@ -2481,4 +2492,52 @@ pub fn draw_playlist_summary(ctx: &egui::Context, ui_state: &mut AdjustUi, rows:
         }
     });
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The playlist panel drawn for a few frames (it slides in, and scrolls to the
+    /// playing entry): the words in it, and where, on the last one
+    fn playlist_words(count: usize, current: usize) -> Vec<(String, Pos2)> {
+        let ctx = egui::Context::default();
+        let (base, caption, start) = crate::read_fonts();
+        ctx.set_fonts(crate::fonts::FontState::new(base, caption != crate::CaptionFont::None, start).definitions());
+        let rows: Vec<PlaylistRow> = (1..=count).map(|i| PlaylistRow { title: format!("Song {i}"), secs: Some(200.0), picture: false }).collect();
+        let mut state = AdjustUi::new();
+        (state.playlist_open, state.playlist_scroll) = (true, true);
+        let mut words = Vec::new();
+        for frame in 0..40 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+                time: Some(frame as f64 / 30.0),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                draw_playlist(ui.ctx(), &mut state, &rows, current, [0.5; 3], 0.3, &mut false, &mut false, false, &mut false, Color32::RED, 1.0, None);
+            });
+            out.textures_delta.clear();
+            words.clear();
+            for s in &out.shapes {
+                if let egui::Shape::Text(t) = &s.shape {
+                    words.push((t.galley.text().to_owned(), t.pos));
+                }
+            }
+        }
+        words
+    }
+
+    /// A long playlist costs no more to draw than a short one: only the rows in view
+    /// are, with the playing one in the middle of the list
+    #[test]
+    fn only_the_rows_in_view_are_drawn() {
+        let words = playlist_words(5000, 2500);
+        let titles: Vec<&(String, Pos2)> = words.iter().filter(|(t, _)| t.starts_with("Song ")).collect();
+        assert!(titles.len() < 40, "{} rows drawn", titles.len());
+        let playing = titles.iter().find(|(t, _)| t == "Song 2501").expect("the playing one");
+        assert!((200.0..450.0).contains(&playing.1.y), "{:?}", playing.1);
+        // (a short list: all of it)
+        assert_eq!(playlist_words(5, 0).iter().filter(|(t, _)| t.starts_with("Song ")).count(), 5);
+    }
 }

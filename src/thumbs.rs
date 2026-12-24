@@ -86,6 +86,8 @@ pub struct Thumbs {
     board: Option<std::sync::Arc<crate::online::Storyboard>>,
     board_sheet: Option<usize>,
     board_crop: String,
+    /// How the main picture is turned and mirrored now (see set_view)
+    view: (i32, bool),
 }
 
 impl Thumbs {
@@ -106,6 +108,7 @@ impl Thumbs {
             board: None,
             board_sheet: None,
             board_crop: String::new(),
+            view: (0, false),
         }
     }
 
@@ -129,20 +132,11 @@ impl Thumbs {
         if self.gl_ready || self.gl_failed || !self.wanted {
             return;
         }
-        if self.mpv.is_none() {
-            match start_mpv() {
-                Some(m) => {
-                    let m = Arc::new(Mutex::new(m));
-                    let link = MpvLink::start_lite(m.clone());
-                    self.mpv = Some((m, link));
-                }
-                None => {
-                    self.gl_failed = true;
-                    return;
-                }
-            }
-        }
-        let Some((mpv, _)) = &self.mpv else { return };
+        self.start_player();
+        let Some((mpv, _)) = &self.mpv else {
+            self.gl_failed = true;
+            return;
+        };
         let params = vec![
             RenderParam::ApiType(RenderParamApiType::OpenGl),
             RenderParam::InitParams(OpenGLInitParams { get_proc_address, ctx: std::ptr::null_mut::<c_void>() }),
@@ -158,6 +152,21 @@ impl Thumbs {
                 self.gl_ready = true;
             }
             Err(_) => self.gl_failed = true,
+        }
+    }
+
+    /// Start the thumbnail player, unless it runs already
+    fn start_player(&mut self) {
+        if self.mpv.is_some() {
+            return;
+        }
+        let Some(m) = start_mpv() else { return };
+        let m = Arc::new(Mutex::new(m));
+        let link = MpvLink::start_lite(m.clone());
+        self.mpv = Some((m, link));
+        // (the video may have been turned before the seek bar was first hovered)
+        if self.view != (0, false) {
+            self.send_view();
         }
     }
 
@@ -238,7 +247,13 @@ impl Thumbs {
     }
 
     /// Turn / mirror the thumbnails like the main picture
-    pub fn set_view(&self, rotation: i32, mirror: bool) {
+    pub fn set_view(&mut self, rotation: i32, mirror: bool) {
+        self.view = (rotation, mirror);
+        self.send_view();
+    }
+
+    fn send_view(&self) {
+        let (rotation, mirror) = self.view;
         if let Some((_, link)) = &self.mpv {
             link.set("video-rotate", rotation);
             if mirror {
@@ -445,4 +460,25 @@ fn start_mpv() -> Option<Mpv> {
         Ok(())
     })
     .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A video turned and mirrored before the seek bar was first hovered has its
+    /// thumbnails turned too. (The real mpv.)
+    #[test]
+    fn a_turn_before_the_first_hover_counts() {
+        let mut t = Thumbs::new();
+        t.set_view(90, true);
+        t.start_player();
+        let read = |k: &str| t.mpv.as_ref().unwrap().0.lock().unwrap().get_property::<String>(k).unwrap_or_default();
+        let since = Instant::now();
+        while (read("video-rotate") != "90" || !read("vf").contains("hflip")) && since.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(read("video-rotate"), "90");
+        assert!(read("vf").contains("hflip"), "{}", read("vf"));
+    }
 }

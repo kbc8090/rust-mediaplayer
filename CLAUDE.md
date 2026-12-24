@@ -24,7 +24,8 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   `x86_64-pc-windows-gnu` in another target folder (import library: `dlltool`
   from the exports of the libmpv-2.dll in the mpv-dev download), run it with
   `env -i` (Wine crashes with this machine's environment). Links: a stand-in
-  yt-dlp.exe that prints JSON, and a local server. Also runs `cargo test`.
+  yt-dlp.exe that prints JSON, and a local server. Also runs `cargo test`. Always
+  look at the real player as well: a note that was never drawn passed every test.
 - **Library updates:** Kyle asks every few weeks ("check the libraries"):
   follow `.claude/skills/library-updates`.
 - **Mockups first** for anything visual (icons, layout, colours): show
@@ -113,7 +114,10 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
 - **Window placement** is remembered separately for videos, pictures and
   music (`window.txt`, `window-picture.txt`, `window-music.txt`). It switches
   only when a file is *opened* (Explorer, drop, Open), not when stepping
-  through a folder that mixes kinds.
+  through a folder that mixes kinds. Opened in full screen: the new kind's place is
+  where it goes on leaving that (`place_after_fullscreen`). At startup `place_hidden`
+  puts the window in real pixels before it shows: winit counts the saved place in the
+  main screen's scaling, not the one the window was on.
 - **Not wanted for now:** a second mpv for decoding the next picture ahead;
   decoding JPEGs ourselves (possible later project for faster browsing).
 - **Spotify playlists, tried and removed (Nov 2026; Kyle may come back to it):**
@@ -174,7 +178,25 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   Under Wine 8000 Hz stops the drawing either way (not known if Windows does).
   Testing drags there: delete window.txt before each run (the window's place is
   remembered), and hold the button 0.15 s before moving.
-- **No crash.log:** the panic message box only (the no-log-file rule).
+- **No crash.log:** the panic message box only (the no-log-file rule). The release
+  build must *unwind* (`panic = "abort"` is gone, Dec 2026): Symphonia can panic on a
+  damaged song, which `visualizer::guarded` catches (no box then); any other panic
+  shows the box and closes the player, whichever thread it was on.
+- **Out of mpv's way (Dec 2026 review, Kyle: hard disk, old PC):** files are read 8 s
+  ahead (`read_ahead`; mpv's own is 1 s with `cache=no`, however many MB are allowed).
+  Playlists, folders and dragged folders are read on other threads (`open_list`,
+  `peek_folder`). A playlist's titles / lengths: 2 s after a video starts, in Windows'
+  background mode, resting in between, and only until anything else is opened
+  (`drop_playlist`). The playlist panel draws only the rows in view (5000 took 15 ms a
+  frame). Kyle: leave the reading of the neighbouring pictures as it is.
+- **A file that doesn't open** is reported like a link (`Snapshot::failed`): a note
+  names it, and a playlist (or a folder playing on by itself) goes on. mpv never says
+  `eof` for one, except a song that starts well and is noise after (at its end at 0:00,
+  `nothing_played`). A damaged picture does "play": no size, at its end at once; mpv is
+  paused then, so `next_wake` keeps the player looking until a picture has shown.
+- **Still pictures ignore steps and jumps** (`is_still`): with `frames=1` mpv lets go
+  of a JPEG (black at the next drawing). H opens it again (`picture_again`).
+- **Holding a key repeats it** (Enter, M, H...): known, Kyle said to leave it.
 - **Font (Dec 2026, Kyle's pick "A" from a mockup):** main menu → Font: a list of
   the 7 built-in fonts (Golos default; Bricolage Grotesque, Inter, Figtree,
   Manrope, Instrument Sans, Schibsted Grotesk, cut to regular + semi-bold by

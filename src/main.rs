@@ -643,7 +643,7 @@ const VOL_MAX: f64 = 130.0;
 type ScanResult = Arc<Mutex<Option<(u64, Vec<PathBuf>)>>>;
 
 /// A photo's details, read on another thread: the picture, and its details
-type PhotoSlot = Arc<Mutex<Option<(String, Option<PhotoDetails>)>>>;
+type PhotoSlot = Latest<(String, Option<PhotoDetails>)>;
 
 /// A file's size for people: "2.4 MB", "830 KB"
 pub(crate) fn file_size_text(len: u64) -> String {
@@ -725,6 +725,121 @@ fn denoise_suits(picture: bool, pixels: i64) -> bool {
 fn still_wake(idle: f32) -> Option<f32> {
     // (a little late rather than early: then that moment has surely passed)
     [CURSOR_AFTER, HIDE_AFTER].into_iter().find(|t| idle <= *t).map(|t| t - idle + 0.02)
+}
+
+/// How long until the next frame while nothing asks for one sooner. `still`: a still
+/// picture is up; `playing`: something plays; `awaited`: a picture was asked for
+/// and hasn't shown yet; `covers`: a file fills the screen, in
+/// full screen; `idle`: how long the mouse has been still.
+fn next_wake(still: bool, playing: bool, awaited: bool, covers: bool, idle: f32) -> Option<f32> {
+    if playing && !still || awaited {
+        Some(0.25)
+    } else if still || covers {
+        // (paused in full screen: nothing moves, but the mouse still has to hide)
+        still_wake(idle)
+    } else {
+        None
+    }
+}
+
+/// The picture's zoom (a power of two, 0: fitted to the window) after `steps` of
+/// 10 % from `goal`. `fit`: how much larger than its own size it is when fitted.
+/// From an eighth of fitting the window (a small picture: from half its own size,
+/// which can be less) up to 32 times its own size.
+fn zoom_after(goal: f64, steps: f64, fit: f64) -> f64 {
+    let least = (-3.0_f64).min(-fit.log2() - 1.0);
+    (goal + steps * 1.1_f64.log2()).clamp(least, (32.0 / fit).log2().max(0.0))
+}
+
+/// Whether `file` has only now played to its end (`ended`: mpv says it's there).
+/// `seen`: the file whose end was seen last ("" once it isn't there any more). By
+/// name: the next one can end straight away, and its end was taken for the same one.
+fn just_ended(seen: &mut String, file: &str, ended: bool) -> bool {
+    if !ended {
+        seen.clear();
+        return false;
+    }
+    let new = seen != file;
+    if new {
+        *seen = file.to_owned();
+    }
+    new
+}
+
+/// What a playlist holds: "songs", "videos", or "files" if it's a mix. (Looks at
+/// every entry: once per playlist, not every frame.)
+fn noun_of(files: &[PathBuf]) -> &'static str {
+    let one = files.len() == 1;
+    let all = |k: MediaKind| files.iter().all(|f| media_kind(&f.to_string_lossy()) == Some(k));
+    match (all(MediaKind::Music), all(MediaKind::Video)) {
+        (true, _) => if one { "song" } else { "songs" },
+        (_, true) => if one { "video" } else { "videos" },
+        _ => if one { "file" } else { "files" },
+    }
+}
+
+/// Something about the current file that's read on another thread. Each file has a
+/// thread of its own, and going through files quickly, a slow one can finish after
+/// a later one: only what was asked for last is kept.
+pub(crate) struct Latest<T>(Arc<Mutex<(u64, Option<T>)>>);
+
+impl<T> Latest<T> {
+    fn new() -> Self {
+        Latest(Arc::new(Mutex::new((0, None))))
+    }
+
+    /// Asked for another file: what the thread reading it is to call with what it finds
+    fn ask(&self) -> impl FnOnce(T) + Send + use<T>
+    where
+        T: Send,
+    {
+        let slot = self.0.clone();
+        let asked = {
+            let mut s = self.get();
+            s.0 += 1;
+            s.0
+        };
+        move |found| {
+            let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if s.0 == asked {
+                s.1 = Some(found);
+            }
+        }
+    }
+
+    fn get(&self) -> std::sync::MutexGuard<'_, (u64, Option<T>)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// mpv's read-ahead for the file or link opened next. A file on disk: the next 8
+/// seconds (at most 32 MB): mpv's own 1 second ran out whenever something else kept a
+/// hard disk busy for longer, and the picture stopped. A link gets mpv's network
+/// cache: it reads well ahead and pauses to catch up if the connection stalls.
+/// (Without it a link had about one second of read-ahead too, and going back a few
+/// seconds downloaded it again.)
+fn read_ahead(link: bool) -> [(&'static str, &'static str); 4] {
+    if link {
+        [("cache", "yes"), ("demuxer-readahead-secs", "1"), ("demuxer-max-bytes", "64MiB"), ("demuxer-max-back-bytes", "16MiB")]
+    } else {
+        [("cache", "no"), ("demuxer-readahead-secs", "8"), ("demuxer-max-bytes", "32MiB"), ("demuxer-max-back-bytes", "8MiB")]
+    }
+}
+
+/// The files, folders and links the player was started with. (A folder too: Send to
+/// on one plays what's in it, as dropping it does.) Short paths, as typed in a
+/// command window ("film.mp4"), are made full ones: a player already running, which
+/// they're handed to, is in another folder.
+fn files_given(args: impl Iterator<Item = std::ffi::OsString>) -> Vec<String> {
+    args.map(PathBuf::from)
+        .filter_map(|p| {
+            if is_url(&p.to_string_lossy()) {
+                return Some(p);
+            }
+            (p.is_file() || p.is_dir()).then(|| std::path::absolute(&p).unwrap_or(p))
+        })
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
 }
 
 /// Keeping the picture just left on screen (see PicFrame::Keep): since when, how
@@ -824,6 +939,9 @@ struct FluentMediaPlayer {
     /// What the files being dragged over the window were worked out to be, kept
     /// while the same files are dragged (a folder is looked through on disk)
     pub(crate) drop_cache: Option<(Vec<String>, Option<controls::DropPreview>)>,
+    /// A folder being dragged over it, looked through on another thread: which,
+    /// since when, and what comes of it
+    pub(crate) folder_peek: Option<(String, std::time::Instant, std::sync::mpsc::Receiver<controls::DropPreview>)>,
     pub(crate) drop_anim: Option<(controls::DropPreview, std::time::Instant)>,
     /// What the time shown is running on for between mpv's readings (its path; "":
     /// nothing moves), see glide
@@ -851,6 +969,8 @@ struct FluentMediaPlayer {
     /// The playlist's entries as the panel lists them (titles, lengths), filled in
     /// on another thread from the songs' tags
     playlist_rows: Vec<adjust::PlaylistRow>,
+    /// What it holds (see `noun_of`)
+    pub(crate) playlist_noun: &'static str,
     playlist_found: Arc<Mutex<Vec<PlaylistFound>>>,
     playlist_gen: Arc<std::sync::atomic::AtomicU64>,
     /// At the end of a playlist, start it again (right-click the Playlist button,
@@ -942,8 +1062,14 @@ struct FluentMediaPlayer {
     link_error: Option<(std::time::Instant, &'static str, String)>,
     /// A link that failed, being tried again once yt-dlp has updated
     link_retry: Option<LinkRetry>,
-    /// How many links in a row a playlist has skipped because they didn't open
+    /// How many entries in a row a playlist has skipped because they didn't open
     dead_links: usize,
+    /// The way the last step went (-1: to the one before), and whether it was taken
+    /// by itself, as the file before it ended
+    step_way: isize,
+    by_itself: bool,
+    /// How many files hadn't opened (`Snapshot::failed`) when this one was opened
+    failures_seen: u32,
     /// For a link: the address mpv is on ("" until it is). Not always the link: a
     /// YouTube playlist's turns into those of its videos.
     link_now: String,
@@ -978,7 +1104,7 @@ struct FluentMediaPlayer {
     pub(crate) format_w: (String, usize, f32),
     /// The playing song's own details (bit depth, average bitrate...), read on
     /// another thread when it starts: (its path, the details)
-    song_info: Arc<Mutex<Option<(String, visualizer::SongInfo)>>>,
+    song_info: Latest<(String, visualizer::SongInfo)>,
     /// The cover's width / height
     cover_aspect: f32,
     /// The music visualizer: the second decoder, the bars, and when they last moved
@@ -1025,7 +1151,7 @@ struct FluentMediaPlayer {
     /// Play the next file in the folder when one ends
     autoplay: bool,
     /// mpv's end-of-file flag last frame (to notice the moment a video ends)
-    snap_eof: bool,
+    snap_eof: String,
     /// The top-left menu is open (where its button is: menu_anchor)
     main_menu: bool,
     /// The keyboard shortcuts panel is open
@@ -1060,6 +1186,9 @@ struct FluentMediaPlayer {
     /// file Explorer copied out of a zip, with that folder of the zip as a
     /// playlist (number, the copy, the zip's name, files, where the copy is)
     archive_gen: u64,
+    /// A playlist or folder being read to be opened (counted by `archive_gen` too:
+    /// opening anything else calls it off)
+    list_opening: Option<(u64, std::sync::mpsc::Receiver<FoundList>)>,
     archive_result: Arc<Mutex<Option<(u64, String, Inside)>>>,
     pub(crate) archive_peek: Arc<Mutex<Option<(String, Inside)>>>,
     zip_found: Arc<Mutex<Option<ZipFound>>>,
@@ -1245,21 +1374,24 @@ impl FluentMediaPlayer {
         let st = startup.settings;
         taskbar::set_snap(st.snap);
         let saved = startup.window.unwrap_or(WinState::DEFAULT);
-        // Maximized last time: the still-hidden window takes the screen's size
-        // now, so it's drawn at that size before it first appears
-        let start_place = if saved.maximized {
-            cc.window_handle().ok().and_then(|h| match h.as_raw() {
-                RawWindowHandle::Win32(w) => taskbar::prepare_maximized(w.hwnd.get()),
-                _ => None,
-            })
-        } else {
-            None
-        };
+        // The window, still hidden: exactly where it was (`main` could only ask for
+        // that counted in the main screen's scaling, not the one it was on)
+        let hidden = cc.window_handle().ok().and_then(|h| match h.as_raw() {
+            RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+            _ => None,
+        });
+        if let (Some(hwnd), Some(w)) = (hidden, startup.window) {
+            taskbar::place_hidden(hwnd, w.pixels());
+        }
+        // Maximized last time: it takes the screen's size now, so it's drawn at
+        // that size before it first appears
+        let start_place = hidden.filter(|_| saved.maximized).and_then(taskbar::prepare_maximized);
         let (volume, muted) = (st.volume as f64, st.muted);
         // A file passed on the command line: drag a video onto the .exe, double-click an
         // associated file, or "Open with". (Explorer passes the path as the first argument.)
         let startup_files = startup.files;
         let startup_file = startup_files.first().cloned();
+        let win_kind = start_kind(&startup_files);
 
         // video-timing-offset = 0 stops mpv from blocking the UI thread inside
         // render() while it waits for each frame's display time (the default 50 ms
@@ -1289,9 +1421,9 @@ impl FluentMediaPlayer {
             let _ = init.set_property("image-display-duration", "inf");
             // Memory: mpv's defaults keep up to 150 MiB of read-ahead plus 50 MiB of
             // already-played packets. For local files a few seconds is plenty.
-            let _ = init.set_property("cache", "no");
-            let _ = init.set_property("demuxer-max-bytes", "32MiB");
-            let _ = init.set_property("demuxer-max-back-bytes", "8MiB");
+            for (k, v) in read_ahead(false) {
+                let _ = init.set_property(k, v);
+            }
             // Startup: mpv starts each of its built-in Lua scripts (stats page,
             // console, menus, …) on its own thread while initializing. The player
             // uses none of them, only the yt-dlp hook for links, which stays on.
@@ -1362,6 +1494,7 @@ impl FluentMediaPlayer {
             start_at: None,
             drop_seen: None,
             drop_cache: None,
+            folder_peek: None,
             drop_anim: None,
             bar_on: String::new(),
             drag_rough: false,
@@ -1374,6 +1507,7 @@ impl FluentMediaPlayer {
             folder_index: None,
             playlist: None,
             playlist_rows: Vec::new(),
+            playlist_noun: "files",
             playlist_found: Arc::new(Mutex::new(Vec::new())),
             playlist_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             playlist_replay: st.playlist_replay,
@@ -1426,6 +1560,9 @@ impl FluentMediaPlayer {
             link_error: None,
             link_retry: None,
             dead_links: 0,
+            step_way: 1,
+            by_itself: false,
+            failures_seen: 0,
             link_now: String::new(),
             link_thumbs: None,
             heatmap: None,
@@ -1442,7 +1579,7 @@ impl FluentMediaPlayer {
             song_kbps_live: None,
             song_kbps_at: std::time::Instant::now(),
             format_w: (String::new(), 0, 0.0),
-            song_info: Arc::new(Mutex::new(None)),
+            song_info: Latest::new(),
             cover_aspect: 1.0,
             scope: visualizer::Scope::new(),
             bars: visualizer::Bars::new(),
@@ -1455,7 +1592,7 @@ impl FluentMediaPlayer {
             blank_hover: false,
             blank_hover_prev: false,
             save: None,
-            win_kind: start_kind(),
+            win_kind,
             shadow_off: false,
             mouse_recheck: Vec::new(),
             splash_key: ((0, 0, Color32::TRANSPARENT), std::time::Instant::now()),
@@ -1466,7 +1603,7 @@ impl FluentMediaPlayer {
             chapters: Arc::new(Vec::new()),
             thumbs: thumbs::Thumbs::new(),
             autoplay: st.autoplay,
-            snap_eof: false,
+            snap_eof: String::new(),
             main_menu: false,
             show_keys: false,
             menu_sub: None,
@@ -1485,6 +1622,7 @@ impl FluentMediaPlayer {
             scan_gen: 0,
             scan_result: Arc::new(Mutex::new(None)),
             archive_gen: 0,
+            list_opening: None,
             archive_result: Arc::new(Mutex::new(None)),
             archive_peek: Arc::new(Mutex::new(None)),
             zip_found: Arc::new(Mutex::new(None)),
@@ -1512,7 +1650,7 @@ impl FluentMediaPlayer {
             hold: None,
             preload: None,
             window_icon: 1,
-            photo: Arc::new(Mutex::new(None)),
+            photo: Latest::new(),
             photo_asked: String::new(),
             start_place,
             pic_prefetch: (String::new(), 0),
@@ -1569,15 +1707,18 @@ impl FluentMediaPlayer {
         self.win_kind = kind;
         // (none saved for it yet: it stays as it is, and is remembered from now)
         let Some(w) = load_window_state(kind) else { return };
-        if self.is_fullscreen || self.hwnd == 0 {
+        if self.hwnd == 0 {
             return;
         }
         self.win_state = w;
         self.win_saved = w;
-        let ppp = w.ppp;
-        let (x, y) = ((w.x * ppp).round() as i32, (w.y * ppp).round() as i32);
-        let (cw, ch) = ((w.w.max(480.0) * ppp).round() as i32, (w.h.max(300.0) * ppp).round() as i32);
-        taskbar::place_window(self.hwnd, [x, y, x + cw, y + ch], w.maximized);
+        if self.is_fullscreen {
+            // (it stays in full screen, and goes there when that's left: it went back
+            // to the other kind's place, which was then saved as this one's)
+            taskbar::place_after_fullscreen(self.hwnd, w.pixels(), w.maximized);
+        } else {
+            taskbar::place_window(self.hwnd, w.pixels(), w.maximized);
+        }
     }
 
     /// Open a file the user picked (drop, Open dialog, command line). For a playlist,
@@ -1589,15 +1730,11 @@ impl FluentMediaPlayer {
         if is_url(path) {
             self.open_url(path);
         } else if is_playlist_file(path) {
-            let entries = read_playlist(Path::new(path));
-            self.start_playlist(PathBuf::from(path), entries, false);
+            self.open_list(Path::new(path));
         } else if is_archive_file(path) {
             self.open_archive(path);
         } else {
-            self.playlist = None;
-            self.playlist_rows.clear();
-            self.play_order.clear();
-            self.adjust_ui.playlist_open = false;
+            self.drop_playlist();
             // Previous / next become available once the folder has been read (in the
             // background: a huge folder sorted by date would otherwise freeze the
             // window for a moment)
@@ -1622,27 +1759,43 @@ impl FluentMediaPlayer {
         }
     }
 
-    /// A folder dropped on the window: its playlist file if it has one, else its
-    /// songs (else whatever in it plays) as a playlist, in the folder's order
-    fn open_folder(&mut self, dir: &Path) {
-        let files = match folder_plan(dir, self.sort_by, self.sort_desc) {
-            FolderPlan::Playlist(list) => {
-                if !read_playlist(&list).is_empty() {
-                    self.open_file(&list.to_string_lossy());
-                    return;
-                }
-                // (a playlist of nothing that's there any more: the folder itself)
-                let songs = scan_dir(dir, Some(MediaKind::Music), self.sort_by, self.sort_desc);
-                if songs.is_empty() { scan_dir(dir, None, self.sort_by, self.sort_desc) } else { songs }
-            }
-            FolderPlan::Files(files) => files,
-            FolderPlan::Nothing => return,
-        };
-        if files.is_empty() {
-            return;
+    /// Open a playlist file, or a folder dropped on the window (its playlist file if
+    /// it has one, else its songs, else whatever in it plays, in the folder's order).
+    /// Read on another thread: a long playlist asks the disk about each of its files,
+    /// and the video playing meanwhile stood still until the disk had answered.
+    fn open_list(&mut self, path: &Path) {
+        self.archive_gen += 1; // (anything else still being read to be opened: not wanted now)
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (path, by, desc, ctx) = (path.to_path_buf(), self.sort_by, self.sort_desc, self.egui_ctx.clone());
+        let _ = std::thread::Builder::new().name("list".into()).spawn(move || {
+            let _ = tx.send(read_list(&path, by, desc));
+            ctx.request_repaint();
+        });
+        // (nothing playing: most are read in a moment, so wait for it rather than
+        // have the home screen flash up first, when the player is started with one)
+        let wait = if self.has_file { 0 } else { 400 };
+        match rx.recv_timeout(std::time::Duration::from_millis(wait)) {
+            Ok(found) => self.list_read(found),
+            Err(_) => self.list_opening = Some((self.archive_gen, rx)),
         }
-        let entries: Vec<PlaylistEntry> = files.into_iter().map(|path| PlaylistEntry { path, title: None, secs: None }).collect();
-        self.start_playlist(dir.to_path_buf(), entries, false);
+    }
+
+    /// The playlist or folder being opened has been read: it plays
+    fn list_read(&mut self, (name, entries): FoundList) {
+        if !entries.is_empty() {
+            self.zip_folder = false;
+            self.start_playlist(name, entries, false);
+        }
+    }
+
+    /// No playlist any more: a file by itself, or a link
+    pub(crate) fn drop_playlist(&mut self) {
+        self.playlist = None;
+        self.playlist_rows.clear();
+        self.play_order.clear();
+        self.adjust_ui.playlist_open = false;
+        // (its songs' tags and lengths needn't be read on, see start_playlist_rows)
+        self.playlist_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Open an archive: what's in it plays as a playlist (one file: just that)
@@ -1688,10 +1841,7 @@ impl FluentMediaPlayer {
             let entries = files.into_iter().map(|f| PlaylistEntry { path: PathBuf::from(f), title: None, secs: None }).collect();
             self.start_playlist(PathBuf::from(path), entries, false);
         } else if let Some(file) = files.first() {
-            self.playlist = None;
-            self.playlist_rows.clear();
-            self.play_order.clear();
-            self.adjust_ui.playlist_open = false;
+            self.drop_playlist();
             self.scan_gen += 1;
             self.folder_files = vec![PathBuf::from(file)];
             self.folder_index = Some(0);
@@ -1744,6 +1894,7 @@ impl FluentMediaPlayer {
         let playing_it = self.has_file && self.current_file == first;
         self.start_playlist_rows(&entries);
         self.folder_files = entries.into_iter().map(|e| e.path).collect();
+        self.playlist_noun = noun_of(&self.folder_files);
         self.folder_index = Some(at);
         if !playing_it {
             self.load_entry(&first);
@@ -1774,11 +1925,17 @@ impl FluentMediaPlayer {
         let (live, found, ctx) = (self.playlist_gen.clone(), self.playlist_found.clone(), self.egui_ctx.clone());
         let paths: Vec<String> = entries.iter().map(|e| e.path.to_string_lossy().into_owned()).collect();
         let _ = std::thread::Builder::new().name("playlist".into()).spawn(move || {
+            // Out of the way of what's playing, from the same disk perhaps: a video
+            // gets a head start, songs are read in Windows' background mode, and the
+            // quiet mpv, whose own threads that doesn't cover, rests in between
+            // (stuttered on a hard disk)
+            let video = paths.first().is_some_and(|p| media_kind(p) == Some(MediaKind::Video));
+            std::thread::sleep(std::time::Duration::from_millis(if video { 2000 } else { 300 }));
             // (made when the first video / file in an archive needs it)
             let mut probe: Option<Option<libmpv2::Mpv>> = None;
             for (i, p) in paths.iter().enumerate() {
                 if live.load(Ordering::SeqCst) != gen {
-                    return; // (another playlist was opened)
+                    return; // (something else was opened)
                 }
                 let kind = media_kind(p);
                 // (links: not looked into; pictures: no length)
@@ -1788,13 +1945,14 @@ impl FluentMediaPlayer {
                 // Songs on disk: Symphonia (quick, and the tags as the visualizer
                 // reads them); videos, and anything inside an archive: a quiet mpv
                 let (title, secs) = if on_disk(p) && kind == Some(MediaKind::Music) {
-                    let visualizer::SongInfo { title, secs, .. } = visualizer::song_info(p);
+                    let visualizer::SongInfo { title, secs, .. } = taskbar::in_background(|| visualizer::song_info(p));
                     (title, secs)
                 } else {
-                    match probe.get_or_insert_with(files::quiet_mpv) {
-                        Some(mpv) => files::media_length(mpv, p, kind == Some(MediaKind::Music)),
-                        None => continue,
-                    }
+                    let Some(mpv) = probe.get_or_insert_with(files::quiet_mpv) else { continue };
+                    let since = std::time::Instant::now();
+                    let got = files::media_length(mpv, p, kind == Some(MediaKind::Music));
+                    std::thread::sleep(since.elapsed().min(std::time::Duration::from_millis(500)));
+                    got
                 };
                 if title.is_some() || secs.is_some() {
                     if let Ok(mut f) = found.lock() {
@@ -1853,6 +2011,11 @@ impl FluentMediaPlayer {
         }
         self.current_file = path.to_owned();
         self.has_file = true;
+        (self.step_way, self.by_itself) = (1, false);
+        // (opened ahead: whether that failed counts for it)
+        if preloaded.is_none() {
+            self.failures_seen = self.link.snapshot().failed.0;
+        }
         self.media_title.clear();
         // (a link that failed before this one: no longer of interest)
         self.link_error = None;
@@ -1891,20 +2054,9 @@ impl FluentMediaPlayer {
         self.link.set("sid", "no");
         self.link.set("loop-file", if self.wants_loop() { "inf" } else { "no" });
         self.prepare_filters(path);
-        // Read-ahead. A file on disk is read in an instant, so mpv keeps only a few
-        // seconds of it (little memory). A link gets mpv's network cache: it reads
-        // well ahead and pauses to catch up if the connection stalls. (Without it a
-        // link had about one second of read-ahead, so any hiccup in the connection
-        // stuttered the video, and going back a few seconds downloaded it again.)
-        // These apply to the file opened next.
-        if is_url(path) {
-            self.link.set("cache", "yes");
-            self.link.set("demuxer-max-bytes", "64MiB");
-            self.link.set("demuxer-max-back-bytes", "16MiB");
-        } else {
-            self.link.set("cache", "no");
-            self.link.set("demuxer-max-bytes", "32MiB");
-            self.link.set("demuxer-max-back-bytes", "8MiB");
+        // (these apply to the file opened next)
+        for (k, v) in read_ahead(is_url(path)) {
+            self.link.set(k, v);
         }
         // A picture kept from something that wasn't a video (a song's cover) mustn't
         // show while this file opens; after a video, its last frame stays up until
@@ -1945,12 +2097,10 @@ impl FluentMediaPlayer {
         self.live = false;
         self.video_kind = VideoKind::Unknown;
         if media_kind(path) == Some(MediaKind::Music) && on_disk(path) {
-            let (slot, p, ctx) = (self.song_info.clone(), path.to_owned(), self.egui_ctx.clone());
+            let (answer, p, ctx) = (self.song_info.ask(), path.to_owned(), self.egui_ctx.clone());
             let _ = std::thread::Builder::new().name("song info".into()).spawn(move || {
                 let info = visualizer::song_info(&p);
-                if let Ok(mut s) = slot.lock() {
-                    *s = Some((p, info));
-                }
+                answer((p, info));
                 ctx.request_repaint();
             });
         }
@@ -2019,7 +2169,7 @@ impl FluentMediaPlayer {
         if Path::new(&path).is_dir() {
             self.explorer_plan = None;
             self.plan_unchecked = false;
-            self.open_folder(Path::new(&path));
+            self.open_list(Path::new(&path));
             return;
         }
         if !is_url(&path) {
@@ -2062,7 +2212,7 @@ impl FluentMediaPlayer {
 
     /// One frame forward / back (pauses, like mpv's own frame stepping)
     fn frame_step(&mut self, forward: bool) {
-        if !self.has_file {
+        if !self.has_file || self.is_still() {
             return;
         }
         self.link.command(if forward { "frame-step" } else { "frame-back-step" }, &[]);
@@ -2306,6 +2456,14 @@ impl FluentMediaPlayer {
         self.has_file && media_kind(&self.current_file) == Some(MediaKind::Image)
     }
 
+    /// A picture that doesn't move: there's nothing in it to step or jump to, and a
+    /// JPEG doesn't survive the try (mpv shows only its first frame, see
+    /// picture_options: anywhere else is its end, it lets go of it, and the next
+    /// drawing is black)
+    fn is_still(&self) -> bool {
+        self.is_picture() && !self.pic_animated
+    }
+
     /// The turn a HEIC / AVIF grid photo at `path` asks for, done in the video
     /// filters (0 for anything else: mpv turns those itself, see pic_turn)
     fn heif_turn_of(&self, path: &str) -> i64 {
@@ -2456,8 +2614,7 @@ impl FluentMediaPlayer {
     pub(crate) fn picture_zoom_by(&mut self, steps: f64, at: Option<Pos2>) {
         let Some(fit) = self.fit_scale() else { return };
         let goal = self.pic_glide.as_ref().map_or(self.pic_zoom, |g| g.to_zoom);
-        // (from an eighth of fitting the window up to 32 times its own size)
-        let to = (goal + steps * 1.1_f64.log2()).clamp(-3.0, (32.0 / fit).log2().max(0.0));
+        let to = zoom_after(goal, steps, fit);
         if to == goal {
             return;
         }
@@ -2660,19 +2817,25 @@ impl FluentMediaPlayer {
         self.link.set("video-rotate", if self.heif.is_some() { 0 } else { self.rotation });
         self.apply_vf();
         self.thumbs.set_view(self.rotation, self.mirror);
-        if self.is_picture() {
-            // The picture as it was stays up until mpv has drawn it turned or
-            // mirrored and said its new size (it starts "playing" it again): else
-            // for a moment the new picture was drawn in the old one's shape
-            self.hold = Some(Holding::new(None, true));
-            // A JPEG shows only its first frame (see picture_options), and mpv turns
-            // or mirrors a picture by decoding it again, which that rules out: it's
-            // opened again instead
-            let path = self.current_file.clone();
-            let options = picture_options(&path);
-            if options.contains("frames=1") {
-                self.link.command("loadfile", &[&path, "replace", "-1", options]);
-            }
+        self.picture_again();
+    }
+
+    /// mpv is about to decode the picture that's showing again (it's being turned or
+    /// mirrored, or decoded another way)
+    fn picture_again(&mut self) {
+        if !self.is_picture() {
+            return;
+        }
+        // The picture as it was stays up until mpv has drawn the new one and said
+        // its size (it starts "playing" it again): else for a moment the new picture
+        // was drawn in the old one's shape
+        self.hold = Some(Holding::new(None, true));
+        // A JPEG shows only its first frame (see picture_options), which rules out
+        // decoding it again: it's opened again instead
+        let path = self.current_file.clone();
+        let options = picture_options(&path);
+        if options.contains("frames=1") {
+            self.link.command("loadfile", &[&path, "replace", "-1", options]);
         }
     }
 
@@ -2689,7 +2852,7 @@ impl FluentMediaPlayer {
 
     fn toggle_play_pause(&mut self) {
         // Finished playing (mpv sits on the last frame): Play / Space starts it over
-        if self.has_file && self.eof {
+        if self.has_file && self.eof && !self.is_still() {
             self.link.command("seek", &["0", "absolute"]);
             self.link.set("pause", "no");
             self.time_pos = 0.0;
@@ -2711,6 +2874,7 @@ impl FluentMediaPlayer {
         // Threads must be set before the decoder is re-opened by the hwdec change
         self.link.set("vd-lavc-threads", if self.hw_decode > 0 { "1" } else { "0" });
         self.link.set("hwdec", HW_MODES[self.hw_decode].0);
+        self.picture_again();
         self.show_info = true;
     }
 
@@ -2754,7 +2918,7 @@ impl FluentMediaPlayer {
     fn draw_playlist(&mut self, ctx: &egui::Context) {
         // Titles / lengths found since the last frame
         let gen = self.playlist_gen.load(std::sync::atomic::Ordering::SeqCst);
-        if let Ok(mut f) = self.playlist_found.lock() {
+        if let Ok(mut f) = self.playlist_found.try_lock() {
             for (g, i, title, secs) in f.drain(..) {
                 if let Some(row) = self.playlist_rows.get_mut(i).filter(|_| g == gen) {
                     if let Some(t) = title {
@@ -2806,7 +2970,7 @@ impl FluentMediaPlayer {
         let tab_above = self.is_picture().then(|| picture_arrow_rect(ctx.viewport_rect(), false).top());
         let mut action = adjust::draw_playlist(ctx, &mut self.adjust_ui, &self.playlist_rows, current, mark, progress, &mut replay, &mut summary, self.playlist_selected, &mut shuffle, self.accent, tab_alpha, tab_above);
         if summary && !self.adjust_ui.playlist_open {
-            let noun = self.playlist_noun();
+            let noun = self.playlist_noun;
             // the next two in playing order
             let mut next = Vec::new();
             for d in 1..=2 {
@@ -2858,7 +3022,7 @@ impl FluentMediaPlayer {
     /// What previous / next go to: "song", "video", "picture" (or "file")
     pub(crate) fn item_noun(&self) -> &'static str {
         if self.playlist.is_some() {
-            let n = self.playlist_noun();
+            let n = self.playlist_noun;
             return n.strip_suffix('s').unwrap_or(n);
         }
         match media_kind(&self.current_file) {
@@ -2866,17 +3030,6 @@ impl FluentMediaPlayer {
             Some(MediaKind::Video) => "video",
             Some(MediaKind::Image) => "picture",
             None => "file",
-        }
-    }
-
-    /// What the playlist holds: "songs", "videos", or "files" if it's a mix
-    pub(crate) fn playlist_noun(&self) -> &'static str {
-        let one = self.folder_files.len() == 1;
-        let all = |k: MediaKind| self.folder_files.iter().all(|f| media_kind(&f.to_string_lossy()) == Some(k));
-        match (all(MediaKind::Music), all(MediaKind::Video)) {
-            (true, _) => if one { "song" } else { "songs" },
-            (_, true) => if one { "video" } else { "videos" },
-            _ => if one { "file" } else { "files" },
         }
     }
 
@@ -2965,7 +3118,7 @@ impl FluentMediaPlayer {
         if !self.is_music() {
             return None;
         }
-        let info = self.song_info.lock().ok().and_then(|s| s.as_ref().filter(|(p, _)| *p == self.current_file).map(|(_, i)| i.clone()));
+        let info = self.song_info.get().1.as_ref().filter(|(p, _)| *p == self.current_file).map(|(_, i)| i.clone());
         visualizer::song_format(&self.current_file, &self.song_codec, u32::try_from(self.song_rate).ok(), info.as_ref(), self.song_kbps_live)
     }
 
@@ -2989,6 +3142,9 @@ impl FluentMediaPlayer {
     }
 
     fn seek_to(&mut self, secs: f64) {
+        if self.is_still() {
+            return;
+        }
         self.link.set("time-pos", secs);
         self.time_pos = secs;
         // (sent back from the end: no longer finished, so Space plays on from
@@ -3080,12 +3236,10 @@ impl FluentMediaPlayer {
         if self.photo_asked != path {
             self.photo_asked = path.clone();
             if local {
-                let (slot, ctx, p) = (self.photo.clone(), self.egui_ctx.clone(), path.clone());
+                let (answer, ctx, p) = (self.photo.ask(), self.egui_ctx.clone(), path.clone());
                 let _ = std::thread::Builder::new().name("photo details".into()).spawn(move || {
-                    let details = photo_details(&p).filter(|d| !d.is_empty());
-                    if let Ok(mut s) = slot.lock() {
-                        *s = Some((p, details));
-                    }
+                    let details = visualizer::guarded(|| photo_details(&p)).flatten().filter(|d| !d.is_empty());
+                    answer((p, details));
                     ctx.request_repaint();
                 });
             }
@@ -3109,7 +3263,7 @@ impl FluentMediaPlayer {
         if let Some(len) = self.pic_bytes {
             rows.push(InfoRow::Item("File size", file_size_text(len)));
         }
-        let details = self.photo.lock().ok().and_then(|s| s.as_ref().filter(|(p, _)| *p == path).and_then(|(_, d)| d.clone()));
+        let details = self.photo.get().1.as_ref().filter(|(p, _)| *p == path).and_then(|(_, d)| d.clone());
         if let Some(d) = details {
             rows.push(InfoRow::Section("Photo"));
             for (label, value) in [("Camera", d.camera), ("Lens", d.lens), ("Taken", d.taken), ("Exposure", d.exposure), ("Focal length", d.focal)] {
@@ -3222,7 +3376,39 @@ impl FluentMediaPlayer {
     fn play_adjacent(&mut self, delta: isize) {
         if let Some(target) = self.step_index(delta) {
             self.play_index(target);
+            self.step_way = delta.signum();
         }
+    }
+
+    /// mpv couldn't play the file that's open: say so. In a playlist, on to the next
+    /// entry; so too in a folder, if it was playing on by itself. (Not when the file
+    /// was picked: what was asked for stays, and previous / next go on from it.)
+    /// Before, playback just stopped there, on black.
+    fn track_file_failure(&mut self, snap: &mpv_link::Snapshot) {
+        let (count, path) = &snap.failed;
+        if *count == self.failures_seen || *path != self.current_file || is_url(path) || !self.has_file {
+            return;
+        }
+        self.failures_seen = *count;
+        let gone = on_disk(path) && !Path::new(path).exists();
+        let why = if gone { "It isn't there any more." } else { "It may be damaged, or of a kind the player can't read." };
+        let note = format!("{}: {why}", self.file_name());
+        if !((self.playlist.is_some() || self.by_itself) && self.skip_dead()) {
+            self.hold = None;
+            self.link.set("pause", "yes");
+            self.is_playing = false;
+        }
+        self.show_link_error("Couldn't open this file", note);
+    }
+
+    /// This entry didn't open: on to the one after it (going backwards: before it),
+    /// unless none of them opens
+    pub(crate) fn skip_dead(&mut self) -> bool {
+        let (dead, way, by_itself) = (self.dead_links + 1, self.step_way, self.by_itself);
+        let Some(next) = self.step_index(way).filter(|_| dead < self.folder_files.len()) else { return false };
+        self.play_index(next);
+        (self.dead_links, self.step_way, self.by_itself) = (dead, way, by_itself);
+        true
     }
 
     /// The previous / next picture button (`source`) pressed: mpv starts opening
@@ -3301,7 +3487,7 @@ impl FluentMediaPlayer {
     /// Skip with the keys / taskbar buttons, and show "+5 sec" (adding up quick repeats
     /// in the same direction)
     fn step(&mut self, secs: f64) {
-        if !self.has_file {
+        if !self.has_file || self.is_still() {
             return;
         }
         // Count only what the jump really moved: near the start or end of the
@@ -3672,7 +3858,17 @@ impl FluentMediaPlayer {
             self.link_error = Some((std::time::Instant::now(), "Couldn't set the wallpaper", why));
         }
 
-        // ── Archives read in the background ───────────────────────────────────
+        // ── Playlists, folders and archives read in the background ────────────
+        if let Some((gen, rx)) = &self.list_opening {
+            use std::sync::mpsc::TryRecvError;
+            let (wanted, got) = (*gen == self.archive_gen, rx.try_recv());
+            if !matches!(got, Err(TryRecvError::Empty)) {
+                self.list_opening = None;
+            }
+            if let (true, Ok(found)) = (wanted, got) {
+                self.list_read(found);
+            }
+        }
         let opened = self.archive_result.lock().ok().and_then(|mut s| s.take());
         if let Some((gen, path, inside)) = opened {
             if gen == self.archive_gen {
@@ -3713,6 +3909,7 @@ impl FluentMediaPlayer {
         self.last_tick = now;
         if snap.valid {
             self.track_url_load(ctx, &snap);
+            self.track_file_failure(&snap);
             let is_link = is_url(&self.current_file);
             let on = if is_link && snap.plays(&self.current_file) { snap.path.as_str() } else { "" };
             if self.link_now != on {
@@ -3869,10 +4066,11 @@ impl FluentMediaPlayer {
                 self.is_playing = !snap.paused;
                 self.muted = snap.muted;
                 self.eof = snap.eof;
-            } else if self.is_playing && self.has_file && !self.eof {
+            } else if self.is_playing && self.has_file && !self.eof && (seek_waiting || snap.moves(&self.current_file)) {
                 // (held, e.g. while the volume is dragged: move on by the clock,
                 // only while a file plays: with none open, or at its end, mpv
-                // isn't paused either, and the time crept up from nothing)
+                // isn't paused either, and the time crept up from nothing; nor
+                // while it's still opening: the bar ran ahead and slipped back)
                 self.time_pos += dt * self.speed;
                 if self.duration > 0.0 && !self.live {
                     self.time_pos = self.time_pos.min(self.duration);
@@ -3883,14 +4081,17 @@ impl FluentMediaPlayer {
             // A video just ended: go on to the next one in the folder if wanted
             // (a playlist always plays on)
             let play_on = self.autoplay || self.playlist.is_some();
-            if snap.eof && !self.snap_eof && self.has_file && play_on && !self.wants_loop() && self.clip.is_none() {
+            // (a picture never ends: mpv says so of a damaged one, which is passed over
+            // with a word, see track_file_failure)
+            let ended = snap.ended(&self.current_file) && !self.is_picture();
+            if just_ended(&mut self.snap_eof, &self.current_file, ended) && self.has_file && play_on && !self.wants_loop() && self.clip.is_none() {
                 if self.has_next() {
                     self.play_adjacent(1);
+                    self.by_itself = true;
                 } else if self.playlist.is_some() && self.playlist_replay {
                     self.play_index(0); // (the playlist again from the start)
                 }
             }
-            self.snap_eof = snap.eof;
         }
         // Setting up a clip with "Play the clip on repeat": back to its start each
         // time playback runs past its end (not when sent past it on purpose)
@@ -4017,6 +4218,11 @@ impl FluentMediaPlayer {
                         a.sort();
                         b.sort();
                         planned_ok = a == b;
+                        if planned_ok {
+                            // (they're all here: one of them opened again from now
+                            // on is wanted by itself, not a late one of these)
+                            self.explorer_plan = None;
+                        }
                         if !planned_ok && files.len() == 1 {
                             let one = files[0].to_string_lossy().into_owned();
                             self.explorer_plan = None;
@@ -4366,7 +4572,7 @@ impl FluentMediaPlayer {
                 if is_media_file(s) || is_playlist_file(s) || is_archive_file(s) {
                     self.open_file(s);
                 } else if media.is_empty() && Path::new(s).is_dir() {
-                    self.open_folder(Path::new(s));
+                    self.open_list(Path::new(s));
                 }
             }
         }
@@ -4823,11 +5029,10 @@ impl FluentMediaPlayer {
             && self.pic_since.elapsed().as_secs_f32() > 2.0
             && self.pic_size != (0.0, 0.0)
             && self.restarted_here();
-        let wake = if still {
-            still_wake(self.last_mouse_move.elapsed().as_secs_f32())
-        } else {
-            (self.is_playing && self.has_file).then_some(0.25)
-        };
+        // (asked for, but not there yet: mpv is paused on a damaged one, and nothing
+        // else would have the note about it drawn)
+        let awaited = self.is_picture() && self.pic_size == (0.0, 0.0) && self.pic_since.elapsed().as_secs_f32() < 5.0;
+        let wake = next_wake(still, self.is_playing && self.has_file, awaited, self.is_fullscreen && self.has_file, self.last_mouse_move.elapsed().as_secs_f32());
         if let Some(secs) = wake {
             ctx.request_repaint_after(std::time::Duration::from_secs_f32(secs));
         }
@@ -5292,23 +5497,22 @@ fn main() -> eframe::Result<()> {
     // the message box says what happened, and nothing about what was playing is
     // left on disk.)
     std::panic::set_hook(Box::new(|info| {
+        if visualizer::is_guarded() {
+            return; // (a damaged song: caught, and only that song can't be read)
+        }
         let msg = format!("{info}");
         let text = wide(&format!("Rust Media Player hit an error and has to close:\n\n{msg}"));
         let title = wide("Rust Media Player");
         unsafe { MessageBoxW(0, text.as_ptr(), title.as_ptr(), 0x10 /* MB_ICONERROR */); }
+        // (closed as it says, whichever thread it was: not going on half dead)
+        terminate_now()
     }));
 
     // Single window: if the player is already running, hand it the file (it plays
     // it in place of the current one) and leave. (First: a file double-clicked
     // in Explorer while the player is open gets to it sooner, without this copy
     // loading libmpv for nothing.)
-    let arg_files: Vec<String> = std::env::args_os()
-        .skip(1)
-        .map(PathBuf::from)
-        // (a folder too: Send to on one plays what's in it, as dropping it does)
-        .filter(|p| p.is_file() || p.is_dir() || is_url(&p.to_string_lossy()))
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
+    let arg_files = files_given(std::env::args_os().skip(1));
     // (unless multiple windows are allowed in the menu)
     let settings = load_settings();
     if taskbar::forward_to_running_instance(&arg_files, !settings.multi) {
@@ -5335,7 +5539,7 @@ fn main() -> eframe::Result<()> {
         .with_decorations(false)
         .with_drag_and_drop(true);
     // Reopen where (and how big) the window was last time
-    let window = load_window_state(start_kind());
+    let window = load_window_state(start_kind(&arg_files));
     if let Some(w) = window {
         viewport = viewport
             .with_inner_size([w.w.max(480.0), w.h.max(300.0)])
@@ -5364,7 +5568,7 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{denoise_suits, glide, picture_options, still_wake, wants_loop};
+    use super::{denoise_suits, files_given, glide, just_ended, next_wake, picture_options, read_ahead, still_wake, wants_loop, zoom_after, Latest};
 
     /// A JPEG is never repeated (see `wants_loop`); a GIF or WebP always is
     #[test]
@@ -5400,6 +5604,115 @@ mod tests {
             woken.push(idle);
         }
         assert!(matches!(woken[..], [mouse, bars] if mouse > super::CURSOR_AFTER && mouse < 2.1 && bars > super::HIDE_AFTER && bars < 2.6), "{woken:?}");
+    }
+
+    /// Paused in full screen, the player still wakes to hide the mouse, then rests
+    #[test]
+    fn the_mouse_hides_when_paused_in_full_screen() {
+        assert!(next_wake(false, false, false, true, 0.1).is_some_and(|s| s > 1.8 && s < 2.1));
+        assert_eq!(next_wake(false, false, false, true, 5.0), None);
+        // Paused in a window everything stays up: nothing to wake for
+        assert_eq!(next_wake(false, false, false, false, 0.1), None);
+        assert_eq!(next_wake(false, true, false, true, 0.1), Some(0.25));
+        assert_eq!(next_wake(true, true, false, false, 5.0), None);
+    }
+
+    /// While a picture asked for hasn't shown yet, the player keeps looking: mpv is
+    /// paused on a damaged one, and the note saying so was never drawn
+    #[test]
+    fn a_picture_that_hasnt_shown_is_waited_for() {
+        assert_eq!(next_wake(false, false, true, false, 5.0), Some(0.25));
+        assert_eq!(next_wake(false, false, true, true, 5.0), Some(0.25));
+    }
+
+    /// A small picture opens at its own size; one step from there is 10 %, whatever
+    /// its size
+    #[test]
+    fn a_small_picture_zooms_in_small_steps() {
+        for (w, h) in [(16.0, 16.0), (64.0, 64.0), (128.0, 128.0), (400.0, 300.0)] {
+            let fit = (1920.0_f64 / w).min(1080.0 / h);
+            let own = -fit.log2();
+            let shown = |zoom: f64| (fit * zoom.exp2() * 100.0).round();
+            assert_eq!(shown(zoom_after(own, 1.0, fit)), 110.0, "{w} x {h} in");
+            assert_eq!(shown(zoom_after(own, -1.0, fit)), 91.0, "{w} x {h} out");
+        }
+        // A photo: down to an eighth of the window, up to 32 times its own size
+        assert_eq!(zoom_after(0.0, -100.0, 0.25), -3.0);
+        assert_eq!(zoom_after(0.0, 100.0, 0.25), 7.0);
+    }
+
+    /// Each file's end counts once, also when the next one ends straight after it
+    #[test]
+    fn each_file_ends_once() {
+        let mut seen = String::new();
+        let mut ends = |file: &str, ended: bool| just_ended(&mut seen, file, ended);
+        assert!(!ends("a", false));
+        assert!(ends("a", true));
+        assert!(!ends("a", true));
+        assert!(ends("b", true));
+        // (played again)
+        assert!(!ends("b", false));
+        assert!(ends("b", true));
+    }
+
+    /// What's read about a file counts only while it's the file last asked about
+    #[test]
+    fn a_slow_answer_doesnt_replace_a_newer_one() {
+        let slot = Latest::new();
+        let first = slot.ask();
+        let second = slot.ask();
+        second("the song playing");
+        first("the song skipped");
+        assert_eq!(slot.get().1, Some("the song playing"));
+    }
+
+    /// A file on disk is read a good few seconds ahead. (The real mpv, on 40 s of
+    /// silence.)
+    #[test]
+    fn a_file_is_read_seconds_ahead() {
+        let bytes: u32 = 48_000 * 4 * 40;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((bytes + 36).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0\x80\xBB\0\0\0\xEE\x02\0\x04\0\x10\0data");
+        wav.extend(bytes.to_le_bytes());
+        wav.resize(wav.len() + bytes as usize, 0);
+        let file = std::env::temp_dir().join(format!("rmp-test-{}.wav", std::process::id()));
+        std::fs::write(&file, wav).unwrap();
+        let m = libmpv2::Mpv::with_initializer(|init| {
+            for (k, v) in [("vo", "null"), ("ao", "null"), ("load-scripts", "no"), ("pause", "yes")] {
+                init.set_property(k, v)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        for (k, v) in read_ahead(false) {
+            m.set_property(k, v).unwrap();
+        }
+        m.command("loadfile", &[&file.to_string_lossy()]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let ahead = m.get_property::<f64>("demuxer-cache-duration").unwrap_or(0.0);
+        assert!((7.0..12.0).contains(&ahead), "{ahead} s ahead");
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// A short path ("film.mp4") is made a full one: a player already running has
+    /// another folder of its own
+    #[test]
+    fn a_short_path_is_made_whole() {
+        let given = |a: &str| files_given([a.into()].into_iter());
+        let here = std::env::current_dir().unwrap().join("Cargo.toml");
+        assert_eq!(given("Cargo.toml"), [here.to_string_lossy()]);
+        assert_eq!(given(&here.to_string_lossy()), [here.to_string_lossy()]);
+        assert_eq!(given("https://example.com/a.mp4"), ["https://example.com/a.mp4"]);
+        assert!(given("no such file.mp4").is_empty());
+    }
+
+    /// The release build must be able to catch a panic (see visualizer::guarded): a
+    /// damaged song would close the player
+    #[test]
+    fn a_panic_can_be_caught_in_the_release_build() {
+        let settings = include_str!("../Cargo.toml");
+        assert!(!settings.lines().any(|l| l.starts_with("panic") && l.contains("abort")));
     }
 
     /// mpv's first look at a file is skipped for pictures, but not for ones that may

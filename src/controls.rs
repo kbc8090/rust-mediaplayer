@@ -1345,7 +1345,7 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
             let c = pos2(lay.repeat, row_y);
             if app.playlist.is_some() {
                 let n = app.folder_files.len();
-                let noun = app.playlist_noun();
+                let noun = app.playlist_noun;
                 let tip = format!(
                     "Playlist: {n} {noun} (L)\nRight-click: replay it when it ends ({})",
                     if app.playlist_replay { "on" } else { "off" }
@@ -1679,6 +1679,54 @@ enum DropIcon {
     Unknown,
 }
 
+/// A folder: its playlist file, else its songs (else whatever in it plays). Looks
+/// through it on disk: for another thread.
+fn folder_preview(dir: &Path) -> DropPreview {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let folder = name(dir);
+    match crate::files::folder_plan(dir, crate::settings::SortBy::Name, false) {
+        crate::files::FolderPlan::Playlist(list) => {
+            DropPreview { icon: DropIcon::Playlist, big: "PLAYLIST".to_owned(), detail: name(&list), action: "Drop to play", playable: true, choose: false }
+        }
+        crate::files::FolderPlan::Files(files) => {
+            let kinds: Vec<Option<MediaKind>> = files.iter().map(|f| media_kind(&f.to_string_lossy())).collect();
+            let all = |k: MediaKind| kinds.iter().all(|x| *x == Some(k));
+            let noun = if all(MediaKind::Music) { "SONGS" } else if all(MediaKind::Video) { "VIDEOS" } else if all(MediaKind::Image) { "PICTURES" } else { "FILES" };
+            DropPreview { icon: DropIcon::Playlist, big: format!("{} {noun}", files.len()), detail: folder, action: "Drop to play as a playlist", playable: true, choose: false }
+        }
+        crate::files::FolderPlan::Nothing => {
+            DropPreview { icon: DropIcon::Unknown, big: "FOLDER".to_owned(), detail: folder, action: "Nothing to play in it", playable: false, choose: false }
+        }
+    }
+}
+
+/// What to say about the folder `dir`, dragged over the window: looked through on
+/// another thread (a big one on a hard disk takes a while, and the video would stand
+/// still meanwhile). "Looking inside…" if that takes a moment; None for that moment,
+/// so it doesn't flash up for a folder read at once. (true: that's the answer)
+fn peek_folder(app: &mut FluentMediaPlayer, ctx: &egui::Context, dir: &str) -> (Option<DropPreview>, bool) {
+    const A_MOMENT: std::time::Duration = std::time::Duration::from_millis(120);
+    if app.folder_peek.as_ref().is_none_or(|(d, ..)| d != dir) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (path, ctx) = (std::path::PathBuf::from(dir), ctx.clone());
+        let _ = std::thread::Builder::new().name("folder peek".into()).spawn(move || {
+            let _ = tx.send(folder_preview(&path));
+            ctx.request_repaint();
+        });
+        app.folder_peek = Some((dir.to_owned(), std::time::Instant::now(), rx));
+    }
+    let Some((_, since, rx)) = &app.folder_peek else { return (None, false) };
+    if let Ok(d) = rx.try_recv() {
+        return (Some(d), true);
+    }
+    if since.elapsed() < A_MOMENT {
+        ctx.request_repaint_after(A_MOMENT - since.elapsed());
+        return (None, false);
+    }
+    let detail = Path::new(dir).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    (Some(DropPreview { icon: DropIcon::Playlist, big: "FOLDER".to_owned(), detail, action: "Looking inside\u{2026}", playable: true, choose: false }), false)
+}
+
 /// (`inside`: what's in it, when it's one archive)
 fn drop_preview(paths: &[String], inside: Option<&Inside>) -> Option<DropPreview> {
     if paths.is_empty() {
@@ -1714,26 +1762,6 @@ fn drop_preview(paths: &[String], inside: Option<&Inside>) -> Option<DropPreview
             Inside::Nothing => DropPreview { icon: DropIcon::Unknown, big, detail, action: "Nothing to play inside", playable: false, choose: false },
             Inside::Unreadable => DropPreview { icon: DropIcon::Unknown, big, detail, action: "Can't open this archive", playable: false, choose: false },
         });
-    }
-    // A folder: its playlist file, else its songs (else whatever in it plays)
-    if let [dir] = paths {
-        if Path::new(dir).is_dir() {
-            let folder = name(dir);
-            return Some(match crate::files::folder_plan(Path::new(dir), crate::settings::SortBy::Name, false) {
-                crate::files::FolderPlan::Playlist(list) => {
-                    DropPreview { icon: DropIcon::Playlist, big: "PLAYLIST".to_owned(), detail: name(&list.to_string_lossy()), action: "Drop to play", playable: true, choose: false }
-                }
-                crate::files::FolderPlan::Files(files) => {
-                    let kinds: Vec<Option<MediaKind>> = files.iter().map(|f| media_kind(&f.to_string_lossy())).collect();
-                    let all = |k: MediaKind| kinds.iter().all(|x| *x == Some(k));
-                    let noun = if all(MediaKind::Music) { "SONGS" } else if all(MediaKind::Video) { "VIDEOS" } else if all(MediaKind::Image) { "PICTURES" } else { "FILES" };
-                    DropPreview { icon: DropIcon::Playlist, big: format!("{} {noun}", files.len()), detail: folder, action: "Drop to play as a playlist", playable: true, choose: false }
-                }
-                crate::files::FolderPlan::Nothing => {
-                    DropPreview { icon: DropIcon::Unknown, big: "FOLDER".to_owned(), detail: folder, action: "Nothing to play in it", playable: false, choose: false }
-                }
-            });
-        }
     }
     let media: Vec<&String> = paths.iter().filter(|p| is_media_file(p)).collect();
     // One thing to play: that file (or a playlist file on its own)
@@ -1888,6 +1916,7 @@ pub(crate) fn draw_drop_overlay(app: &mut FluentMediaPlayer, ctx: &egui::Context
     // nothing: peek_archive keeps what it found.)
     if paths.is_empty() {
         app.drop_cache = None;
+        app.folder_peek = None;
     }
     let preview = if inside.is_some() {
         drop_preview(&paths, inside.as_ref())
@@ -1895,8 +1924,14 @@ pub(crate) fn draw_drop_overlay(app: &mut FluentMediaPlayer, ctx: &egui::Context
         match &app.drop_cache {
             Some((p, d)) if *p == paths => d.clone(),
             _ => {
-                let d = drop_preview(&paths, None);
-                app.drop_cache = Some((paths.clone(), d.clone()));
+                let looking = app.folder_peek.as_ref().is_some_and(|(d, ..)| paths == [d.as_str()]);
+                let (d, done) = match paths.as_slice() {
+                    [dir] if looking || Path::new(dir).is_dir() => peek_folder(app, ctx, dir),
+                    _ => (drop_preview(&paths, None), true),
+                };
+                if done {
+                    app.drop_cache = Some((paths.clone(), d.clone()));
+                }
                 d
             }
         }

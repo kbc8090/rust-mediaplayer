@@ -55,9 +55,39 @@ pub(crate) fn folder_plan(dir: &Path, by: SortBy, desc: bool) -> FolderPlan {
     if let Some(list) = lists.into_iter().next() {
         return FolderPlan::Playlist(list);
     }
-    let songs = scan_dir(dir, Some(MediaKind::Music), by, desc);
-    let files = if songs.is_empty() { scan_dir(dir, None, by, desc) } else { songs };
+    let files = folder_files(dir, by, desc);
     if files.is_empty() { FolderPlan::Nothing } else { FolderPlan::Files(files) }
+}
+
+/// What opening a playlist file or a folder plays: what to call it (its playlist
+/// file, or the folder), and the entries. Nothing in it: none.
+pub(crate) type FoundList = (PathBuf, Vec<PlaylistEntry>);
+
+/// Read a playlist file, or a folder: its playlist file (else, or when nothing in
+/// that is there any more, its songs, else whatever in it plays). For another
+/// thread: a long playlist asks the disk about each of its files.
+pub(crate) fn read_list(path: &Path, by: SortBy, desc: bool) -> FoundList {
+    if !path.is_dir() {
+        return (path.to_path_buf(), read_playlist(path));
+    }
+    let files = match folder_plan(path, by, desc) {
+        FolderPlan::Playlist(list) => {
+            let entries = read_playlist(&list);
+            if !entries.is_empty() {
+                return (list, entries);
+            }
+            folder_files(path, by, desc)
+        }
+        FolderPlan::Files(files) => files,
+        FolderPlan::Nothing => Vec::new(),
+    };
+    (path.to_path_buf(), files.into_iter().map(|path| PlaylistEntry { path, title: None, secs: None }).collect())
+}
+
+/// A folder's songs, else whatever in it plays
+fn folder_files(dir: &Path, by: SortBy, desc: bool) -> Vec<PathBuf> {
+    let songs = scan_dir(dir, Some(MediaKind::Music), by, desc);
+    if songs.is_empty() { scan_dir(dir, None, by, desc) } else { songs }
 }
 
 /// Sort like Explorer: by name (natural order), date or size; ties go by name
@@ -1029,4 +1059,39 @@ fn parse_exif(t: &[u8]) -> PhotoDetails {
         }
     });
     PhotoDetails { camera, lens: text(find(&exif, 0xA434)), taken, exposure, focal, gps }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a dropped folder or an opened playlist plays
+    #[test]
+    fn what_a_folder_plays() {
+        let dir = std::env::temp_dir().join(format!("rmp-list-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        let read = |path: &Path| {
+            let (name, entries) = read_list(path, SortBy::Name, false);
+            let files: Vec<String> = entries.iter().map(|e| e.path.file_name().unwrap().to_string_lossy().into_owned()).collect();
+            (name, files.join(" "))
+        };
+        assert_eq!(read(&dir), (dir.clone(), String::new()));
+        put("10.mp4", "");
+        put("a.txt", "");
+        assert_eq!(read(&dir), (dir.clone(), "10.mp4".to_owned()));
+        put("10.mp3", "");
+        put("9.mp3", "");
+        assert_eq!(read(&dir), (dir.clone(), "9.mp3 10.mp3".to_owned()));
+        // (a playlist whose files are gone: the folder itself)
+        put("list.m3u", "gone.mp3\n");
+        assert_eq!(read(&dir), (dir.clone(), "9.mp3 10.mp3".to_owned()));
+        put("list.m3u", "#EXTM3U\n#EXTINF:12,A song\n10.mp3\ngone.mp3\n10.mp4\n");
+        let list = dir.join("list.m3u");
+        assert_eq!(read(&dir), (list.clone(), "10.mp3 10.mp4".to_owned()));
+        assert_eq!(read(&list), (list.clone(), "10.mp3 10.mp4".to_owned()));
+        let first = &read_list(&list, SortBy::Name, false).1[0];
+        assert_eq!((first.title.as_deref(), first.secs), (Some("A song"), Some(12.0)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

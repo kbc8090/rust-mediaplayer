@@ -48,5 +48,6 @@ winresource = "0.1"
 opt-level = 3
 lto = true              # optimise across crates
 codegen-units = 1       # slower build, faster program
-panic = "abort"         # smaller binary
+# (not panic = "abort", for a smaller .exe: a damaged song that trips Symphonia then
+# closes the whole player instead of being caught, see visualizer::guarded)
 strip = true            # no debug symbols in the .exe
