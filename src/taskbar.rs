@@ -248,6 +248,10 @@ unsafe extern "system" {
     fn MapViewOfFile(mapping: isize, access: u32, offset_high: u32, offset_low: u32, bytes: usize) -> *mut u64;
     fn GetTickCount64() -> u64;
     fn GetCurrentProcessId() -> u32;
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+    fn CreateEventW(attributes: *const c_void, manual_reset: i32, set: i32, name: *const u16) -> isize;
+    fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> isize;
+    fn SetEvent(event: isize) -> i32;
     fn GetCurrentThread() -> isize;
     fn SetThreadPriority(thread: isize, priority: i32) -> i32;
 }
@@ -315,6 +319,7 @@ unsafe fn find_window_of(pid: u32) -> isize {
 #[link(name = "comdlg32")]
 unsafe extern "system" {
     fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+    fn CommDlgExtendedError() -> u32;
 }
 
 #[link(name = "dwmapi")]
@@ -331,7 +336,8 @@ unsafe extern "system" {
 
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_SETCURSOR: u32 = 0x0020;
-/// Private message: switch fullscreen on (wparam 1) or off (wparam 2)
+/// Private message: switch fullscreen on (wparam 1) or off (2), or make the window fit
+/// the screen it's on again (3, see still_fullscreen)
 const WM_APP_FULLSCREEN: u32 = 0x8001;
 const WM_COMMAND: u32 = 0x0111;
 const WM_COPYDATA: u32 = 0x004A;
@@ -528,7 +534,10 @@ pub fn prepare_maximized(hwnd: isize) -> Option<WindowPlacement> {
 pub fn place_window(hwnd: isize, rect: [i32; 4], maximized: bool) {
     unsafe {
         if let Some(wp) = placement_at(hwnd, rect, maximized) {
-            SetWindowPlacement(hwnd, &wp);
+            apply_placement(hwnd, wp);
+            if !maximized {
+                move_to(hwnd, rect, 0x0004 | 0x0010); // SWP_NOZORDER | SWP_NOACTIVATE
+            }
         }
     }
 }
@@ -538,20 +547,39 @@ pub fn place_window(hwnd: isize, rect: [i32; 4], maximized: bool) {
 /// than the main one's: Windows' scaling of the screen it will be on isn't known
 /// until it's there.)
 pub fn place_hidden(hwnd: isize, rect: [i32; 4]) {
+    unsafe { move_to(hwnd, rect, 0x0004 | 0x0010) }; // SWP_NOZORDER | SWP_NOACTIVATE
+}
+
+/// Move the window to `rect`, if it isn't there already. (Twice at most: moved to a
+/// screen with another scaling, winit makes it larger or smaller by that; the second
+/// time it's on that screen, and stays the size it's given.)
+unsafe fn move_to(hwnd: isize, rect: [i32; 4], flags: u32) {
     let [l, t, r, b] = rect;
-    // (twice at most: moved to a screen with another scaling, it's resized to that)
     for _ in 0..2 {
         let mut now = RectI::default();
-        unsafe {
-            if GetWindowRect(hwnd, &mut now) == 0 {
-                return;
-            }
-            // (a pixel or two off is only its frame: left alone)
-            if [now.left, now.top, now.right, now.bottom].iter().zip(rect).all(|(a, b)| (a - b).abs() <= 2) {
-                return;
-            }
-            // SWP_NOZORDER | SWP_NOACTIVATE
-            SetWindowPos(hwnd, 0, l, t, r - l, b - t, 0x0004 | 0x0010);
+        // (a pixel or two off is only its frame: left alone)
+        if GetWindowRect(hwnd, &mut now) == 0 || alike(now, RectI { left: l, top: t, right: r, bottom: b }) {
+            return;
+        }
+        SetWindowPos(hwnd, 0, l, t, r - l, b - t, flags);
+    }
+}
+
+/// The same place, within a pixel or two
+fn alike(a: RectI, b: RectI) -> bool {
+    [a.left - b.left, a.top - b.top, a.right - b.right, a.bottom - b.bottom].iter().all(|d| d.abs() <= 2)
+}
+
+/// Set the window's placement (again if the size it restores to came out otherwise,
+/// for the same reason as in `move_to`)
+unsafe fn apply_placement(hwnd: isize, mut wp: WindowPlacement) {
+    wp.flags = 0;
+    for _ in 0..2 {
+        SetWindowPlacement(hwnd, &wp);
+        let mut now: WindowPlacement = std::mem::zeroed();
+        now.length = std::mem::size_of::<WindowPlacement>() as u32;
+        if GetWindowPlacement(hwnd, &mut now) == 0 || alike(now.normal, wp.normal) {
+            return;
         }
     }
 }
@@ -569,23 +597,51 @@ pub fn place_after_fullscreen(hwnd: isize, rect: [i32; 4], maximized: bool) {
     }
 }
 
+unsafe fn monitor_info(monitor: isize) -> Option<MonitorInfo> {
+    let mut mi: MonitorInfo = std::mem::zeroed();
+    mi.size = std::mem::size_of::<MonitorInfo>() as u32;
+    (GetMonitorInfoW(monitor, &mut mi) != 0).then_some(mi)
+}
+
+/// How far the work area (the screen without the taskbar) starts from the corner of
+/// the screen `rect` is on. The size a window restores to is counted from there. (Of
+/// that screen, not the one the window is on: with a taskbar at the top of only one
+/// of them, the window came out too high or too low by the taskbar's height.)
+unsafe fn work_corner(rect: RectI) -> Option<(i32, i32)> {
+    let mi = monitor_info(MonitorFromRect(&rect, 2 /* MONITOR_DEFAULTTONEAREST */))?;
+    Some((mi.work.left - mi.monitor.left, mi.work.top - mi.monitor.top))
+}
+
 /// The window's placement at `rect`, or maximized with `rect` as the size it
 /// restores to
 unsafe fn placement_at(hwnd: isize, rect: [i32; 4], maximized: bool) -> Option<WindowPlacement> {
     let mut wp: WindowPlacement = std::mem::zeroed();
     wp.length = std::mem::size_of::<WindowPlacement>() as u32;
-    let mut mi: MonitorInfo = std::mem::zeroed();
-    mi.size = std::mem::size_of::<MonitorInfo>() as u32;
-    if GetWindowPlacement(hwnd, &mut wp) == 0 || GetMonitorInfoW(MonitorFromWindow(hwnd, 2), &mut mi) == 0 {
+    if GetWindowPlacement(hwnd, &mut wp) == 0 {
         return None;
     }
-    // (the size it restores to is counted from the work area's corner)
-    let (dx, dy) = (mi.work.left - mi.monitor.left, mi.work.top - mi.monitor.top);
-    let [l, t, r, b] = rect;
-    wp.normal = RectI { left: l - dx, top: t - dy, right: r - dx, bottom: b - dy };
+    let [left, top, right, bottom] = rect;
+    let (dx, dy) = work_corner(RectI { left, top, right, bottom })?;
+    wp.normal = RectI { left: left - dx, top: top - dy, right: right - dx, bottom: bottom - dy };
     wp.flags = 0;
     wp.show_cmd = if maximized { 3 } else { 1 }; // SW_SHOWMAXIMIZED / SW_SHOWNORMAL
     Some(wp)
+}
+
+/// `rect`, or if no screen shows a window's title bar there (that screen was switched
+/// off or unplugged), a place in the middle of the screen the window is on now
+unsafe fn onto_a_screen(hwnd: isize, rect: [i32; 4]) -> [i32; 4] {
+    let [l, t, r, b] = rect;
+    if title_bar_shows(l, t, r) {
+        return rect;
+    }
+    let Some(mi) = monitor_info(MonitorFromWindow(hwnd, 2)) else { return rect };
+    let k = mi.work;
+    // (not larger than nine tenths of it)
+    let fit = |size: i32, room: i32| size.min(room * 9 / 10);
+    let (w, h) = (fit(r - l, k.right - k.left), fit(b - t, k.bottom - k.top));
+    let (x, y) = ((k.left + k.right - w) / 2, (k.top + k.bottom - h) / 2);
+    [x, y, x + w, y + h]
 }
 
 /// Once shown: maximize it (nothing moves: it's that size already), and put
@@ -675,11 +731,7 @@ unsafe fn enter_fullscreen_now(hwnd: isize) {
         FS_WAS_MAX.store(was_max, Ordering::Relaxed);
         let m = info.monitor;
         mark_fullscreen(hwnd, true);
-        // One pixel taller than the monitor: a borderless OpenGL window that exactly
-        // covers the screen gets switched by Windows / the GPU driver into an
-        // "exclusive fullscreen" present mode, and that switch is a visible blink.
-        // The extra row is off-screen; the taskbar still hides as usual.
-        SetWindowPos(hwnd, 0, m.left, m.top, m.right - m.left, m.bottom - m.top + 1, 0x0200); // SWP_NOOWNERZORDER
+        cover_screen(hwnd, m);
     } else {
         if was_max {
             ShowWindow(hwnd, 3); // SW_MAXIMIZE — couldn't go fullscreen, put it back
@@ -688,30 +740,37 @@ unsafe fn enter_fullscreen_now(hwnd: isize) {
     }
 }
 
+/// Cover the screen `m` with the window. One pixel taller than the monitor: a
+/// borderless OpenGL window that exactly covers the screen gets switched by Windows /
+/// the GPU driver into an "exclusive fullscreen" present mode, and that switch is a
+/// visible blink. The extra row is off-screen; the taskbar still hides as usual.
+unsafe fn cover_screen(hwnd: isize, m: RectI) {
+    SetWindowPos(hwnd, 0, m.left, m.top, m.right - m.left, m.bottom - m.top + 1, 0x0200); // SWP_NOOWNERZORDER
+}
+
 /// While the app is in fullscreen: does the window still cover its monitor?
 /// Something outside the app can move or resize it, for example Win+Down,
 /// Win+arrow snapping, Show Desktop, or Windows rearranging windows when a monitor
 /// wakes up or changes. The app then has to drop its fullscreen state, or it keeps
 /// refusing to be dragged or resized. Minimised counts as still fullscreen
 /// (restoring brings it back as it was), and so does anything that can't be checked.
+/// Covering it and far more (a 4K TV was switched off, and the window came to a
+/// smaller screen as large as it was): it's made to fit, between two frames.
 pub fn still_fullscreen(hwnd: isize) -> bool {
     unsafe {
         if IsIconic(hwnd) != 0 {
             return true;
         }
         let mut w = RectI::default();
-        let mut info = MonitorInfo {
-            size: std::mem::size_of::<MonitorInfo>() as u32,
-            monitor: RectI::default(),
-            work: RectI::default(),
-            flags: 0,
-        };
-        let monitor = MonitorFromWindow(hwnd, 2); // MONITOR_DEFAULTTONEAREST
-        if monitor == 0 || GetWindowRect(hwnd, &mut w) == 0 || GetMonitorInfoW(monitor, &mut info) == 0 {
-            return true;
-        }
+        let info = monitor_info(MonitorFromWindow(hwnd, 2 /* MONITOR_DEFAULTTONEAREST */));
+        let (Some(info), true) = (info, GetWindowRect(hwnd, &mut w) != 0) else { return true };
         let m = info.monitor;
-        w.left <= m.left && w.top <= m.top && w.right >= m.right && w.bottom >= m.bottom
+        let covers = w.left <= m.left && w.top <= m.top && w.right >= m.right && w.bottom >= m.bottom;
+        // (the extra row, see cover_screen, is alike enough)
+        if covers && !alike(w, m) {
+            PostMessageW(hwnd, WM_APP_FULLSCREEN, 3, 0);
+        }
+        covers
     }
 }
 
@@ -743,15 +802,19 @@ unsafe fn exit_fullscreen_now(hwnd: isize) {
         // Back to maximized straight from full screen, keeping the size it
         // restores to. (Putting it at that size first, then maximizing it,
         // showed it small for a frame, the desktop around it.)
-        if let Some(mut wp) = placement {
-            wp.flags = 0;
-            wp.show_cmd = 3; // SW_SHOWMAXIMIZED
-            SetWindowPlacement(hwnd, &wp);
+        // (if its screen is still there: see onto_a_screen)
+        let placement = placement.and_then(|wp| {
+            let n = wp.normal;
+            let (dx, dy) = work_corner(n)?;
+            placement_at(hwnd, onto_a_screen(hwnd, [n.left + dx, n.top + dy, n.right + dx, n.bottom + dy]), true)
+        });
+        if let Some(wp) = placement {
+            apply_placement(hwnd, wp);
         } else {
             ShowWindow(hwnd, 3); // SW_MAXIMIZE
         }
-    } else if let Some([l, t, r, b]) = saved {
-        SetWindowPos(hwnd, 0, l, t, r - l, b - t, 0x0200);
+    } else if let Some(rect) = saved {
+        move_to(hwnd, onto_a_screen(hwnd, rect), 0x0200); // SWP_NOOWNERZORDER
     }
 }
 
@@ -791,60 +854,134 @@ pub fn take_forwarded() -> Vec<String> {
 
 /// Called at startup, before any window exists. If the player is already running,
 /// hand it `files` (it opens them in place of what's playing), bring it to the front and
-/// return true: this process should then just exit.
+/// return None: this process should then just exit. Otherwise the files this one has
+/// to open itself.
 /// With `forward` false (multiple windows allowed) it only hands over when it's
 /// part of a burst of launches (several files opened together from Explorer);
 /// otherwise it still marks this player as running for later launches.
-pub fn forward_to_running_instance(files: &[String], forward: bool) -> bool {
+pub fn forward_to_running_instance(mut files: Vec<String>, forward: bool) -> Option<Vec<String>> {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_TIMEOUT: u32 = 0x102;
+    /// The longest wait for a player that's starting (from an old hard disk, just
+    /// after Windows itself started)
+    const STARTING: Duration = Duration::from_secs(20);
     unsafe {
-        // The mutex lives as long as this process; a second process finds it taken
-        let mutex = CreateMutexW(std::ptr::null(), 0, wide("Local\\RustMediaPlayer.SingleWindow").as_ptr());
+        // The mutex lives as long as this process; a second process finds it taken.
+        // It's owned by the player that made it, so it's free once that one is gone.
+        let mutex = CreateMutexW(std::ptr::null(), 1, wide("Local\\RustMediaPlayer.SingleWindow").as_ptr());
         let running = mutex != 0 && GetLastError() == 183 /* ERROR_ALREADY_EXISTS */;
         // Multiple windows allowed: still one window for files opened together
         // from Explorer (a burst of launches), handed to the player that started it
         let burst = if forward { None } else { burst_receiver() };
         if !running || (!forward && burst.is_none()) || files.is_empty() && burst.is_some() {
-            return false;
+            return Some(files);
         }
-        // The other player may still be starting up: give its window a moment
-        let mut hwnd = 0;
-        for _ in 0..30 {
-            hwnd = match burst {
+        let _on_its_way = OnItsWay::new();
+        // The other player may still be starting up: wait for its window, for as long
+        // as it's there. (It was three seconds: too short for a first start from a
+        // hard disk, and each file opened with it then started a player of its own.)
+        let other = burst.map(|pid| OpenProcess(SYNCHRONIZE, 0, pid)).unwrap_or(mutex);
+        let since = Instant::now();
+        let hwnd = loop {
+            let hwnd = match burst {
                 Some(pid) => find_window_of(pid),
                 None => find_player_window(),
             };
             if hwnd != 0 {
-                break;
+                break hwnd;
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        if hwnd == 0 {
-            return false; // couldn't find it: just run as a second player
-        }
+            // (gone, or taking too long: just run as a player. The first of several
+            // waiting owns the mutex now, and the others wait for that one.)
+            if since.elapsed() > STARTING || WaitForSingleObject(other, 100) != WAIT_TIMEOUT {
+                return Some(files);
+            }
+        };
         // (each file in turn; none: just "come to the front")
+        let me = GetCurrentProcessId();
+        let offer = CreateEventW(std::ptr::null(), 0, 0, offer_name(me as usize).as_ptr());
         let none = [String::new()];
-        for file in if files.is_empty() { &none[..] } else { files } {
+        for (i, file) in if files.is_empty() { &none[..] } else { &files }.iter().enumerate() {
             let payload: Vec<u16> = file.encode_utf16().collect();
             let cds = CopyDataStruct {
                 data: COPYDATA_MAGIC,
                 len: (payload.len() * 2) as u32,
                 ptr: payload.as_ptr() as *const c_void,
             };
+            SetEvent(offer);
             let mut result = 0usize;
-            let sent = SendMessageTimeoutW(hwnd, WM_COPYDATA, 0, &cds as *const _ as isize, 0x2 /* SMTO_ABORTIFHUNG */, 3000, &mut result);
+            let sent = SendMessageTimeoutW(
+                hwnd,
+                WM_COPYDATA,
+                if offer != 0 { me as usize } else { 0 },
+                &cds as *const _ as isize,
+                0x2, /* SMTO_ABORTIFHUNG */
+                3000,
+                &mut result,
+            );
             // Not taken (the other player busy or hung for 3 s, or gone): this
-            // launch plays it itself rather than exiting with nothing opened.
-            // (Its window answers 1 for a file it has taken.)
-            if sent == 0 || result != 1 {
-                return false;
+            // launch plays it itself, and the rest, rather than exiting with nothing
+            // opened. (Its window answers 1 for a file it has taken.) Taken back
+            // first: the other one may only get to it later, and it would play in
+            // both. (Can't be: it has just been taken after all.)
+            if (sent == 0 || result != 1) && (offer == 0 || WaitForSingleObject(offer, 0) == 0) {
+                return Some(files.split_off(i.min(files.len())));
             }
         }
         if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, 9); // SW_RESTORE
         }
         SetForegroundWindow(hwnd);
-        true
+        None
     }
+}
+
+/// There (for all to see, until it's dropped or its process ends) while a launch is on
+/// its way to a running player with its files
+struct OnItsWay(isize);
+
+const ON_ITS_WAY: &str = "Local\\RustMediaPlayer.OnItsWay";
+
+impl OnItsWay {
+    fn new() -> Self {
+        Self(unsafe { CreateEventW(std::ptr::null(), 1, 0, wide(ON_ITS_WAY).as_ptr()) })
+    }
+}
+
+impl Drop for OnItsWay {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// Are other launches on their way with files for a running player?
+pub fn more_arriving() -> bool {
+    unsafe {
+        let there = OpenEventW(0x0010_0000 /* SYNCHRONIZE */, 0, wide(ON_ITS_WAY).as_ptr());
+        there != 0 && CloseHandle(there) != 0
+    }
+}
+
+/// The name of the event launch `pid` sets as it offers a file: whoever finds it set
+/// (and so unsets it) has the file, the running player or that launch itself
+fn offer_name(pid: usize) -> Vec<u16> {
+    wide(&format!("Local\\RustMediaPlayer.Offer.{pid}"))
+}
+
+/// Take the file launch `pid` offers (0: one that doesn't say, an older version).
+/// False: it got tired of waiting, and plays it itself.
+unsafe fn take_offer(pid: usize) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    let offer = OpenEventW(0x0010_0000 /* SYNCHRONIZE */, 0, offer_name(pid).as_ptr());
+    if offer == 0 {
+        return false;
+    }
+    let ours = WaitForSingleObject(offer, 0) == 0;
+    CloseHandle(offer);
+    ours
 }
 
 // ── Monitors ──────────────────────────────────────────────────────────────────
@@ -854,6 +991,15 @@ pub fn forward_to_running_instance(files: &[String], forward: bool) -> bool {
 pub fn on_a_monitor(x: i32, y: i32) -> bool {
     // MONITOR_DEFAULTTONULL: none when the point is on no monitor
     unsafe { MonitorFromPoint(Point { x, y }, 0) != 0 }
+}
+
+/// Is the title bar of a window from `left` to `right`, its top at `top`, on a
+/// monitor (unplugged or moved: no)? Its middle, a little below its top, must be on
+/// one, and so must a point 100 px in from either end: enough of it to grab and drag
+/// back.
+pub fn title_bar_shows(left: i32, top: i32, right: i32) -> bool {
+    let y = top + 15;
+    on_a_monitor((left + right) / 2, y) && (on_a_monitor(left + 100, y) || on_a_monitor(right - 100, y))
 }
 
 // ── Monitor refresh rate ──────────────────────────────────────────────────────
@@ -884,7 +1030,7 @@ pub fn screen_of(hwnd: isize) -> Option<Screen> {
         let own_pace = all.iter().filter(|m| **m != here).filter_map(|m| monitor_mode(*m)).any(|(_, other, _)| {
             other.abs_diff(hz) > 1 && (other > hz || !primary)
         });
-        Some(Screen { device, hz: exact_hz(hz), own_pace })
+        Some(Screen { device, hz: exact_hz(hz, &config_rates(&device)), own_pace })
     }
 }
 
@@ -911,13 +1057,98 @@ unsafe fn monitor_mode(monitor: isize) -> Option<([u16; 32], u32, bool)> {
 }
 
 /// The rate Windows' whole number stands for: 59 is a TV's 59.94 (60 / 1.001),
-/// 23 its 23.976. (Measured with libmpv: told 59 on a 59.94 Hz screen, half of
-/// the refreshes of a 30 fps video were blends, and a frame hung every 3 s.)
-fn exact_hz(hz: u32) -> f64 {
+/// 23 its 23.976, 164 a 165 Hz monitor's 164.96. (Measured with libmpv: told 59 on a
+/// 59.94 Hz screen, half of the refreshes of a 30 fps video were blends, and a frame
+/// hung every 3 s.) Taken from what the display settings say (`said`, see
+/// config_rates) if that's about the same number; otherwise the usual ones are known.
+fn exact_hz(hz: u32, said: &[f64]) -> f64 {
+    if let Some(exact) = said.iter().find(|s| (**s - hz as f64).abs() <= 1.0) {
+        return *exact;
+    }
     match hz + 1 {
         n @ (24 | 30 | 48 | 60 | 72 | 120 | 144 | 240) => n as f64 / 1.001,
         _ => hz as f64,
     }
+}
+
+/// DISPLAYCONFIG_PATH_INFO: which monitor shows what
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DisplayPath {
+    source_adapter: [u32; 2],
+    source: u32,
+    source_mode: u32,
+    source_status: u32,
+    target_adapter: [u32; 2],
+    target: u32,
+    target_mode: u32,
+    technology: u32,
+    rotation: u32,
+    scaling: u32,
+    rate: [u32; 2],
+    scan_order: u32,
+    available: i32,
+    target_status: u32,
+    flags: u32,
+}
+
+/// DISPLAYCONFIG_MODE_INFO, for a monitor (`kind` 2)
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DisplayMode {
+    kind: u32,
+    id: u32,
+    adapter: [u32; 2],
+    pixel_rate: u64,
+    lines: [u32; 2],
+    refreshes: [u32; 2],
+    rest: [u32; 6],
+}
+
+/// DISPLAYCONFIG_SOURCE_DEVICE_NAME
+#[repr(C)]
+struct SourceName {
+    kind: u32,
+    size: u32,
+    adapter: [u32; 2],
+    id: u32,
+    name: [u16; 32],
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetDisplayConfigBufferSizes(flags: u32, paths: *mut u32, modes: *mut u32) -> i32;
+    fn QueryDisplayConfig(flags: u32, paths: *mut u32, path: *mut DisplayPath, modes: *mut u32, mode: *mut DisplayMode, topology: *mut u32) -> i32;
+    fn DisplayConfigGetDeviceInfo(packet: *mut SourceName) -> i32;
+}
+
+/// The refresh rate of monitor `device` as Windows' display settings have it, a
+/// fraction (59.94, 143.98): what the monitor is sent, then what was chosen. (Empty if
+/// Windows doesn't say.)
+unsafe fn config_rates(device: &[u16; 32]) -> Vec<f64> {
+    const ACTIVE: u32 = 2; // QDC_ONLY_ACTIVE_PATHS
+    let (mut n, mut m) = (0, 0);
+    if GetDisplayConfigBufferSizes(ACTIVE, &mut n, &mut m) != 0 {
+        return Vec::new();
+    }
+    let (mut paths, mut modes) = (vec![DisplayPath::default(); n as usize], vec![DisplayMode::default(); m as usize]);
+    if QueryDisplayConfig(ACTIVE, &mut n, paths.as_mut_ptr(), &mut m, modes.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+        return Vec::new();
+    }
+    let here = paths.iter().take(n as usize).find(|p| {
+        let mut name = SourceName {
+            kind: 1, // DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME
+            size: std::mem::size_of::<SourceName>() as u32,
+            adapter: p.source_adapter,
+            id: p.source,
+            name: [0; 32],
+        };
+        let until_0 = |s: &[u16; 32]| s.iter().position(|c| *c == 0).unwrap_or(32);
+        DisplayConfigGetDeviceInfo(&mut name) == 0 && name.name[..until_0(&name.name)] == device[..until_0(device)]
+    });
+    let Some(path) = here else { return Vec::new() };
+    let sent = modes.get(path.target_mode as usize).filter(|m| m.kind == 2).map(|m| m.refreshes);
+    [sent, Some(path.rate)].into_iter().flatten().filter(|r| r[1] != 0).map(|r| r[0] as f64 / r[1] as f64).collect()
 }
 
 // ── Snap to screen edges ──────────────────────────────────────────────────────
@@ -1090,6 +1321,26 @@ static DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
 static PICKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static DIALOG_OWNER: AtomicIsize = AtomicIsize::new(0);
 
+/// Show one of Windows' dialogs (`show`), and then put back what it changes for the
+/// whole player: the current folder (it's the last one looked through, which couldn't be
+/// renamed, nor its USB stick taken out, until the player closed). And a program
+/// started from the dialog (right-click a file, Open with) is let go: it would close
+/// along with the player, unsaved work and all (see end_children_with_player).
+fn around_dialog<T>(show: impl FnOnce() -> T) -> T {
+    struct After(Option<std::path::PathBuf>);
+    impl Drop for After {
+        fn drop(&mut self) {
+            keep_children(true);
+            if let Some(folder) = &self.0 {
+                let _ = std::env::set_current_dir(folder);
+            }
+        }
+    }
+    let _after = After(std::env::current_dir().ok());
+    keep_children(false);
+    show()
+}
+
 /// The files picked in the open dialog (one or several), once it has closed
 pub fn take_picked_files() -> Vec<String> {
     PICKED.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default()
@@ -1104,7 +1355,7 @@ pub fn open_file_dialog(owner: isize, initial_dir: Option<String>) {
     }
     DIALOG_OWNER.store(owner, Ordering::Relaxed);
     std::thread::spawn(move || {
-        let picked = unsafe { run_open_dialog(owner, initial_dir) };
+        let picked = around_dialog(|| unsafe { run_open_dialog(owner, initial_dir) });
         // (the dialog's thread set up COM for itself, see run_*_dialog: undone as it ends)
         unsafe { CoUninitialize() };
         if !picked.is_empty() {
@@ -1133,8 +1384,9 @@ unsafe fn run_open_dialog(owner: isize, initial_dir: Option<String>) -> Vec<Stri
     )
         .encode_utf16()
         .collect();
-    // (room for a few hundred picked files' names)
-    let mut file = vec![0u16; 65_536];
+    // (room for the names of some 50,000 picked files: with too little, Windows gives
+    // none at all. 4 MB, of which only what's written is really used.)
+    let mut file = vec![0u16; 1 << 21];
     let dir = initial_dir.map(|d| wide(&d));
     let title = wide("Open");
     let mut ofn: OpenFileNameW = std::mem::zeroed();
@@ -1150,7 +1402,11 @@ unsafe fn run_open_dialog(owner: isize, initial_dir: Option<String>) -> Vec<Stri
     // OFN_ENABLESIZING | OFN_ALLOWMULTISELECT
     ofn.flags = 0x0008_0000 | 0x0000_1000 | 0x0000_0800 | 0x0000_0004 | 0x0080_0000 | 0x0000_0200;
     if GetOpenFileNameW(&mut ofn) == 0 {
-        return Vec::new(); // cancelled
+        if CommDlgExtendedError() == 0x3003 /* FNERR_BUFFERTOOSMALL */ {
+            let text = wide("That's too many files to pick at once. Dragging them onto the player works with any number.");
+            crate::MessageBoxW(owner, text.as_ptr(), wide("Rust Media Player").as_ptr(), 0x40 /* MB_ICONINFORMATION */);
+        }
+        return Vec::new(); // (else: cancelled)
     }
     // One file: its full path. Several: the folder, then each file's name, each
     // ending in a 0 (and a second 0 after the last)
@@ -1225,7 +1481,7 @@ pub fn folder_dialog(owner: isize) {
     }
     DIALOG_OWNER.store(owner, Ordering::Relaxed);
     std::thread::spawn(move || {
-        let picked = unsafe { run_folder_dialog(owner) };
+        let picked = around_dialog(|| unsafe { run_folder_dialog(owner) });
         // (the dialog's thread set up COM for itself, see run_*_dialog: undone as it ends)
         unsafe { CoUninitialize() };
         if let Some(p) = picked {
@@ -1340,6 +1596,26 @@ unsafe extern "system" {
 pub struct ProcessGroup(isize);
 
 const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0800;
+const JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK: u32 = 0x1000;
+
+/// The job the player is in (see end_children_with_player), 0 if none
+static PLAYER_JOB: AtomicIsize = AtomicIsize::new(0);
+
+/// What's started from now on ends with the player, or (while one of Windows' dialogs
+/// is open, see around_dialog) doesn't
+fn keep_children(keep: bool) {
+    let job = PLAYER_JOB.load(Ordering::Relaxed);
+    if job != 0 {
+        unsafe { limit_player_job(job, keep) };
+    }
+}
+
+unsafe fn limit_player_job(job: isize, keep: bool) -> bool {
+    let mut limits: JobLimits = std::mem::zeroed();
+    limits.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK | if keep { 0 } else { JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK };
+    let size = std::mem::size_of::<JobLimits>() as u32;
+    SetInformationJobObject(job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, &limits as *const JobLimits as *const c_void, size) != 0
+}
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -1357,18 +1633,11 @@ pub fn end_children_with_player() {
         if job == 0 {
             return;
         }
-        let mut limits: JobLimits = std::mem::zeroed();
-        limits.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
-        let set = SetInformationJobObject(
-            job,
-            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-            &limits as *const JobLimits as *const c_void,
-            std::mem::size_of::<JobLimits>() as u32,
-        );
-        if set == 0 || AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
+        if limit_player_job(job, true) && AssignProcessToJobObject(job, GetCurrentProcess()) != 0 {
+            PLAYER_JOB.store(job, Ordering::Relaxed); // (never closed: that would end the player)
+        } else {
             CloseHandle(job);
         }
-        // (otherwise the handle is kept: closing it would end the player)
     }
 }
 
@@ -1645,6 +1914,9 @@ unsafe extern "system" fn subclass_proc(
     if msg == WM_COPYDATA && lparam != 0 {
         let cds = &*(lparam as *const CopyDataStruct);
         if cds.data == COPYDATA_MAGIC {
+            if !take_offer(wparam) {
+                return 0;
+            }
             let n = cds.len as usize / 2;
             let path = if n > 0 && !cds.ptr.is_null() {
                 String::from_utf16_lossy(std::slice::from_raw_parts(cds.ptr as *const u16, n))
@@ -1699,10 +1971,14 @@ unsafe extern "system" fn subclass_proc(
         // The whole client area is painted by OpenGL; erasing it first only flashes.
         return 1;
     } else if msg == WM_APP_FULLSCREEN {
-        if wparam == 1 {
-            enter_fullscreen_now(hwnd);
-        } else {
-            exit_fullscreen_now(hwnd);
+        match wparam {
+            1 => enter_fullscreen_now(hwnd),
+            3 => {
+                if let Some(mi) = monitor_info(MonitorFromWindow(hwnd, 2)) {
+                    cover_screen(hwnd, mi.monitor);
+                }
+            }
+            _ => exit_fullscreen_now(hwnd),
         }
         return 0;
     } else if msg == WM_COMMAND {
@@ -1918,19 +2194,26 @@ impl Com {
 pub fn sort_like_explorer(files: &mut [std::path::PathBuf]) {
     let wanted: Vec<String> = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
     let Some(order) = explorer_selection_with(wanted) else { return };
-    let order: Vec<String> = order.iter().map(|o| o.to_lowercase()).collect();
-    files.sort_by_key(|f| {
-        let f = f.to_string_lossy().to_lowercase();
-        order.iter().position(|o| *o == f).unwrap_or(usize::MAX)
-    });
+    put_in_order(files, &order);
+}
+
+/// `files` in the order of `order` (upper or lower case, all the same); any not in it
+/// after the rest, as they were
+fn put_in_order(files: &mut [std::path::PathBuf], order: &[String]) {
+    // (looked up by name: comparing each with the whole list, 5000 files took 4 s)
+    let places: std::collections::HashMap<String, usize> = order.iter().enumerate().rev().map(|(i, o)| (o.to_lowercase(), i)).collect();
+    files.sort_by_cached_key(|f| places.get(&f.to_string_lossy().to_lowercase()).copied().unwrap_or(usize::MAX));
 }
 
 /// Everything selected, in the order it shows them, in the open Explorer window
 /// whose selection includes all of `files` (None if there's no such window).
 /// Asked on another thread, with a time limit: a busy Explorer mustn't hold up
-/// the player.
+/// the player. (A shorter one for a single file: every file opened from Explorer
+/// waits for this, to find out if it's one of several. Without an answer it's opened
+/// by itself, and the others join it as they arrive.)
 pub fn explorer_selection_with(files: Vec<String>) -> Option<Vec<String>> {
     let wanted: Vec<String> = files.iter().map(|f| f.to_lowercase()).collect();
+    let limit = Duration::from_millis(if wanted.len() > 1 { 700 } else { 300 });
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let order = unsafe {
@@ -1941,7 +2224,17 @@ pub fn explorer_selection_with(files: Vec<String>) -> Option<Vec<String>> {
         };
         let _ = tx.send(order);
     });
-    rx.recv_timeout(Duration::from_millis(700)).ok().flatten()
+    rx.recv_timeout(limit).ok().flatten()
+}
+
+/// Can a window with `selected` files selected be the one `wanted` were opened or
+/// dropped from? Then its files' names are read, which takes a while for thousands.
+/// Not with fewer selected than that, nor for a file that's the only one. And with a
+/// lot of them, only if the `first` is in the folder the wanted ones are in.
+fn may_hold(selected: usize, wanted: &[String], first: impl FnOnce() -> Option<String>) -> bool {
+    let folder = |p: &str| p.rsplit_once('\\').map(|(folder, _)| folder.to_lowercase());
+    selected >= wanted.len().max(2)
+        && (selected <= 100 || first().is_some_and(|f| wanted.first().is_some_and(|w| folder(w) == folder(&f))))
 }
 
 /// The selection, in view order, of the first Explorer window whose selection
@@ -1965,11 +2258,15 @@ unsafe fn explorer_selection(wanted: &[String]) -> Option<Vec<String>> {
             continue;
         }
         let Some(window) = Com::new(out) else { continue };
-        if let Some(selection) = window_items(&window, SVGIO_SELECTION, SIGDN_FILESYSPATH) {
-            let lower: Vec<String> = selection.iter().map(|s| s.to_lowercase()).collect();
-            if wanted.iter().all(|w| lower.contains(w)) {
-                return Some(selection);
-            }
+        let Some(view) = folder_view(&window) else { continue };
+        let Some(items) = view_items(&view, SVGIO_SELECTION) else { continue };
+        if !may_hold(items.count as usize, wanted, || items.path(0, SIGDN_FILESYSPATH)) {
+            continue;
+        }
+        let selection = items.paths(SIGDN_FILESYSPATH);
+        let lower: std::collections::HashSet<String> = selection.iter().map(|s| s.to_lowercase()).collect();
+        if wanted.iter().all(|w| lower.contains(w)) {
+            return Some(selection);
         }
     }
     None
@@ -2037,6 +2334,11 @@ unsafe fn explorer_zip(inside: &str, tail: &str) -> Result<(String, Vec<String>)
 /// order it shows them, as `name_kind` (a file-system path, or Explorer's
 /// own full path)
 unsafe fn window_items(window: &Com, which: u32, name_kind: u32) -> Option<Vec<String>> {
+    Some(view_items(&folder_view(window)?, which)?.paths(name_kind))
+}
+
+/// An Explorer window's list of files
+unsafe fn folder_view(window: &Com) -> Option<Com> {
     let services = window.query(&IID_ISERVICE_PROVIDER)?;
     let query_service: unsafe extern "system" fn(*mut c_void, *const Guid, *const Guid, *mut *mut c_void) -> i32 =
         std::mem::transmute(method(services.0, 3));
@@ -2050,39 +2352,55 @@ unsafe fn window_items(window: &Com, which: u32, name_kind: u32) -> Option<Vec<S
     if active_view(browser.0, &mut out) < 0 {
         return None;
     }
-    let view = Com::new(out)?;
-    let folder_view = view.query(&IID_IFOLDER_VIEW)?;
-    let items: unsafe extern "system" fn(*mut c_void, u32, *const Guid, *mut *mut c_void) -> i32 = std::mem::transmute(method(folder_view.0, 8));
+    Com::new(out)?.query(&IID_IFOLDER_VIEW)
+}
+
+/// Items of an Explorer window (their names not read yet), and how many there are
+struct Items {
+    array: Com,
+    count: u32,
+}
+
+/// The view's items (`which`: the selected ones, or all), in the order it shows them
+unsafe fn view_items(view: &Com, which: u32) -> Option<Items> {
+    let items: unsafe extern "system" fn(*mut c_void, u32, *const Guid, *mut *mut c_void) -> i32 = std::mem::transmute(method(view.0, 8));
     let mut out = std::ptr::null_mut();
-    if items(folder_view.0, which | SVGIO_FLAG_VIEWORDER, &IID_ISHELL_ITEM_ARRAY, &mut out) < 0 {
+    if items(view.0, which | SVGIO_FLAG_VIEWORDER, &IID_ISHELL_ITEM_ARRAY, &mut out) < 0 {
         return None; // (nothing selected)
     }
     let array = Com::new(out)?;
     let get_count: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 = std::mem::transmute(method(array.0, 7));
-    let get_item: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 = std::mem::transmute(method(array.0, 8));
     let mut count = 0;
-    if get_count(array.0, &mut count) < 0 {
-        return None;
-    }
-    let mut paths = Vec::new();
-    for i in 0..count.min(5000) {
+    (get_count(array.0, &mut count) >= 0).then_some(Items { array, count })
+}
+
+impl Items {
+    /// Item `i`'s path, as `name_kind`
+    unsafe fn path(&self, i: u32, name_kind: u32) -> Option<String> {
+        let get_item: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 = std::mem::transmute(method(self.array.0, 8));
         let mut out = std::ptr::null_mut();
-        if get_item(array.0, i, &mut out) < 0 {
-            continue;
+        if get_item(self.array.0, i, &mut out) < 0 {
+            return None;
         }
-        let Some(item) = Com::new(out) else { continue };
+        let item = Com::new(out)?;
         let display_name: unsafe extern "system" fn(*mut c_void, u32, *mut *mut u16) -> i32 = std::mem::transmute(method(item.0, VT_GET_DISPLAY_NAME));
         let mut name: *mut u16 = std::ptr::null_mut();
-        if display_name(item.0, name_kind, &mut name) >= 0 && !name.is_null() {
-            let mut n = 0;
-            while n < 32768 && *name.add(n) != 0 {
-                n += 1;
-            }
-            paths.push(String::from_utf16_lossy(std::slice::from_raw_parts(name, n)));
-            CoTaskMemFree(name as *mut c_void);
+        if display_name(item.0, name_kind, &mut name) < 0 || name.is_null() {
+            return None;
         }
+        let mut n = 0;
+        while n < 32768 && *name.add(n) != 0 {
+            n += 1;
+        }
+        let path = String::from_utf16_lossy(std::slice::from_raw_parts(name, n));
+        CoTaskMemFree(name as *mut c_void);
+        Some(path)
     }
-    Some(paths)
+
+    /// All their paths (5000 at most)
+    unsafe fn paths(&self, name_kind: u32) -> Vec<String> {
+        (0..self.count.min(5000)).filter_map(|i| self.path(i, name_kind)).collect()
+    }
 }
 
 // ── Desktop wallpaper ─────────────────────────────────────────────────────────
@@ -2382,7 +2700,7 @@ pub fn register_file_types(video: &[&str], music: &[&str], pictures: &[&str]) {
     let Ok(exe) = std::env::current_exe() else { return };
     let exe = exe.to_string_lossy().into_owned();
     // (what was registered last: this .exe, and this version of the list)
-    let stamp = format!("{exe}|1|{}|{}|{}", video.len(), music.len(), pictures.len());
+    let stamp = format!("{exe}|2|{}|{}|{}", video.len(), music.len(), pictures.len());
     let set = |key: &str, name: Option<&str>, value: &str| unsafe {
         let v = wide(value);
         let n = name.map(wide);
@@ -2425,6 +2743,9 @@ pub fn register_file_types(video: &[&str], music: &[&str], pictures: &[&str]) {
             let key = format!("Software\\Classes\\{progid}");
             set(&key, None, &format!("{} {word}", ext.to_uppercase()));
             set(&format!("{key}\\DefaultIcon"), None, &format!("{exe},-{icon}"));
+            // (up to 100 files selected in Explorer can be opened at once, as media
+            // players may ask for: without it "Open" is gone from 16 on)
+            set(&format!("{key}\\shell\\open"), Some("MultiSelectModel"), "Player");
             set(&format!("{key}\\shell\\open\\command"), None, &format!("\"{exe}\" \"%1\""));
             // (listed under Open with, and in Default apps)
             unsafe {
@@ -2803,5 +3124,326 @@ mod tests {
         assert_eq!(asked_for(), [(1, 2), (1, 6)]);
         stop_raw_mouse();
         assert_eq!(asked_for(), [(1, 6)]);
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn PeekMessageW(msg: *mut [u64; 6], hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
+        fn DispatchMessageW(msg: *const [u64; 6]) -> isize;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn IsProcessInJob(process: isize, job: isize, result: *mut i32) -> i32;
+    }
+
+    /// Handle the messages waiting for this thread's windows, for `ms`
+    fn pump(ms: u64) {
+        let until = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < until {
+            let mut msg = [0u64; 6];
+            while unsafe { PeekMessageW(&mut msg, 0, 0, 0, 1) } != 0 {
+                unsafe { DispatchMessageW(&msg) };
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// As winit does when its window comes to a screen with another scaling: at x 600
+    /// and beyond there's one at 150 %, and the window is made half as big again
+    unsafe extern "system" fn scales_beyond_600(hwnd: isize, msg: u32, w: usize, l: isize, _: usize, _: usize) -> isize {
+        thread_local! { static SCALED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+        if msg == WM_WINDOWPOSCHANGED {
+            let [x, y, r, b] = place(hwnd);
+            if (x >= 600) != SCALED.get() {
+                SCALED.set(x >= 600);
+                let by = |v: i32| if x >= 600 { v * 3 / 2 } else { v * 2 / 3 };
+                unsafe { SetWindowPos(hwnd, 0, x, y, by(r - x), by(b - y), 0x0004 | 0x0010) };
+            }
+        }
+        unsafe { DefSubclassProc(hwnd, msg, w, l) }
+    }
+
+    /// A photo opened where photos were last left, on a screen with another scaling:
+    /// the window is the size it was there, also when full screen is left for it
+    #[test]
+    fn same_size_on_a_screen_with_another_scaling() {
+        let there = [700, 100, 1100, 400];
+        for full in [false, true] {
+            let hwnd = window();
+            unsafe {
+                ShowWindow(hwnd, 1);
+                SetWindowSubclass(hwnd, Some(scales_beyond_600), 1, 0);
+                if full {
+                    enter_fullscreen_now(hwnd);
+                    place_after_fullscreen(hwnd, there, false);
+                    exit_fullscreen_now(hwnd);
+                } else {
+                    place_window(hwnd, there, false);
+                }
+                assert_eq!(place(hwnd), there, "from full screen: {full}");
+                // (and back, where it's normal again)
+                place_window(hwnd, [50, 60, 350, 260], false);
+                assert_eq!(place(hwnd), [50, 60, 350, 260]);
+                DestroyWindow(hwnd);
+            }
+        }
+    }
+
+    /// The screen the window was on is gone when full screen is left: it goes on one
+    /// that's there
+    #[test]
+    fn leaving_full_screen_stays_on_a_screen() {
+        for maximized in [false, true] {
+            let hwnd = window();
+            unsafe {
+                ShowWindow(hwnd, 1);
+                enter_fullscreen_now(hwnd);
+                place_after_fullscreen(hwnd, [5000, 200, 9000, 2600], maximized);
+                exit_fullscreen_now(hwnd);
+                assert_eq!(IsZoomed(hwnd) != 0, maximized);
+                if maximized {
+                    ShowWindow(hwnd, 9); // SW_RESTORE
+                }
+                let [l, t, r, b] = place(hwnd);
+                assert!(on_a_monitor(l, t) && on_a_monitor(r - 1, b - 1), "{:?}", (l, t, r, b));
+                DestroyWindow(hwnd);
+            }
+        }
+    }
+
+    /// The size a maximized window restores to is counted from the work area of the
+    /// screen it's on, not the one the window comes from: they differ if only one has a
+    /// taskbar at its left or top. (Needs two screens to tell. Xvfb: two with
+    /// "xrandr --setmonitor", and a strip left free on one with _NET_WORKAREA. Wine 9
+    /// itself doesn't count from there when restoring.)
+    #[test]
+    fn counted_from_the_right_screens_corner() {
+        let hwnd = window();
+        unsafe {
+            ShowWindow(hwnd, 1);
+            let mut all: Vec<isize> = Vec::new();
+            unsafe extern "system" fn collect(monitor: isize, _: isize, _: *mut RectI, list: isize) -> i32 {
+                unsafe { (*(list as *mut Vec<isize>)).push(monitor) };
+                1
+            }
+            EnumDisplayMonitors(0, std::ptr::null(), collect, &mut all as *mut Vec<isize> as isize);
+            for monitor in all {
+                let m = monitor_info(monitor).unwrap();
+                let (dx, dy) = (m.work.left - m.monitor.left, m.work.top - m.monitor.top);
+                println!("screen {:?}, without the taskbar {:?} further", (m.monitor.left, m.monitor.top), (dx, dy));
+                let l = m.monitor.left + 100;
+                let n = placement_at(hwnd, [l, 120, l + 500, 420], true).unwrap().normal;
+                assert_eq!([n.left, n.top, n.right, n.bottom], [l - dx, 120 - dy, l + 500 - dx, 420 - dy]);
+                place_window(hwnd, [l, 120, l + 500, 420], false);
+                assert_eq!(place(hwnd), [l, 120, l + 500, 420]);
+                place_window(hwnd, [50, 60, 350, 260], false);
+            }
+            DestroyWindow(hwnd);
+        }
+    }
+
+    /// In full screen and suddenly far bigger than the screen (a 4K TV went, and the
+    /// window came to a smaller screen as it was): still full screen, and made to fit
+    #[test]
+    fn full_screen_fits_the_screen_its_on() {
+        let hwnd = window();
+        unsafe {
+            SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, 0);
+            ShowWindow(hwnd, 1);
+            enter_fullscreen_now(hwnd);
+            let full = place(hwnd);
+            assert!(still_fullscreen(hwnd));
+            pump(50);
+            // (its own extra row is all right; Linux's window manager may take it off)
+            let fits = |r: [i32; 4]| r[..3] == full[..3] && (full[3] - r[3]) as u32 <= 1;
+            assert!(fits(place(hwnd)), "{:?}", place(hwnd));
+            SetWindowPos(hwnd, 0, full[0], full[1], full[2] * 2, full[3] * 2, 0x0200);
+            assert_eq!(place(hwnd)[2], full[2] * 2);
+            assert!(still_fullscreen(hwnd));
+            pump(50);
+            assert!(fits(place(hwnd)), "{:?}", place(hwnd));
+            // (made smaller by something else: no longer full screen)
+            SetWindowPos(hwnd, 0, 0, 0, 500, 400, 0x0200);
+            assert!(!still_fullscreen(hwnd));
+            DestroyWindow(hwnd);
+        }
+    }
+
+    /// (these stand in for a running player, of which there's one at a time)
+    static RUNNING: Mutex<()> = Mutex::new(());
+
+    /// A player that's running: its window comes after `starting` ms, and it's busy for
+    /// `busy` ms before it takes the second file. Until `done`.
+    fn running_player(starting: u64, busy: u64, done: std::sync::Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+        static BUSY: AtomicU32 = AtomicU32::new(0);
+        static TAKEN: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "system" fn slow(hwnd: isize, msg: u32, w: usize, l: isize, _: usize, _: usize) -> isize {
+            if msg == WM_COPYDATA && TAKEN.fetch_add(1, Ordering::Relaxed) == 0 {
+                PostMessageW(hwnd, 0x8123, 0, 0);
+            }
+            if msg == 0x8123 {
+                std::thread::sleep(Duration::from_millis(BUSY.load(Ordering::Relaxed) as u64));
+            }
+            DefSubclassProc(hwnd, msg, w, l)
+        }
+        BUSY.store(busy as u32, Ordering::Relaxed);
+        TAKEN.store(0, Ordering::Relaxed);
+        take_forwarded();
+        let (ready, started) = std::sync::mpsc::channel();
+        let player = std::thread::spawn(move || unsafe {
+            let lock = CreateMutexW(std::ptr::null(), 1, wide("Local\\RustMediaPlayer.SingleWindow").as_ptr());
+            WaitForSingleObject(lock, 5000); // (made by a test before: its now)
+            ready.send(()).unwrap();
+            let from = Instant::now();
+            while from.elapsed() < Duration::from_millis(starting) && !done.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if done.load(Ordering::Relaxed) {
+                return; // (gone before it had a window)
+            }
+            let hwnd = window();
+            SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, 0);
+            SetWindowSubclass(hwnd, Some(slow), 9, 0);
+            SetPropW(hwnd, wide(WINDOW_TAG).as_ptr(), 1);
+            while !done.load(Ordering::Relaxed) {
+                pump(20);
+            }
+            pump(300);
+            DestroyWindow(hwnd);
+        });
+        started.recv().unwrap();
+        player
+    }
+
+    fn hand_over(files: &[&str]) -> Option<Vec<String>> {
+        let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+        forward_to_running_instance(files, true)
+    }
+
+    /// The first player takes longer than three seconds to start (an old hard disk):
+    /// the files opened with it still go to it, and it can tell they're on their way
+    #[test]
+    fn files_wait_for_a_slow_start() {
+        let _one = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let player = running_player(4000, 0, done.clone());
+        assert!(!more_arriving());
+        let on_its_way = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(3700));
+            more_arriving()
+        });
+        let left = hand_over(&["b.mp4"]);
+        assert!(on_its_way.join().unwrap());
+        assert!(!more_arriving());
+        done.store(true, Ordering::Relaxed);
+        player.join().unwrap();
+        assert_eq!((left, take_forwarded()), (None, vec!["b.mp4".to_owned()]));
+        // One that goes away while starting isn't waited for
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let player = running_player(60_000, 0, done.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            done.store(true, Ordering::Relaxed);
+        });
+        let from = Instant::now();
+        assert_eq!(hand_over(&["c.mp4"]), Some(vec!["c.mp4".to_owned()]));
+        assert!(from.elapsed() < Duration::from_millis(1500), "{:?}", from.elapsed());
+        player.join().unwrap();
+    }
+
+    /// The running player is too busy to answer: each file plays in one player only
+    #[test]
+    fn no_file_plays_in_two_players() {
+        let _one = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let player = running_player(0, 4500, done.clone());
+        let left = hand_over(&["a.mp4", "b.mp4"]).unwrap_or_default();
+        std::thread::sleep(Duration::from_millis(2000));
+        done.store(true, Ordering::Relaxed);
+        player.join().unwrap();
+        let mut all = take_forwarded();
+        all.extend(left);
+        assert_eq!(all, ["a.mp4", "b.mp4"]);
+    }
+
+    /// Which Explorer windows have their files' names read
+    #[test]
+    fn only_windows_that_can_hold_them() {
+        let wanted = |n: usize| (0..n).map(|i| format!("d:\\films\\{i}.mkv")).collect::<Vec<_>>();
+        let first = |p: &'static str| move || Some(p.to_owned());
+        let unread = || -> Option<String> { panic!("not needed") };
+        assert!(!may_hold(0, &wanted(1), unread));
+        assert!(!may_hold(1, &wanted(1), unread)); // (opened by itself)
+        assert!(may_hold(2, &wanted(1), unread));
+        assert!(!may_hold(4, &wanted(5), unread));
+        assert!(may_hold(5, &wanted(5), unread));
+        // (thousands selected: in the same folder, or not)
+        assert!(may_hold(4000, &wanted(1), first("D:\\Films\\a.mkv")));
+        assert!(!may_hold(4000, &wanted(1), first("D:\\Photos\\a.jpg")));
+        assert!(!may_hold(4000, &wanted(1), || None));
+    }
+
+    /// The screen's exact refresh rate, from Windows or else from what's usual
+    #[test]
+    fn exact_refresh_rates() {
+        let about = |a: f64, b: f64| assert!((a - b).abs() < 0.001, "{a} {b}");
+        about(exact_hz(164, &[164.958]), 164.958);
+        about(exact_hz(60, &[60.0]), 60.0);
+        about(exact_hz(59, &[59.94]), 59.94);
+        about(exact_hz(144, &[72.0, 143.981]), 143.981); // (the one that fits)
+        about(exact_hz(59, &[]), 59.94);
+        about(exact_hz(59, &[0.0]), 59.94);
+        about(exact_hz(144, &[]), 144.0);
+        // (and asked of this PC: about the whole number it gives)
+        let hwnd = window();
+        // (a virtual screen may have no rate: give it one with xrandr --newmode)
+        if let Some((device, hz, _)) = unsafe { monitor_mode(MonitorFromWindow(hwnd, 2)) } {
+            let said = unsafe { config_rates(&device) };
+            println!("this screen: {hz} Hz, {said:?}");
+            assert!(said.iter().any(|s| (s - hz as f64).abs() <= 1.0), "{hz} {said:?}");
+        }
+        unsafe { DestroyWindow(hwnd) };
+    }
+
+    /// Thousands of files are put in Explorer's order in no time
+    #[test]
+    fn thousands_of_files_in_order() {
+        let name = |i: usize| format!("D:\\Pictures\\Summer 2024\\IMG_{i:05}.JPG");
+        let order: Vec<String> = (0..5000).map(|i| name((i * 7919) % 5000)).collect();
+        let mut files: Vec<std::path::PathBuf> = (0..5000).map(|i| name(i).to_lowercase().into()).collect();
+        files.push("E:\\other.png".into());
+        let from = Instant::now();
+        put_in_order(&mut files, &order);
+        assert!(from.elapsed() < Duration::from_millis(100), "{:?}", from.elapsed());
+        let got: Vec<String> = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+        assert_eq!(got[..5000], order.iter().map(|o| o.to_lowercase()).collect::<Vec<_>>());
+        assert_eq!(got[5000], "E:\\other.png");
+    }
+
+    /// What the player starts ends with it; a program started from one of Windows'
+    /// dialogs (Open with) doesn't. And the folder looked through isn't held on to.
+    #[test]
+    fn dialogs_let_go() {
+        let _cwd = crate::TEST_FOLDER.lock().unwrap_or_else(|e| e.into_inner());
+        end_children_with_player();
+        let started = || {
+            use std::os::windows::io::AsRawHandle;
+            let mut child = std::process::Command::new("cmd.exe").args(["/c", "ping -n 3 127.0.0.1 >nul"]).spawn().unwrap();
+            let mut held = 0;
+            assert_ne!(unsafe { IsProcessInJob(child.as_raw_handle() as isize, 0, &mut held) }, 0);
+            let _ = child.kill();
+            held != 0
+        };
+        assert!(started());
+        let before = std::env::current_dir().unwrap();
+        let held = around_dialog(|| {
+            std::env::set_current_dir(std::env::temp_dir()).unwrap();
+            started()
+        });
+        let after = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&before).unwrap();
+        assert_eq!(after, before);
+        assert!(!held, "a program started from a dialog ends with the player");
+        assert!(started());
     }
 }

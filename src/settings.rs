@@ -332,14 +332,8 @@ pub(crate) fn load_window_state(kind: MediaKind) -> Option<WinState> {
         return None;
     }
 
-    // Is the title bar on a monitor (monitor unplugged or moved → no)? Its
-    // middle, a little below its top, must be on one, and so must a point 100 px
-    // in from either end: enough of it to grab and drag back.
-    let (px, py, pw) = (s.x * s.ppp, s.y * s.ppp, s.w * s.ppp);
-    let y = (py + 15.0) as i32;
-    let mid = taskbar::on_a_monitor((px + pw / 2.0) as i32, y);
-    let side = taskbar::on_a_monitor((px + 100.0) as i32, y) || taskbar::on_a_monitor((px + pw - 100.0) as i32, y);
-    if !(mid && side) {
+    let [l, t, ..] = s.pixels();
+    if !taskbar::title_bar_shows(l, t, l + (s.w * s.ppp) as i32) {
         return None;
     }
     Some(s)

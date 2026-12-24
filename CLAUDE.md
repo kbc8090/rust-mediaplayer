@@ -101,7 +101,7 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   when another monitor has a different rate, and it gives up (smooth motion off
   there) if Windows doesn't answer. Window changing monitor: a Windows message
   (`take_monitor_changed`), not a timer, as Kyle asked. Windows' "59 Hz" is 59.94
-  (`exact_hz`). It only helps where the rates don't divide (24 fps on 60 Hz).
+  (`exact_hz`; the fraction is asked from the display settings, `config_rates`). It only helps where the rates don't divide (24 fps on 60 Hz).
   At 4K it drops frames on the 144 Hz monitor, not on the TV (Kyle: leave it as is,
   no switching itself off): each new picture must be drawn within one refresh, 7 ms
   there, 17 ms on the TV. Reading Tab's counters (simulated with libmpv, a clip with
@@ -244,6 +244,28 @@ early-boot panics, Space after seeking at the end, the full-screen seek drag,
 settings read once at startup, fonts read on their own thread (`Startup`).
 Left unless Kyle notices: settings `sync_all` on the UI thread, glass textures
 remade when two frosted panels of different sizes show together.
+
+## Files from Explorer, and the window (Dec 2026, after a review of taskbar.rs)
+
+- **Several files opened together** start the player once per file. The later ones wait
+  for the first one's window as long as it's alive (its mutex, 20 s at most), not a set
+  time. While on its way each holds a named object (`OnItsWay`): the playlist isn't made
+  while one is there (`more_arriving`), else files that came before it were left out.
+- **No file in two players:** a file handed over is "offered" (a named event per launch);
+  the running player takes it, or the launch takes it back after 3 s.
+- **100 files at once** from Explorer instead of 15: `MultiSelectModel` = "Player" on
+  each file type. (That stamp in `register_file_types` must change when it writes more.)
+- **Asking Explorer what's selected:** first how many (`may_hold`), names only if that
+  window can hold the file; 0.3 s at most for one file. Not testable under Wine.
+- **Windows' dialogs** (`around_dialog`): they change the player's current folder (which
+  locks it) and programs started from them join the player's job (closed with it); both
+  are put right. The player's current folder is its own, not the opened file's.
+- **Names of picked files:** room for 2 million letters. With 65,536 too many gave
+  nothing (Wine even crashes, once with winit's "event handler is re-entrant").
+- **Moving to a screen with another scaling**, winit resizes the window: `move_to` puts it
+  there again. A place saved in full screen whose screen is gone: `onto_a_screen`.
+- **Trying it under Wine:** two screens: `xrandr --setmonitor`; a taskbar: `_NET_WORKAREA`;
+  a refresh rate: `xrandr --newmode`. Without openbox running, dialogs get no keys.
 
 ## Links and saving (Dec 2026, after a review of online.rs)
 

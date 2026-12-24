@@ -2137,9 +2137,8 @@ impl FluentMediaPlayer {
         if !Path::new(&path).is_file() && !is_url(&path) {
             return; // ("": just come to the front)
         }
-        let now = std::time::Instant::now();
-        let together = self.arriving_last.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(2000));
-        self.arriving_last = Some(now);
+        // (with others that came just before, and aren't a playlist yet)
+        let together = self.arriving_last.replace(std::time::Instant::now()).is_some();
         if together {
             if !self.arriving.contains(&path) {
                 self.arriving.push(path);
@@ -4199,11 +4198,13 @@ impl FluentMediaPlayer {
         // become a selected playlist (like dropping them in together)
         if let Some(t) = self.arriving_last {
             // (a playlist already started from Explorer's selection is only checked
-            // once the rest have had as long to come as `open_arriving` gives them:
+            // once the rest have had some time to come:
             // on a slow disk the other launches can be more than half a second
             // apart, and checking sooner took the selection for just the first file)
+            // (nor while others are still on their way: with a lot of them, or a slow
+            // start, longer than that apart, and those that came before were left out)
             let wait = if self.plan_unchecked { 2000 } else { 450 };
-            if t.elapsed() > std::time::Duration::from_millis(wait) && self.render_ctx_initialized {
+            if t.elapsed() > std::time::Duration::from_millis(wait) && self.render_ctx_initialized && !taskbar::more_arriving() {
                 self.arriving_last = None;
                 let mut files: Vec<PathBuf> = std::mem::take(&mut self.arriving).into_iter().filter(|s| is_media_file(s)).map(PathBuf::from).collect();
                 // Already started from Explorer's selection: only if the files that
@@ -4360,6 +4361,9 @@ impl FluentMediaPlayer {
         if self.render_ctx_initialized {
             if let Some(path) = self.startup_file.take() {
                 self.open_first_arrival(path);
+                // The others opened with it can only get here from now on: counted from
+                // the player's start, a slow one left this file out of their playlist
+                self.arriving_last = self.arriving_last.map(|_| std::time::Instant::now());
             }
             if frame.gl().is_some() {
                 self.thumbs.init_gl(ctx, gl_proc_address);
@@ -5517,8 +5521,13 @@ fn main() -> eframe::Result<()> {
     let arg_files = files_given(std::env::args_os().skip(1));
     // (unless multiple windows are allowed in the menu)
     let settings = load_settings();
-    if taskbar::forward_to_running_instance(&arg_files, !settings.multi) {
-        return Ok(());
+    // (some may be left over: the running player got stuck in between)
+    let Some(arg_files) = taskbar::forward_to_running_instance(arg_files, !settings.multi) else { return Ok(()) };
+    // The current folder is the one of the file double-clicked: it couldn't be renamed,
+    // nor its USB stick taken out, until the player closed. (The files' paths are whole
+    // ones by now.) The player's own folder is in use as it is.
+    if let Some(own) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
+        let _ = std::env::set_current_dir(own);
     }
     // The fonts (a few MB from Windows' font folder) are read on another thread,
     // while libmpv loads and the window is made, rather than one after the other
@@ -5567,6 +5576,10 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| Ok(Box::new(FluentMediaPlayer::new(cc, Startup { settings, window, files: arg_files, fonts })))),
     )
 }
+
+/// (tests that use the current folder, one at a time)
+#[cfg(test)]
+pub(crate) static TEST_FOLDER: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -5702,6 +5715,7 @@ mod tests {
     #[test]
     fn a_short_path_is_made_whole() {
         let given = |a: &str| files_given([a.into()].into_iter());
+        let _cwd = crate::TEST_FOLDER.lock().unwrap_or_else(|e| e.into_inner());
         let here = std::env::current_dir().unwrap().join("Cargo.toml");
         assert_eq!(given("Cargo.toml"), [here.to_string_lossy()]);
         assert_eq!(given(&here.to_string_lossy()), [here.to_string_lossy()]);
