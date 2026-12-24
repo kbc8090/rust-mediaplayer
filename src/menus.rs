@@ -463,24 +463,15 @@ pub(crate) fn draw_main_menu(app: &mut FluentMediaPlayer, ctx: &egui::Context) {
         }
         None => Rect::from_min_size(pos2(MENU_X - BTN_BOX / 2.0, MENU_Y + BTN_BOX / 2.0 + 4.0), size),
     };
-    // The font list: the fonts on this PC that match what's been typed
     let font_open = app.menu_sub.is_some_and(|(k, _)| k == "font");
     if font_open {
         app.fonts.opened();
     }
-    let pc_fonts = app.fonts.sys.clone();
-    let search = app.fonts.search.to_lowercase();
-    let matches: Vec<usize> = pc_fonts.as_ref().map_or_else(Vec::new, |list| {
-        (0..list.len()).filter(|i| list[*i].name.to_lowercase().contains(&search)).collect()
-    });
-    let list_full = matches.len().max(1) as f32 * MENU_ITEM_H;
-    let list_room = screen.height() - 8.0 - font_head_h() - MENU_PAD;
-    let list_h = list_full.min(list_room.max(MENU_ITEM_H * 3.0));
 
     // The submenu sits beside its row (last frame's position of the row): to the
     // right, else to the left, else over the menu's right side
     let (sub_w, sub_h) = if font_open {
-        (FONT_W, font_head_h() + list_h + MENU_PAD)
+        (FONT_W, font_list_h(&app.fonts, screen.height()))
     } else {
         (SORT_W, MENU_PAD * 2.0 + sub_rows.iter().map(menu_row_h).sum::<f32>())
     };
@@ -492,7 +483,10 @@ pub(crate) fn draw_main_menu(app: &mut FluentMediaPlayer, ctx: &egui::Context) {
         } else {
             (screen.right() - 4.0 - sub_w).max(screen.left() + 4.0)
         };
-        let y = (row.top() - MENU_PAD).min(screen.bottom() - 4.0 - sub_h).max(screen.top() + 4.0);
+        // (the font list's top is where its taller page fits: it stays there as the
+        // page turns)
+        let room_for = if font_open { font_page_h(FONT_ROWS, screen.height()) } else { sub_h };
+        let y = sub_top(row, sub_h, room_for, screen);
         Rect::from_min_size(pos2(x, y), vec2(sub_w, sub_h))
     });
 
@@ -524,11 +518,10 @@ pub(crate) fn draw_main_menu(app: &mut FluentMediaPlayer, ctx: &egui::Context) {
     app.font_list = Rect::NOTHING;
     if let Some(sr) = sub_rect {
         let sid = egui::Id::unique("main_menu_sub");
-        let pc = pc_fonts.as_deref().map(|v| v.as_slice());
         let mut hovered_font = None;
         egui::Area::new(sid).constrain(false).order(POPUP).fixed_pos(sr.min).show(ctx, |ui| {
             if font_open {
-                (font_picked, hovered_font) = draw_font_list(app, ui, sr, pc, &matches, list_h);
+                (font_picked, hovered_font) = draw_font_list(&mut app.fonts, app.accent, ui, sr);
             } else {
                 sub_picked = draw_menu_rows(ui, sr, &sub_rows, None, None, MenuSize::NORMAL).0;
             }
@@ -540,9 +533,6 @@ pub(crate) fn draw_main_menu(app: &mut FluentMediaPlayer, ctx: &egui::Context) {
             // pointer leaves the list)
             let inside = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| sr.contains(p));
             if let Some(name) = &hovered_font {
-                if let Some(f) = pc.and_then(|l| l.iter().find(|f| &f.name == name)) {
-                    app.fonts.want(f);
-                }
                 app.fonts.try_font(Some(name));
             } else if !inside {
                 app.fonts.try_font(None);
@@ -650,15 +640,36 @@ pub(crate) fn draw_main_menu(app: &mut FluentMediaPlayer, ctx: &egui::Context) {
     }
 }
 
+/// The top of a submenu `h` high beside its `row`: level with it, higher up where
+/// `room_for` wouldn't fit below, but never so high that it ends above the row
+fn sub_top(row: Rect, h: f32, room_for: f32, screen: Rect) -> f32 {
+    let end = screen.bottom() - 4.0;
+    (row.top() - MENU_PAD).min(end - room_for).max(row.bottom() + MENU_PAD - h).min(end - h).max(screen.top() + 4.0)
+}
+
 // ── Font list (main menu → Font) ──────────────────────────────────────────────
 const FONT_W: f32 = 250.0;
-const FONT_TITLE_H: f32 = 24.0;
 const FONT_SEARCH_H: f32 = 34.0;
+/// Fonts on this PC shown at once (each one in view is read from the disk)
+const FONT_ROWS: usize = 11;
 
-/// The font list's height above the fonts on this PC: the built-in fonts, the
-/// two headings and the search box
-fn font_head_h() -> f32 {
-    MENU_PAD + 2.0 * FONT_TITLE_H + fonts::BUILT_IN.len() as f32 * MENU_ITEM_H + MENU_SEP_H + FONT_SEARCH_H
+/// What stands above the fonts on this PC: the way back and the search box
+const FONT_HEAD_H: f32 = MENU_PAD + MENU_ITEM_H + MENU_SEP_H + FONT_SEARCH_H;
+
+/// The height of the page with the fonts on this PC, `n` of them, in a window `room` high
+fn font_page_h(n: usize, room: f32) -> f32 {
+    let list_room = (room - 8.0 - FONT_HEAD_H - MENU_PAD).max(MENU_ITEM_H * 3.0);
+    FONT_HEAD_H + (n.clamp(1, FONT_ROWS) as f32 * MENU_ITEM_H).min(list_room) + MENU_PAD
+}
+
+/// The font list's height, on the page it's showing (not less while a search
+/// narrows it: it would jump about under the mouse)
+fn font_list_h(fonts: &fonts::FontState, room: f32) -> f32 {
+    if fonts.on_pc {
+        font_page_h(fonts.sys.as_ref().map_or(FONT_ROWS, |l| l.len()), room)
+    } else {
+        MENU_PAD * 2.0 + (fonts::BUILT_IN.len() + 1) as f32 * MENU_ITEM_H + MENU_SEP_H
+    }
 }
 
 /// A lasting copy of a font's name for the menu's row (whose keys are kept from
@@ -683,53 +694,24 @@ fn short_name(name: &str, max: usize) -> String {
     }
 }
 
-/// The font list: the fonts built into the player, then the ones on this PC
-/// (scrolling, narrowed by what's typed). Each name is written in its own font;
-/// the one in use is tinted and dotted. Returns (font picked, font the pointer is on).
-fn draw_font_list(
-    app: &mut FluentMediaPlayer,
-    ui: &mut egui::Ui,
-    rect: Rect,
-    pc: Option<&[fonts::SysFont]>,
-    matches: &[usize],
-    list_h: f32,
-) -> (Option<String>, Option<String>) {
+/// The font list: the fonts built into the player and, on a page of their own, the
+/// ones on this PC (scrolling, narrowed by what's typed). Those are looked for only
+/// when a click turns to them. Each name is written in its own font; the one in use is
+/// tinted and dotted. Returns (font picked, font the pointer is on).
+fn draw_font_list(fonts: &mut fonts::FontState, accent: Color32, ui: &mut egui::Ui, rect: Rect) -> (Option<String>, Option<String>) {
     let size = MenuSize::NORMAL;
     let text = Color32::from_rgb(240, 240, 240);
-    let dim = Color32::from_rgb(160, 160, 160);
-    let selected = app.accent.gamma_multiply(0.42);
-    let small = FontId::proportional(12.5);
-    let (mut picked, mut hovered) = (None, None);
+    let selected = accent.gamma_multiply(0.42);
     ui.allocate_rect(rect, Sense::click_and_drag());
     adjust::panel_frame(ui.painter(), rect);
     let p = ui.painter().clone();
-    let left = rect.left() + MENU_PAD;
-    let heading = |y: f32, label: &str| {
-        p.text(pos2(left + 12.0, y + FONT_TITLE_H / 2.0 + 1.0), Align2::LEFT_CENTER, label, small.clone(), dim);
-    };
-
-    // What's typed while the list is open goes into the search
-    let before = app.fonts.search.clone();
-    ui.input(|i| {
-        for e in &i.events {
-            match e {
-                egui::Event::Text(t) => app.fonts.search.extend(t.chars().filter(|c| !c.is_control())),
-                egui::Event::Key { key: egui::Key::Backspace, pressed: true, modifiers, .. } => {
-                    if modifiers.ctrl {
-                        app.fonts.search.clear();
-                    } else {
-                        app.fonts.search.pop();
-                    }
-                }
-                _ => {}
-            }
-        }
-    });
-    let typed = app.fonts.search != before;
+    let pointer = ui.input(|i| i.pointer.hover_pos());
+    let just_turned = fonts.just_turned(pointer);
 
     // One font's row: its name in its own font (once read), tinted and dotted
     // when it's the one in use
-    let chosen = app.fonts.choice.name.clone();
+    let (mut picked, mut hovered) = (None, None);
+    let chosen = fonts.choice.name.clone();
     let mut font_row = |ui: &mut egui::Ui, r: Rect, name: &str, fonts: &fonts::FontState| {
         let resp = ui.interact(r, ui.scope_id().with(("font", name)), Sense::click_and_drag());
         // (the list's own painter: rows scrolled half out of it are cut off)
@@ -746,85 +728,150 @@ fn draw_font_list(
         let g = p.layout_no_wrap(label, FontId::new(size.font, family), text);
         let at = pos2(r.left() + size.text_x, r.center().y - g.size().y / 2.0);
         p.with_clip_rect(r.intersect(ui.clip_rect())).galley(at, g, text);
-        if resp.hovered() {
+        if resp.hovered() && !just_turned {
             hovered = Some(name.to_owned());
         }
-        if resp.clicked() {
+        if resp.clicked() && !just_turned {
             picked = Some(name.to_owned());
         }
     };
-
-    // Built into the player
+    // The row that turns the page: at the end of one, at the top of the other.
+    // Returns (clicked, where its words end)
+    let turn_row = |ui: &mut egui::Ui, r: Rect, label: &str, in_use: bool| {
+        let resp = ui.interact(r, ui.scope_id().with(("font page", label)), Sense::click_and_drag());
+        if in_use {
+            p.rect_filled(r, 4.0, selected);
+            adjust::disc(&p, pos2(r.left() + size.mark_x, r.center().y), 3.0, text);
+        }
+        if let Some(c) = adjust::state_fill(&resp) {
+            p.rect_filled(r, 4.0, c);
+        }
+        let words = p.text(pos2(r.left() + size.text_x, r.center().y), Align2::LEFT_CENTER, label, FontId::proportional(size.font), text);
+        (resp.activated() && !just_turned, words.right())
+    };
+    let row_at = |y: f32| Rect::from_min_size(pos2(rect.left() + MENU_PAD, y), vec2(rect.width() - 2.0 * MENU_PAD, MENU_ITEM_H));
+    let separator = |y: f32| {
+        p.line_segment(
+            [pos2(rect.left() + 1.0, y + MENU_SEP_H / 2.0), pos2(rect.right() - 1.0, y + MENU_SEP_H / 2.0)],
+            Stroke::new(1.0_f32, glass::BORDER),
+        );
+    };
     let mut y = rect.top() + MENU_PAD;
-    heading(y, "Built into the player");
-    y += FONT_TITLE_H;
-    for (name, _, _) in fonts::BUILT_IN {
-        let r = Rect::from_min_size(pos2(left, y), vec2(rect.width() - 2.0 * MENU_PAD, MENU_ITEM_H));
-        font_row(ui, r, name, &app.fonts);
-        y += MENU_ITEM_H;
+
+    if !fonts.on_pc {
+        for (name, _, _) in fonts::BUILT_IN {
+            font_row(ui, row_at(y), name, fonts);
+            y += MENU_ITEM_H;
+        }
+        separator(y);
+        let r = row_at(y + MENU_SEP_H);
+        let from_pc = fonts.choice.sys.is_some();
+        let (turn, words_end) = turn_row(ui, r, "Windows fonts\u{2026}", from_pc);
+        if from_pc {
+            let dim = Color32::from_rgb(160, 160, 160);
+            let mut job = egui::text::LayoutJob::simple_singleline(fonts.choice.name.clone(), FontId::proportional(size.small_font), dim);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(r.right() - 10.0 - words_end - 14.0);
+            let g = p.layout_job(job);
+            p.galley(pos2(r.right() - 10.0 - g.size().x, r.center().y - g.size().y / 2.0), g, dim);
+        }
+        if turn {
+            fonts.turn_page(true, pointer);
+            ui.ctx().request_repaint();
+        }
+        return (picked, hovered);
     }
-    p.line_segment(
-        [pos2(rect.left() + 1.0, y + MENU_SEP_H / 2.0), pos2(rect.right() - 1.0, y + MENU_SEP_H / 2.0)],
-        Stroke::new(1.0_f32, glass::BORDER),
-    );
+
+    let r = row_at(y);
+    let (back, _) = turn_row(ui, r, "Windows fonts", false);
+    poly(&p, pos2(r.left() + size.mark_x, r.center().y), &[(2.0, -4.5), (-2.5, 0.0), (2.0, 4.5)], text, 1.5);
+    if back {
+        fonts.turn_page(false, pointer);
+        ui.ctx().request_repaint();
+        return (None, None);
+    }
+    y += MENU_ITEM_H;
+    separator(y);
     y += MENU_SEP_H;
 
-    // On this computer: a search box, then the list
-    heading(y, "On this computer");
-    y += FONT_TITLE_H;
-    let field = Rect::from_min_size(pos2(left + 4.0, y + 2.0), vec2(rect.width() - 2.0 * MENU_PAD - 8.0, FONT_SEARCH_H - 8.0));
+    // What's typed while this page is open goes into the search
+    let before = fonts.search.clone();
+    ui.input(|i| {
+        for e in &i.events {
+            match e {
+                egui::Event::Text(t) => fonts.search.extend(t.chars().filter(|c| !c.is_control())),
+                egui::Event::Key { key: egui::Key::Backspace, pressed: true, modifiers, .. } => {
+                    if modifiers.ctrl {
+                        fonts.search.clear();
+                    } else {
+                        fonts.search.pop();
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    let typed = fonts.search != before;
+    draw_font_search(&p, Rect::from_min_size(pos2(rect.left() + MENU_PAD + 4.0, y + 2.0), vec2(rect.width() - 2.0 * MENU_PAD - 8.0, FONT_SEARCH_H - 8.0)), &fonts.search);
+
+    let list = Rect::from_min_max(pos2(rect.left(), rect.top() + FONT_HEAD_H), pos2(rect.right(), rect.bottom() - MENU_PAD));
+    let note = |msg: &str| {
+        p.text(pos2(list.left() + MENU_PAD + size.text_x, list.top() + MENU_ITEM_H / 2.0), Align2::LEFT_CENTER, msg, FontId::proportional(size.font), Color32::from_rgb(110, 110, 110));
+    };
+    let Some(all) = fonts.sys.clone() else {
+        note("Looking for fonts\u{2026}");
+        return (None, None);
+    };
+    let search = fonts.search.to_lowercase();
+    let matches: Vec<&fonts::SysFont> = all.iter().filter(|f| f.name.to_lowercase().contains(&search)).collect();
+    if matches.is_empty() {
+        note(if search.is_empty() { "No other fonts found" } else { "No fonts match" });
+        return (None, None);
+    }
+    let scrolls = matches.len() as f32 * MENU_ITEM_H > list.height() + 0.5;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
+        // (a slim scroll bar inside the panel, there whenever the mouse is on the list)
+        ui.spacing_mut().scroll.bar_width = 6.0;
+        ui.spacing_mut().scroll.floating_width = 6.0;
+        ui.spacing_mut().scroll.bar_outer_margin = 3.0;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let mut area = egui::ScrollArea::vertical().id_salt("font_rows").max_height(list.height()).auto_shrink([false, false]);
+        if typed {
+            area = area.vertical_scroll_offset(0.0);
+        }
+        area.show_rows(ui, MENU_ITEM_H, matches.len(), |ui, range| {
+            let w = rect.width() - 2.0 * MENU_PAD - if scrolls { 8.0 } else { 0.0 };
+            for f in &matches[range] {
+                let (r, _) = ui.allocate_exact_size(vec2(w, MENU_ITEM_H), Sense::hover());
+                // (its name in its own font: the file is read when the name comes
+                // into view)
+                fonts.want(f);
+                font_row(ui, r.translate(vec2(MENU_PAD, 0.0)), &f.name, fonts);
+            }
+        });
+    });
+    (picked, hovered)
+}
+
+/// The search box above the fonts on this PC, with what's been typed
+fn draw_font_search(p: &egui::Painter, field: Rect, search: &str) {
+    let text = Color32::from_rgb(240, 240, 240);
+    let dim = Color32::from_rgb(160, 160, 160);
     p.rect_filled(field, 4.0, Color32::from_black_alpha(70));
     p.rect_stroke(field.shrink(0.5), 4.0, Stroke::new(1.0_f32, Color32::from_rgb(64, 64, 64)), egui::StrokeKind::Middle);
     let glass_c = pos2(field.left() + 13.0, field.center().y - 1.0);
     p.circle_stroke(glass_c, 4.5, Stroke::new(1.4_f32, dim));
     p.line_segment([glass_c + vec2(3.3, 3.3), glass_c + vec2(6.8, 6.8)], Stroke::new(1.4_f32, dim));
     let tx = field.left() + 27.0;
-    if app.fonts.search.is_empty() {
+    if search.is_empty() {
         p.text(pos2(tx, field.center().y), Align2::LEFT_CENTER, "Type to search", FontId::proportional(13.5), Color32::from_rgb(133, 135, 141));
-    } else {
-        let g = ui.painter().layout_no_wrap(app.fonts.search.clone(), FontId::proportional(13.5), text);
-        let w = g.size().x;
-        p.with_clip_rect(field.shrink(2.0)).galley(pos2(tx, field.center().y - g.size().y / 2.0), g, text);
-        // (a steady caret after the text)
-        let cx = (tx + w + 1.5).min(field.right() - 6.0);
-        p.line_segment([pos2(cx, field.center().y - 7.0), pos2(cx, field.center().y + 7.0)], Stroke::new(1.5_f32, text));
+        return;
     }
-    y += FONT_SEARCH_H;
-
-    let list = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), list_h));
-    let note = |msg: &str| {
-        p.text(pos2(left + size.text_x, list.top() + MENU_ITEM_H / 2.0), Align2::LEFT_CENTER, msg, FontId::proportional(size.font), Color32::from_rgb(110, 110, 110));
-    };
-    match pc {
-        None => note("Looking for fonts\u{2026}"),
-        Some(_) if matches.is_empty() => note(if app.fonts.search.is_empty() { "No other fonts found" } else { "No fonts match" }),
-        Some(all) => {
-            let scrolls = matches.len() as f32 * MENU_ITEM_H > list_h + 0.5;
-            ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
-                // (the playlist's slim scroll bar)
-                ui.spacing_mut().scroll.bar_width = 6.0;
-                ui.spacing_mut().scroll.bar_inner_margin = 2.0;
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let mut area = egui::ScrollArea::vertical().id_salt("font_rows").max_height(list_h).auto_shrink([false, false]);
-                if typed {
-                    area = area.vertical_scroll_offset(0.0);
-                }
-                area.show_rows(ui, MENU_ITEM_H, matches.len(), |ui, range| {
-                    let w = rect.width() - 2.0 * MENU_PAD - if scrolls { 8.0 } else { 0.0 };
-                    for &i in &matches[range] {
-                        let f = &all[i];
-                        let (r, _) = ui.allocate_exact_size(vec2(w, MENU_ITEM_H), Sense::hover());
-                        let r = r.translate(vec2(MENU_PAD, 0.0));
-                        // (its name in its own font: the file is read when the
-                        // name comes into view)
-                        app.fonts.want(f);
-                        font_row(ui, r, &f.name, &app.fonts);
-                    }
-                });
-            });
-        }
-    }
-    (picked, hovered)
+    let g = p.layout_no_wrap(search.to_owned(), FontId::proportional(13.5), text);
+    let w = g.size().x;
+    p.with_clip_rect(field.shrink(2.0)).galley(pos2(tx, field.center().y - g.size().y / 2.0), g, text);
+    // (a steady caret after the text)
+    let cx = (tx + w + 1.5).min(field.right() - 6.0);
+    p.line_segment([pos2(cx, field.center().y - 7.0), pos2(cx, field.center().y + 7.0)], Stroke::new(1.5_f32, text));
 }
 
 /// Playback speed menu, above its button in the control bar
@@ -1118,4 +1165,151 @@ pub(crate) fn draw_info_overlay(ctx: &egui::Context, rows: &[InfoRow], alpha: f3
         Stroke::new(1.0_f32, glass::BORDER.gamma_multiply(alpha)),
     );
     p.text(pos2(x, (line_y + rect.bottom()) / 2.0), Align2::LEFT_CENTER, footer, foot_font, dim);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::Event;
+
+    /// The font list on its own, on a 1280 x 720 screen, with 40 made-up fonts on the PC
+    struct List {
+        ctx: egui::Context,
+        fonts: fonts::FontState,
+        time: f64,
+    }
+
+    impl List {
+        fn open() -> Self {
+            let (base, caption, start) = crate::read_fonts();
+            let mut fonts = fonts::FontState::new(base, caption != crate::CaptionFont::None, start);
+            fonts.choice = fonts::Choice::default();
+            let ctx = egui::Context::default();
+            ctx.set_fonts(fonts.definitions());
+            fonts.opened();
+            fonts.sys = Some(std::sync::Arc::new((1..=40).map(|i| fonts::SysFont::named(&format!("PC font {i:02}"))).collect()));
+            List { ctx, fonts, time: 0.0 }
+        }
+
+        /// One frame: the words shown and where, the font picked, the one pointed at
+        fn frame(&mut self, events: Vec<Event>) -> (Vec<(String, Rect)>, Option<String>, Option<String>) {
+            self.time += 0.02;
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(self.time), events, ..Default::default() };
+            let (ctx, fonts) = (self.ctx.clone(), &mut self.fonts);
+            fonts.update(&ctx);
+            let mut got = (None, None);
+            let mut out = ctx.run_ui(input, |ui| {
+                let rect = Rect::from_min_size(pos2(100.0, 50.0), vec2(FONT_W, font_list_h(fonts, 720.0)));
+                got = draw_font_list(fonts, Color32::RED, ui, rect);
+            });
+            out.textures_delta.clear();
+            let words = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                _ => None,
+            });
+            (words.collect(), got.0, got.1)
+        }
+
+        fn words(&mut self) -> Vec<String> {
+            self.frame(vec![]);
+            self.frame(vec![]).0.into_iter().map(|(w, _)| w).collect()
+        }
+
+        fn place(&mut self, word: &str) -> Rect {
+            self.frame(vec![]);
+            self.frame(vec![]).0.into_iter().find(|(w, _)| w == word).unwrap_or_else(|| panic!("no {word}")).1
+        }
+
+        fn at(&mut self, word: &str) -> Pos2 {
+            self.place(word).center()
+        }
+
+        fn point(&mut self, p: Pos2) -> Option<String> {
+            self.frame(vec![Event::PointerMoved(p)]);
+            self.frame(vec![]).2
+        }
+
+        fn click(&mut self, p: Pos2) -> Option<String> {
+            let button = |pressed| Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            self.point(p);
+            let a = self.frame(vec![button(true)]).1;
+            a.or(self.frame(vec![button(false)]).1)
+        }
+    }
+
+    const MORE: &str = "Windows fonts\u{2026}";
+
+    /// The list opens with the fonts built into the player and a way to the PC's, no more
+    #[test]
+    fn font_list_starts_with_the_built_in_ones() {
+        let words = List::open().words();
+        let expected: Vec<&str> = fonts::BUILT_IN.iter().map(|(n, _, _)| *n).chain([MORE]).collect();
+        assert_eq!(words, expected);
+    }
+
+    /// The row at the end turns to the PC's fonts, the one at the top turns back
+    #[test]
+    fn font_list_turns_to_the_pcs_fonts_and_back() {
+        let mut list = List::open();
+        let p = list.at(MORE);
+        assert_eq!(list.click(p), None);
+        let words = list.words();
+        assert_eq!(words[..3], ["Windows fonts", "Type to search", "PC font 01"]);
+        assert!(words.iter().filter(|w| w.starts_with("PC font")).count() <= 12, "{words:?}");
+        list.frame(vec![Event::Text("font 27".into())]);
+        assert_eq!(list.words(), ["Windows fonts", "font 27", "PC font 27"]);
+        let p = list.at("Windows fonts");
+        list.click(p);
+        assert_eq!(list.words().last().map(String::as_str), Some(MORE));
+    }
+
+    /// The font that comes to be under the mouse as the page turns isn't tried, nor
+    /// picked by a double-click: only once the mouse moves
+    #[test]
+    fn turning_the_font_list_picks_nothing() {
+        let mut list = List::open();
+        let p = list.at(MORE);
+        list.click(p);
+        assert_eq!(list.point(p), None);
+        assert_eq!(list.click(p), None);
+        let p = list.at("PC font 03");
+        assert_eq!(list.point(p).as_deref(), Some("PC font 03"));
+        assert_eq!(list.click(p).as_deref(), Some("PC font 03"));
+    }
+
+    /// Both pages of the font list start at the same height, unless the window is too low
+    /// for that: the first one still reaches down to the menu's row
+    #[test]
+    fn the_font_list_stays_beside_its_row() {
+        let row = Rect::from_min_size(pos2(10.0, 398.0), vec2(262.0, MENU_ITEM_H));
+        let (first, second) = (243.0, 389.0);
+        for (window, same) in [(1080.0, true), (700.0, true), (620.0, true), (500.0, false), (430.0, false)] {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, window));
+            let (a, b) = (sub_top(row, first, second, screen), sub_top(row, second, second, screen));
+            assert!(a <= row.top() && a + first >= row.bottom(), "{window}: first page {a} to {}", a + first);
+            assert!(a >= 4.0 && a + first <= window && b >= 4.0 && b + second <= window, "{window}: {a}, {b}");
+            assert_eq!(a == b, same, "{window}: {a}, {b}");
+        }
+    }
+
+    /// A PC font in use is named on the row that leads to them
+    #[test]
+    fn font_list_names_the_pc_font_in_use() {
+        let mut list = List::open();
+        list.fonts.choice = fonts::Choice { name: "PC font 05".into(), sys: Some(fonts::SysFont::named("PC font 05")) };
+        assert_eq!(list.words()[7..], [MORE, "PC font 05"]);
+    }
+
+    /// However long (or wide) its name is, it stays clear of the row's own words
+    #[test]
+    fn a_long_font_name_keeps_its_distance() {
+        let mut list = List::open();
+        let name = "WWWWWWWWWWWWWWWWWWWWWWWW";
+        list.fonts.choice = fonts::Choice { name: name.into(), sys: Some(fonts::SysFont::named(name)) };
+        let label = list.place(MORE);
+        let words = list.frame(vec![]).0;
+        let hint = words.last().unwrap();
+        assert!(hint.0.starts_with("WWW") && hint.1.left() >= label.right() + 10.0, "{label:?} {hint:?}");
+    }
 }

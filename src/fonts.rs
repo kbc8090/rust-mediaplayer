@@ -520,6 +520,10 @@ pub(crate) struct FontState {
     pub(crate) search: String,
     /// The list is open
     open: bool,
+    /// It shows the fonts on this PC (its second page), not the built-in ones
+    pub(crate) on_pc: bool,
+    /// Where the mouse was when the page turned, until it moves
+    turned_at: Option<egui::Pos2>,
     /// The fonts changed: given to egui before the next frame
     dirty: bool,
     /// The names whose own fonts egui has now (a name is written in the
@@ -562,6 +566,8 @@ impl FontState {
             loaded_rx,
             search: String::new(),
             open: false,
+            on_pc: false,
+            turned_at: None,
             dirty: false,
             labels_given: HashSet::new(),
         }
@@ -679,7 +685,7 @@ impl FontState {
         }
     }
 
-    /// The list opened: look for the fonts on this PC (once a run)
+    /// The list opened, at the built-in fonts
     pub(crate) fn opened(&mut self) {
         if self.open {
             return;
@@ -690,7 +696,16 @@ impl FontState {
             self.built_in = (0..BUILT_IN.len()).map(load_built_in).collect();
         }
         self.dirty = true;
-        if self.sys.is_none() && self.scan.is_none() {
+    }
+
+    /// To the fonts on this PC, which are looked for now (once a run), or back to the
+    /// built-in ones. `pointer`: where the mouse is, on a row it didn't go to.
+    pub(crate) fn turn_page(&mut self, pc: bool, pointer: Option<egui::Pos2>) {
+        self.on_pc = pc;
+        self.search.clear();
+        self.try_font(None);
+        self.turned_at = pointer;
+        if pc && self.sys.is_none() && self.scan.is_none() {
             let (tx, rx) = std::sync::mpsc::channel();
             let _ = std::thread::Builder::new().name("font list".into()).spawn(move || {
                 let _ = tx.send(scan_pc());
@@ -699,12 +714,23 @@ impl FontState {
         }
     }
 
+    /// Has the mouse stayed put since the page turned? The name under it then isn't
+    /// one it went to: not tried, nor picked by the second half of a double-click
+    pub(crate) fn just_turned(&mut self, pointer: Option<egui::Pos2>) -> bool {
+        if self.turned_at.zip(pointer).is_none_or(|(a, b)| a.distance(b) > 3.0) {
+            self.turned_at = None;
+        }
+        self.turned_at.is_some()
+    }
+
     /// The list closed: back to the font picked, the others' files let go
     pub(crate) fn closed(&mut self) {
         if !self.open {
             return;
         }
         self.open = false;
+        self.on_pc = false;
+        self.turned_at = None;
         self.preview = None;
         self.sys_loaded.clear();
         self.pending.clear();
@@ -754,5 +780,39 @@ impl FontState {
         }
         save_choice(&self.choice);
         self.dirty = true;
+    }
+}
+
+#[cfg(test)]
+impl SysFont {
+    /// A font by name only, as if it were on this PC
+    pub(crate) fn named(name: &str) -> Self {
+        let face = Face { path: PathBuf::new(), index: 0, wght: None };
+        SysFont { name: name.to_owned(), regular: face.clone(), semibold: face }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Windows' font folder is read when its fonts are asked for, not when the menu is
+    /// passed over (it took a hard disk a second or more), and once a run
+    #[test]
+    fn the_pcs_fonts_are_looked_for_when_asked_for() {
+        let start = StartFonts { choice: Choice::default(), chosen: None };
+        let mut fonts = FontState::new(FontDefinitions::default(), false, start);
+        fonts.opened();
+        assert!(fonts.scan.is_none() && fonts.sys.is_none());
+        fonts.turn_page(true, None);
+        assert!(fonts.on_pc && fonts.scan.is_some());
+        // (closed and opened again: the built-in ones first)
+        fonts.closed();
+        fonts.opened();
+        assert!(!fonts.on_pc);
+        fonts.scan = None;
+        fonts.sys = Some(Arc::new(Vec::new()));
+        fonts.turn_page(true, None);
+        assert!(fonts.scan.is_none());
     }
 }

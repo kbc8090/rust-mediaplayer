@@ -4465,8 +4465,8 @@ impl FluentMediaPlayer {
         });
         // (the keys are the box's while it's up; asking what to play from an
         // archive: only Esc, to cancel)
-        // (and the main menu's font list: typing searches it)
-        let font_list = self.main_menu && self.menu_sub.is_some_and(|(k, _)| k == "font");
+        // (and the main menu's list of Windows fonts: typing searches it)
+        let font_list = self.main_menu && self.menu_sub.is_some_and(|(k, _)| k == "font") && self.fonts.on_pc;
         if self.url_box.is_some() || self.clip.as_ref().is_some_and(|c| c.editing.is_some()) || self.archive_choice.is_some() || font_list {
             inp.keys_for_typing();
         }
@@ -4668,6 +4668,8 @@ impl FluentMediaPlayer {
                 self.list_menu = None;
             } else if font_list && !self.fonts.search.is_empty() {
                 self.fonts.search.clear(); // (Esc first clears what's typed)
+            } else if font_list {
+                self.fonts.turn_page(false, inp.pointer); // (then goes back to the built-in fonts)
             } else if self.main_menu {
                 self.main_menu = false;
             } else if self.adjust_ui.playlist_open {

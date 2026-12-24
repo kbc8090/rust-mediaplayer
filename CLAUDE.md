@@ -200,8 +200,10 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
 - **Font (Dec 2026, Kyle's pick "A" from a mockup):** main menu → Font: a list of
   the 7 built-in fonts (Golos default; Bricolage Grotesque, Inter, Figtree,
   Manrope, Instrument Sans, Schibsted Grotesk, cut to regular + semi-bold by
-  `assets/fonts/make-fonts.py`), then the PC's fonts (found only when the list
-  opens; typing searches). Each name in its own font; hovering one shows it
+  `assets/fonts/make-fonts.py`), and a last row, "Windows fonts…", that turns the
+  list to a second page (Kyle's pick, "C"): the PC's fonts, 11 in view, typing
+  searches, the top row or Esc goes back. Kyle: **nothing is read from Windows until
+  that row is clicked** (not on hover). Each name in its own font; hovering one shows it
   everywhere. `fonts.rs` fits every font to Golos (size by capital + small-letter
   height, Golos's line box written into the font's tables), so layouts don't
   move. Kyle: **zero effect on startup** with the default font (nothing
