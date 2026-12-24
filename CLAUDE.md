@@ -206,6 +206,19 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   decoding only). Measured with libmpv and a made-up slow drawing: 6-49 dropped before,
   0-1 after, moving 0.1-0.2 s later. Wine here has no graphics card: 0.5 s per 4K
   drawing, so dropped pictures can't be judged in the real player.
+- **Kyle's 4K60 clip dropping 67 when picked from the playlist, sometimes (Dec 2026):** six
+  pictures of 400-900 KB in its first second (the rest 20), and it moved with next to nothing
+  decoded ahead. Not tuned to his PC (his wish: faster ones and 500 Hz screens too); all of it
+  only for heavy videos: they wait until the 12 pictures ahead are there (`Reserve`; 0.15 s on
+  a slow PC, nothing on a fast one); without sound none is left out (`framedrop=no`), unless
+  the PC is so slow that it'd be slow motion (`follow`); the seek bar's thumbnails open one
+  only on hover (once used in a session, their mpv opened every new video 1.2 s in: that was
+  the "sometimes"); and no redraws of the controls between its pictures (`video_heavy`).
+  47 / 23 / 20 dropped before, 0 after; with sound 25 / 8 / 16 -> 8 / 2 / 3.
+  How it was measured, as Wine has no graphics card: a copy of the player that goes through a
+  playlist by itself, mpv's drawing replaced by so many ms of work (`take`), the swap by a wait
+  for a made-up screen's refresh, GL_RASTERIZER_DISCARD on, everything at half speed for a PC
+  twice as fast, and `ao=null` (the stand-in sound plays 20% slow, which hides drops).
 - **A clip stuttering only when opened cold (Dec 2026):** its sound starts 1.3 s after its
   picture (saved before 476a179). With sound, starting that hides a slow first drawing; here,
   or with no sound at all, the clock runs at once and a player just started drops 9 (0.15 s

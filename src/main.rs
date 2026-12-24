@@ -1308,6 +1308,8 @@ struct FluentMediaPlayer {
     /// The current video's frame rate, and whether smooth motion is active for it
     video_fps: f64,
     smooth_on: bool,
+    /// It is a heavy one (see heavy.rs): the controls aren't redrawn between its pictures
+    video_heavy: bool,
     /// The refresh rate mpv was last told for it (see `follow_monitor`)
     smooth_hz: f64,
     /// Drawing in step with this monitor turned out not to work: smooth motion is
@@ -1701,6 +1703,7 @@ impl FluentMediaPlayer {
             last_vf: None,
             last_shader: None,
             video_fps: 0.0,
+            video_heavy: false,
             smooth_on: false,
             smooth_hz: 0.0,
             smooth_failed: false,
@@ -3977,6 +3980,7 @@ impl FluentMediaPlayer {
             self.follow_quality(ctx, &snap);
             self.duration = snap.duration;
             self.video_fps = snap.fps;
+            self.video_heavy = heavy::is_heavy(snap.width, snap.height, snap.fps);
             if self.is_picture() && snap.path == self.current_file {
                 if let Some(moves) = picture_moves(&self.current_file, &snap) {
                     (self.pic_animated, self.pic_animated_known) = (moves, true);
@@ -4397,8 +4401,9 @@ impl FluentMediaPlayer {
             if frame.gl().is_some() {
                 self.thumbs.init_gl(ctx, gl_proc_address);
             }
-            // Videos only: music and pictures have no thumbnails to get ready
-            if matches!(media_kind(&self.current_file), Some(MediaKind::Video)) {
+            // Videos only: music and pictures have no thumbnails to get ready. (Not a
+            // heavy one, see heavy.rs: opened when the seek bar is hovered.)
+            if matches!(media_kind(&self.current_file), Some(MediaKind::Video)) && !self.link.opening().heavy(&self.current_file) {
                 self.thumbs.warm(ctx, self.time_pos);
             }
         }
