@@ -1232,6 +1232,32 @@ mod tests {
         let _ = std::fs::remove_file(&file);
     }
 
+    /// A JPEG whose filters change while it shows (that has mpv draw it again) stays
+    /// open: with Repeat on, mpv opened it over and over, a hundred times a second.
+    /// (The real mpv.)
+    #[test]
+    fn a_jpeg_isnt_opened_over_and_over() {
+        let file = std::env::temp_dir().join(format!("rmp-test-{}.jpg", std::process::id()));
+        let jpeg = jpeg_encoder::Encoder::new_file(&file, 90).unwrap();
+        jpeg.encode(&[0x80; 64 * 32 * 3], 64, 32, jpeg_encoder::ColorType::Rgb).unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let m = test_mpv();
+        m.set_property("keep-open", "yes").unwrap();
+        m.set_property("image-display-duration", "inf").unwrap();
+        m.set_property("loop-file", if crate::wants_loop(&path, true, false) { "inf" } else { "no" }).unwrap();
+        m.command("loadfile", &[&path, "replace", "-1", crate::picture_options(&path)]).unwrap();
+        let restarted = || matches!(m.wait_event(0.05), Some(Ok(libmpv2::events::Event::PlaybackRestart)));
+        wait_for(&restarted);
+        m.set_property("vf", "lavfi=[hqdn3d=2]").unwrap();
+        let t = Instant::now();
+        let mut again = 0;
+        while t.elapsed() < Duration::from_secs(1) {
+            again += restarted() as u32;
+        }
+        assert!(again <= 3, "opened {again} times more");
+        let _ = std::fs::remove_file(&file);
+    }
+
     /// Why a link didn't open is known (and that it didn't, at once), though mpv's
     /// yt-dlp script throws the answer away as the file ends. (The real mpv, with a
     /// small script in that one's place.)

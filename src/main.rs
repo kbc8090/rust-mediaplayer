@@ -606,6 +606,10 @@ enum SeekOsd {
 }
 /// Controls hide this long after the mouse stops (while playing), in seconds
 const HIDE_AFTER: f32 = 2.5;
+/// … and the mouse pointer, where they're hidden already
+const CURSOR_AFTER: f32 = 2.0;
+/// (see `picture_options`)
+const JPEG_EXTS: [&str; 4] = ["jpg", "jpeg", "jpe", "jfif"];
 /// Time for a fullscreen switch to settle, during which the overlays are held
 const FS_SETTLE: f32 = 0.45;
 /// Volume / seek pop-up position (top left, below the menu button and lined up with
@@ -682,7 +686,7 @@ fn needs_flatten(path: &str) -> bool {
 /// a WebP or PNG that moves: it's how mpv knows how many frames they have, and the
 /// player that they move (see `pic_animated`).
 fn picture_options(path: &str) -> &'static str {
-    let jpeg = has_ext(path, &["jpg", "jpeg", "jpe", "jfif"])
+    let jpeg = has_ext(path, &JPEG_EXTS)
         && std::fs::File::open(path)
             .and_then(|mut f| {
                 let mut b = [0u8; 2];
@@ -696,6 +700,31 @@ fn picture_options(path: &str) -> &'static str {
     } else {
         "demuxer-lavf-probescore=25,demuxer-lavf-probe-info=no"
     }
+}
+
+/// Whether the file at `path` starts over at its end: Repeat is on, or it's a GIF or
+/// WebP (animated ones always loop, like in a browser; a still one never ends anyway).
+/// Not in a playlist: that plays on (its button is the Playlist button then).
+/// Never a JPEG: only its first frame may show (see `picture_options`), and when mpv
+/// has to draw it again (a filter changed), it takes that for the file's end. Told to
+/// repeat, it then opened the picture over and over, a hundred times a second.
+fn wants_loop(path: &str, repeat: bool, playlist: bool) -> bool {
+    (repeat && !playlist && !has_ext(path, &JPEG_EXTS)) || has_ext(path, &["gif", "webp"])
+}
+
+/// Whether Denoise is used on something of this many pixels (0: not known yet): on
+/// videos up to 1080p, as it runs on the processor. Not on pictures: it's made for a
+/// video's grain, and only takes detail out of a photo.
+fn denoise_suits(picture: bool, pixels: i64) -> bool {
+    !picture && pixels > 0 && pixels <= 1920 * 1088
+}
+
+/// How long until the player has something to do while a still picture shows and the
+/// mouse has been still for `idle` seconds: hiding the mouse, then the bars. After
+/// that, None: nothing moves, so nothing is drawn until something happens.
+fn still_wake(idle: f32) -> Option<f32> {
+    // (a little late rather than early: then that moment has surely passed)
+    [CURSOR_AFTER, HIDE_AFTER].into_iter().find(|t| idle <= *t).map(|t| t - idle + 0.02)
 }
 
 /// Keeping the picture just left on screen (see PicFrame::Keep): since when, how
@@ -3118,11 +3147,8 @@ impl FluentMediaPlayer {
         self.link.set("loop-file", if self.wants_loop() { "inf" } else { "no" });
     }
 
-    /// Repeat is on, or the file is a GIF or WebP (animated ones always loop, like
-    /// in a browser; a still one never ends anyway).
-    /// Not in a playlist: that plays on (its button is the Playlist button then).
     fn wants_loop(&self) -> bool {
-        (self.repeat && self.playlist.is_none()) || has_ext(&self.current_file, &["gif", "webp"])
+        wants_loop(&self.current_file, self.repeat, self.playlist.is_some())
     }
 
     /// The subtitles / quality button: opens / closes its list
@@ -3786,12 +3812,12 @@ impl FluentMediaPlayer {
                 self.pic_turn = snap.rotate + self.heif_turn_of(&snap.path);
             }
             let pixels = if same_file { snap.dwidth.max(0) * snap.dheight.max(0) } else { 0 };
-            let ok = pixels > 0 && pixels <= 1920 * 1088;
+            let ok = denoise_suits(self.is_picture(), pixels);
             if ok != self.denoise_ok {
                 self.denoise_ok = ok;
                 self.apply_vf();
             }
-            self.adjust_ui.denoise_skipped = self.adjust.denoise > 0 && pixels > 1920 * 1088;
+            self.adjust_ui.denoise_skipped = self.adjust.denoise > 0 && pixels > 1920 * 1088 && !self.is_picture();
             // Still waiting on a seek? Done once mpv reports a position near
             // where it was sent (in a reading taken after the seek was asked
             // for), or after 3 seconds whatever happens, or on another file
@@ -4321,7 +4347,7 @@ impl FluentMediaPlayer {
             self.show_top = true;
         }
         // Hide the mouse cursor too once it has been still for a moment
-        if !self.show_controls && !self.show_top && self.has_file && idle > 2.0 {
+        if !self.show_controls && !self.show_top && self.has_file && idle > CURSOR_AFTER {
             ctx.set_cursor_icon(egui::CursorIcon::None);
         }
 
@@ -4790,8 +4816,20 @@ impl FluentMediaPlayer {
         // Schedule a time-display refresh every ~250ms while playing.
         // mpv's update callback handles actual frame repaints — we only need
         // this slow tick for the seek-bar clock and the auto-hide timer.
-        if self.is_playing {
-            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        // A still picture (which mpv has "playing" for good) has no clock: once it's
+        // up, only the hiding. Nor does the home screen.
+        let still = self.is_picture()
+            && !self.pic_animated
+            && self.pic_since.elapsed().as_secs_f32() > 2.0
+            && self.pic_size != (0.0, 0.0)
+            && self.restarted_here();
+        let wake = if still {
+            still_wake(self.last_mouse_move.elapsed().as_secs_f32())
+        } else {
+            (self.is_playing && self.has_file).then_some(0.25)
+        };
+        if let Some(secs) = wake {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f32(secs));
         }
     }
 }
@@ -5326,7 +5364,43 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{glide, picture_options};
+    use super::{denoise_suits, glide, picture_options, still_wake, wants_loop};
+
+    /// A JPEG is never repeated (see `wants_loop`); a GIF or WebP always is
+    #[test]
+    fn what_is_repeated() {
+        for (file, repeat, playlist, want) in [
+            ("a.jpg", true, false, false),
+            ("a.JPEG", true, false, false),
+            ("a.gif", false, true, true),
+            ("a.webp", false, false, true),
+            ("a.mp4", true, false, true),
+            ("a.mp4", false, false, false),
+            ("a.mp4", true, true, false),
+        ] {
+            assert_eq!(wants_loop(file, repeat, playlist), want, "{file} {repeat} {playlist}");
+        }
+    }
+
+    /// Denoise is for videos up to 1080p, not pictures
+    #[test]
+    fn denoise_is_for_videos() {
+        assert!(denoise_suits(false, 1920 * 1080));
+        assert!(!denoise_suits(false, 3840 * 2160));
+        assert!(!denoise_suits(false, 0));
+        assert!(!denoise_suits(true, 1224 * 439));
+    }
+
+    /// A still picture wakes the player to hide the mouse and the bars, then not at all
+    #[test]
+    fn a_still_picture_is_left_alone() {
+        let (mut idle, mut woken) = (0.0, Vec::new());
+        while let Some(secs) = still_wake(idle) {
+            idle += secs;
+            woken.push(idle);
+        }
+        assert!(matches!(woken[..], [mouse, bars] if mouse > super::CURSOR_AFTER && mouse < 2.1 && bars > super::HIDE_AFTER && bars < 2.6), "{woken:?}");
+    }
 
     /// mpv's first look at a file is skipped for pictures, but not for ones that may
     /// move: it finds out how many frames they have

@@ -79,6 +79,14 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   no gain: threads, `vd-lavc-fast`, direct rendering, reading the file in one go;
   JPEGs at half size (`lowres`): 5%. What's left is mpv's decoding itself. Timing
   steps under Wine: open files by their full path (a short one waits 1.5 s).
+- **A picture at rest costs nothing (Dec 2026):** Kyle saw 15% CPU / 13% GPU on a small
+  JPEG. A JPEG has `frames=1`; Denoise came on once its size was known, mpv drew it
+  again, took that for the file's end and, with Repeat, opened it over and over (160
+  times a second). So Denoise is for videos only (`denoise_suits`, Kyle agrees), and
+  a JPEG is never repeated (`wants_loop`). And a still picture (mpv has it "playing"
+  for good) and the home screen no longer redraw four times a second: only to hide the
+  mouse and the bars (`still_wake`). Measuring this under Wine: count redraws, not
+  CPU; any winit window, even an empty one, takes half a core there.
 - **PNG/WebP with transparency:** flattened onto the grey background by a
   video filter first. The AMD driver speckled RGBA pictures without it.
 - **Grey background** for pictures: #2B2C30.

@@ -831,9 +831,9 @@ fn rows(a: &Adjust, normalize: bool, hq: bool, tab: Tab, denoise_skipped: bool) 
                 Row::Step(
                     "Denoise",
                     if denoise_skipped {
-                        "Smooths grain and compression noise. Only used on videos up to 1080p (it runs on the processor, which can't keep up with bigger ones), so it's off for this video."
+                        "Smooths grain and compression noise. Only used on videos up to 1080p, not pictures (it runs on the processor, which can't keep up with bigger ones), so it's off for this video."
                     } else {
-                        "Smooths grain and compression noise. Only used on videos up to 1080p (it runs on the processor, which can't keep up with bigger ones)."
+                        "Smooths grain and compression noise. Only used on videos up to 1080p, not pictures (it runs on the processor, which can't keep up with bigger ones)."
                     },
                     denoise,
                     a.denoise != 0,
