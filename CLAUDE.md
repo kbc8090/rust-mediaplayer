@@ -246,6 +246,16 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   slow graphics card would show it in slow motion: seen here, 5 s behind after 6). FFmpeg's VP9
   can't skip work when late (no `skip_frame`, no `skip_loop_filter`). This machine's speed
   drifts 5-10%: compare in turns, with bursts well over what it can do.
+- **Every picture of a video drew the window twice (Dec 2026; the same link, "still pretty
+  bad", worse with Tab open):** egui does two redraws for each `request_repaint()`, and the
+  needless one can hold up the next picture (mpv drops one that's 10 ms late, with A/V at 0 and
+  the processor half idle, as in Kyle's screenshot). Now one while a video plays
+  (`redraw_for_mpv`; paused and for pictures still two): 57 needless redraws a second -> 0 on
+  any 60 fps video, 156 -> 83 dropped over four runs in turns (4K60 that's easy to decode, 6 ms
+  of drawing, 144 Hz, Tab open). Tab's "redraws/s" averages speeds: uneven redraws read too
+  high, so it's no count. Also tried for that link: Google's decoder (`vd=libvpx-vp9`), 21 a
+  second in the player against 29; the missing AVX costs FFmpeg's nothing here (57 / 56 ms a
+  picture). If it still drops: Tab's A/V climbing means decoding, at 0 the drawing.
 - **A clip stuttering only when opened cold (Dec 2026):** its sound starts 1.3 s after its
   picture (saved before 476a179). With sound, starting that hides a slow first drawing; here,
   or with no sound at all, the clock runs at once and a player just started drops 9 (0.15 s

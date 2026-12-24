@@ -479,6 +479,23 @@ static WALLPAPER_GRAB: Mutex<Option<WallpaperGrab>> = Mutex::new(None);
 /// A wallpaper is being made (a second click meanwhile is ignored)
 static WALLPAPER_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// A video is playing (not a picture, not a GIF)
+static VIDEO_PLAYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// mpv has something new to draw: have the window redrawn. Once for a video that plays:
+/// egui draws it twice for every "now" (to be safe), and both can wait for the screen, so
+/// the next picture came late, and mpv leaves out one that's some 10 ms late. A 60 fps video
+/// had 57 needless redraws a second; without them half as many pictures were dropped (4K60,
+/// 6 ms of drawing at 144 Hz). "In a moment" is drawn once. (Paused, or a picture: twice, as
+/// some of what a new picture brings is only seen to at the redraw after it.)
+fn redraw_for_mpv(ctx: &egui::Context, video_plays: bool) {
+    if video_plays {
+        ctx.request_repaint_after(std::time::Duration::from_nanos(1));
+    } else {
+        ctx.request_repaint();
+    }
+}
+
 /// Draw the picture for a wallpaper, if one was asked for (see WallpaperGrab).
 /// Only once the picture is showing as it is now (PicFrame::View): just after R
 /// or mirroring, mpv is still making the new one, and its old frame drawn in the
@@ -1489,7 +1506,7 @@ impl FluentMediaPlayer {
         // Spawn a thread that wakes egui whenever mpv signals a new frame
         std::thread::spawn(move || {
             while rx.recv().is_ok() {
-                ctx_clone.request_repaint();
+                redraw_for_mpv(&ctx_clone, VIDEO_PLAYS.load(std::sync::atomic::Ordering::Relaxed));
             }
         });
 
@@ -4143,6 +4160,7 @@ impl FluentMediaPlayer {
             }
         }
         self.link.want_info(self.show_info);
+        VIDEO_PLAYS.store(self.has_file && self.is_playing && !self.eof && !self.is_picture(), std::sync::atomic::Ordering::Relaxed);
 
         // ── Native window handle → taskbar progress + thumbnail buttons ───────
         if self.hwnd == 0 {
@@ -5625,7 +5643,51 @@ pub(crate) static TEST_FOLDER: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
+    use eframe::egui;
     use super::{denoise_suits, files_given, glide, just_ended, next_wake, picture_options, read_ahead, still_wake, wants_loop, zoom_after, Latest};
+
+    /// Each picture of a video playing has the window drawn once, not egui's usual twice
+    /// (the second waits for the screen as well, and the next picture came too late); and
+    /// one that comes while the window is being drawn isn't forgotten
+    #[test]
+    fn a_picture_of_a_video_is_one_redraw() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        let redraws = |video_plays: bool, during: bool| {
+            let ctx = egui::Context::default();
+            let asked = std::sync::Arc::new(AtomicU32::new(0));
+            let a = asked.clone();
+            ctx.set_request_repaint_callback(move |i| {
+                if i.delay < std::time::Duration::from_millis(1) {
+                    a.fetch_add(1, SeqCst);
+                }
+            });
+            // (the player also asks for a redraw a quarter of a second later, each time)
+            let draw = |news: bool| {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    if news {
+                        super::redraw_for_mpv(ui.ctx(), video_plays);
+                    }
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                });
+                out.textures_delta.clear();
+            };
+            (0..5).for_each(|_| draw(false));
+            asked.store(0, SeqCst);
+            if during {
+                draw(true);
+            } else {
+                super::redraw_for_mpv(&ctx, video_plays);
+            }
+            let mut n = 0;
+            while asked.swap(0, SeqCst) > 0 && n < 9 {
+                draw(false);
+                n += 1;
+            }
+            n
+        };
+        assert_eq!((redraws(true, false), redraws(true, true)), (1, 1), "playing");
+        assert_eq!((redraws(false, false), redraws(false, true)), (2, 2), "a picture, or paused: some things only show on the second");
+    }
 
     /// A JPEG is never repeated (see `wants_loop`); a GIF or WebP always is
     #[test]
