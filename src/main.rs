@@ -553,6 +553,8 @@ const WIN_BTN_H: f32 = 34.0;
 /// still lands on Close (it used to start a resize there instead). The buttons
 /// work everywhere else. (Not when maximised: then the buttons reach the edge.)
 const BTN_EDGE: f32 = 3.0;
+/// How wide the strip along the window's edges is that resizes it (see hit_edge)
+const RESIZE_EDGE: f32 = 6.0;
 /// What the Deinterlace switch sets: mpv's "auto" deinterlaces only frames the file
 /// marks as interlaced. "yes" ran a CPU deinterlacer on every frame of every video,
 /// progressive ones included, doubling the frame count. (mpv doesn't make "auto" its
@@ -771,6 +773,12 @@ struct FluentMediaPlayer {
     /// The drag along the seek bar has seeked to keyframes only (an exact seek
     /// follows when it ends)
     pub(crate) drag_rough: bool,
+    /// Another file opened during a drag along the seek bar (dragged to the end, the
+    /// next one starts): that drag is over, though the button is still down. Else
+    /// letting go sent the new file to the same place, its own end.
+    pub(crate) drag_over: bool,
+    /// The volume slider was held on the last frame it was drawn
+    pub(crate) vol_drag: bool,
     /// Wall-clock instant of last user activity, used for auto-hide
     last_mouse_move: std::time::Instant,
     has_file: bool,
@@ -1154,6 +1162,10 @@ impl FluentMediaPlayer {
             o.round_rects_to_pixels = false;
             o.round_line_segments_to_pixels = false;
         });
+        // egui's own Ctrl + and Ctrl - (everything on screen larger / smaller): off. The
+        // player has no use for them, and enlarged far enough, the seek bar's
+        // thumbnail no longer fitted across the window, which crashed the player.
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         // Text drawn as egui 0.27 drew it: newer egui "hints" letters (snaps their
         // strokes to whole pixels: harder, sharper edges), places them at quarter
         // pixels, and shades their edges differently. Off, off, and 0.27's shading.
@@ -1291,6 +1303,8 @@ impl FluentMediaPlayer {
             drop_cache: None,
             drop_anim: None,
             drag_rough: false,
+            drag_over: false,
+            vol_drag: false,
             last_mouse_move: std::time::Instant::now(),
             has_file: false,
             repaint_tx: tx,
@@ -1844,6 +1858,10 @@ impl FluentMediaPlayer {
             .then(|| (self.time_pos, self.duration, std::time::Instant::now()));
         self.time_pos = 0.0;
         self.seek_target = None;
+        if self.drag_frac.take().is_some() {
+            self.drag_rough = false;
+            self.drag_over = true;
+        }
         self.song_kbps_live = None;
         self.song_meta_ready = false;
         self.eof = false;
@@ -4205,6 +4223,8 @@ impl FluentMediaPlayer {
         let list_open = self.adjust_ui.playlist_open && self.playlist.is_some();
         let idle = self.last_mouse_move.elapsed().as_secs_f32();
         let settling = self.fs_settle.is_some_and(|t0| t0.elapsed().as_secs_f32() < FS_SETTLE);
+        // (taken each frame: the slider says so again while it's held)
+        let vol_drag = std::mem::take(&mut self.vol_drag);
         if !settling {
             self.fs_settle = None;
         }
@@ -4240,9 +4260,10 @@ impl FluentMediaPlayer {
             let over_bottom = inp.pointer.is_some_and(|p| p.y > screen.bottom() - bottom_h);
             let speed_menu = self.speed_menu || self.list_menu.is_some();
             // (setting up a clip: its ends are on the seek bar, so it stays)
-            // (and while its seek bar is being dragged: the pointer can wander up
-            // off the bar, and the bar must be there to see the drag end)
-            self.show_controls = speed_menu || list_open || self.clip.is_some() || self.drag_frac.is_some() || (armed && over_bottom);
+            // (and while its seek bar or volume slider is being dragged: the pointer
+            // can wander up off the bar, and the bar must be there to see the drag end)
+            self.show_controls =
+                speed_menu || list_open || self.clip.is_some() || self.drag_frac.is_some() || vol_drag || (armed && over_bottom);
             self.show_top = self.main_menu || (armed && over_top);
         } else if settling {
             self.show_controls = true;
@@ -4673,7 +4694,9 @@ impl FluentMediaPlayer {
         if let Some((t0, kind)) = self.seek_osd {
             if let Some(alpha) = osd_alpha(t0) {
                 let target = self.drag_frac.map_or(self.time_pos, |f| f as f64 * self.duration);
-                draw_seek_osd(ctx, kind, target, self.duration, self.accent, alpha);
+                // (a live stream's "length" is only what's been buffered: none shown)
+                let length = if self.live { 0.0 } else { self.duration };
+                draw_seek_osd(ctx, kind, target, length, self.accent, alpha);
                 ctx.request_repaint_after(std::time::Duration::from_millis(30));
             } else {
                 self.seek_osd = None;
@@ -4925,7 +4948,7 @@ struct Startup {
 fn hit_edge(p: Pos2, screen: Rect) -> Option<(egui::viewport::ResizeDirection, egui::CursorIcon)> {
     use egui::viewport::ResizeDirection as D;
     use egui::CursorIcon as C;
-    const EDGE: f32 = 6.0;
+    const EDGE: f32 = RESIZE_EDGE;
     const CORNER: f32 = 14.0;
 
     let (dl, dr) = (p.x - screen.left(), screen.right() - p.x);

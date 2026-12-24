@@ -61,12 +61,16 @@ pub(crate) fn elide(p: &egui::Painter, text: &str, font: FontId, color: Color32,
     p.layout_job(job)
 }
 
+/// The space a chapter title's box has beside its text (both sides together)
+const CHAPTER_PAD: f32 = 18.0;
+
 /// A chapter title in a box like a tooltip, `w` wide at `left`, its bottom at
 /// `bottom`: up to two centred lines, wrapped at words, then cut with "…"
 fn chapter_box(p: &egui::Painter, title: &str, left: f32, w: f32, bottom: f32, t: f32) {
     let col = TIP_TEXT.gamma_multiply(t);
-    let mut job = egui::text::LayoutJob::simple(title.to_owned(), FontId::proportional(12.5), col, (w - 18.0).max(10.0));
-    job.wrap = egui::text::TextWrapping { max_width: (w - 18.0).max(10.0), max_rows: 2, break_anywhere: false, overflow_character: Some('\u{2026}') };
+    let room = (w - CHAPTER_PAD).max(10.0);
+    let mut job = egui::text::LayoutJob::simple(title.to_owned(), FontId::proportional(12.5), col, room);
+    job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 2, break_anywhere: false, overflow_character: Some('\u{2026}') };
     job.halign = egui::Align::Center;
     let g = p.layout_job(job);
     let r = Rect::from_min_max(pos2(left, bottom - g.size().y - 10.0), pos2(left + w, bottom));
@@ -760,9 +764,9 @@ pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: 
                 if drag.hovered() {
                     app.blank_hover = true;
                 }
-                let pressed_on_edge = ctx
-                    .input(|i| i.pointer.press_origin())
-                    .is_some_and(|o| hit_edge(o, screen).is_some());
+                // (a maximised window has no resize edges: the very top drags too)
+                let pressed_on_edge = !maximized
+                    && ctx.input(|i| i.pointer.press_origin()).is_some_and(|o| hit_edge(o, screen).is_some());
                 if drag.drag_started_by(egui::PointerButton::Primary) && !pressed_on_edge {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
@@ -973,9 +977,8 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
             if bg.double_clicked() {
                 app.toggle_fullscreen(ctx);
             }
-            let pressed_on_edge = ctx
-                .input(|i| i.pointer.press_origin())
-                .is_some_and(|o| hit_edge(o, screen).is_some());
+            let pressed_on_edge = !app.is_maximized(ctx)
+                && ctx.input(|i| i.pointer.press_origin()).is_some_and(|o| hit_edge(o, screen).is_some());
             if bg.drag_started_by(egui::PointerButton::Primary) && !app.is_fullscreen && !pressed_on_edge {
                 ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
@@ -1025,8 +1028,13 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
 
             // A live stream: nothing to seek along, so the bar is simply full
             let live = app.live;
+            // (a drag ends with the file it began in: see drag_over)
+            if !ctx.input(|i| i.pointer.primary_down()) {
+                app.drag_over = false;
+            }
             let dragging = end_drag.is_none()
                 && !live
+                && !app.drag_over
                 && (seek.dragged_by(egui::PointerButton::Primary)
                     || (seek.is_pointer_button_down_on() && ctx.input(|i| i.pointer.primary_down())));
             // Seeking with the bar: the press seeks exactly there. Moving while
@@ -1191,7 +1199,8 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
                 }
                 // (no thumbnail: the box goes above the time instead)
                 if let (Some(title), false) = (&chapter, thumb_shown) {
-                    let w = p.layout_no_wrap(title.clone(), FontId::proportional(12.5), white).size().x + 16.0;
+                    // (1 px to spare, so a title that fits is never wrapped by a rounding)
+                    let w = p.layout_no_wrap(title.clone(), FontId::proportional(12.5), white).size().x + CHAPTER_PAD + 1.0;
                     let bw = w.min(thumbs::THUMB_W);
                     let bx = (k0 + kw * f - bw / 2.0).clamp(screen.left() + 8.0, screen.right() - 8.0 - bw);
                     chapter_box(&p, title, bx, bw, r.top() - 5.0, t);
@@ -1285,6 +1294,7 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
             // (the left button only, as the seek bar)
             let held = vresp.dragged_by(egui::PointerButton::Primary)
                 || (vresp.is_pointer_button_down_on() && ctx.input(|i| i.pointer.primary_down()));
+            app.vol_drag = held;
             if held {
                 if let Some(pos) = vresp.interact_pointer_pos() {
                     let mut v = ((pos.x - vl) / vw).clamp(0.0, 1.0) as f64 * VOL_MAX;
@@ -1296,6 +1306,7 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
                         mute_morph_set(ctx, false);
                     }
                     app.volume_osd = Some(std::time::Instant::now());
+                    app.seek_osd = None; // (they show in the same place)
                 }
             }
             // (muting, the level slides to nothing; unmuting, back)
@@ -1585,7 +1596,8 @@ pub(crate) fn draw_seek_osd(ctx: &egui::Context, kind: SeekOsd, target: f64, dur
             (secs >= 0.0, if a < 60.0 { format!("{sign}{} sec", a.round()) } else { format!("{sign}{}", fmt_time(a)) })
         }
     };
-    let frac = if duration > 0.0 { (target / duration) as f32 } else { 0.0 };
+    // (no length, a live stream: full, like the seek bar's then)
+    let frac = if duration > 0.0 { (target / duration) as f32 } else { 1.0 };
     let screen = ctx.viewport_rect();
     let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("osd")));
     let white = Color32::WHITE.gamma_multiply(alpha);
@@ -2342,9 +2354,9 @@ pub(crate) fn picture_arrow_rect(screen: Rect, left: bool) -> Rect {
 /// picture already, unseen; letting go on it shows it, letting go elsewhere
 /// forgets it (see step_press)
 fn step_clicks(app: &mut FluentMediaPlayer, ctx: &egui::Context, resp: &egui::Response, delta: isize) {
-    let (pressed, released, from, at) =
-        ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.press_origin(), i.pointer.latest_pos()));
-    if pressed && from.is_some_and(|p| resp.rect.contains(p)) {
+    let (pressed, released, at) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.latest_pos()));
+    // (the press is its own, not one on a menu or panel lying over it)
+    if pressed && resp.is_pointer_button_down_on() {
         app.step_press(delta, resp.id);
     }
     if released && app.step_pressed(resp.id) {
@@ -2361,6 +2373,10 @@ pub(crate) fn draw_picture_arrows(app: &mut FluentMediaPlayer, ctx: &egui::Conte
         return;
     }
     let screen = ctx.viewport_rect();
+    // (the strip along the window's edge resizes the window, see hit_edge: it isn't
+    // the arrow's, or resizing went to another picture as well. In full screen or
+    // maximised there's none, and the arrow reaches the screen's edge.)
+    let edge = if app.is_fullscreen || app.is_maximized(ctx) { 0.0 } else { RESIZE_EDGE };
     for (delta, left) in [(-1_isize, true), (1, false)] {
         let id = egui::Id::unique(("picture_arrow", left));
         // (not on the side the playlist is open on). Its hover shading is
@@ -2381,7 +2397,13 @@ pub(crate) fn draw_picture_arrows(app: &mut FluentMediaPlayer, ctx: &egui::Conte
         egui::Area::new(id).constrain(false).order(egui::Order::Foreground).fixed_pos(r.min).show(ctx, |ui| {
             // (a drag that starts on it is its own: not passed on to the picture
             // underneath, which would move it or the window)
-            let resp = ui.interact(r, id.with("hit"), Sense::click_and_drag());
+            let mut hit_r = r;
+            if left {
+                hit_r.min.x += edge;
+            } else {
+                hit_r.max.x -= edge;
+            }
+            let resp = ui.interact(hit_r, id.with("hit"), Sense::click_and_drag());
             let hot = resp.hovered();
             let a = ctx.animate_bool_with_time(id, hot, 0.12);
             // (the usual arrow over them, not the pointing hand)
