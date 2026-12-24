@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontFamily, FontId, Pos2, Rect, Sense, Stroke};
-use libmpv2::{Mpv, render::{mpv_render_update, RenderContext, OpenGLInitParams, RenderParam, RenderParamApiType}};
+use libmpv2::Mpv;
 use egui_glow::glow::{self, HasContext};
 mod adjust;
 mod glass;
@@ -18,6 +18,7 @@ mod visualizer;
 mod fonts;
 mod pace;
 mod quality;
+mod render;
 use settings::*;
 use files::*;
 use controls::*;
@@ -25,6 +26,7 @@ use menus::*;
 use online::*;
 
 use mpv_link::{yn, InfoRow, MpvLink, VideoKind};
+use render::Renderer;
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::{Arc, Mutex};
@@ -59,7 +61,7 @@ unsafe extern "system" {
 thread_local! {
     /// How long mpv's last render calls took (smoothed), shown in the info overlay
     static RENDER_MS: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
-    static TLS_RENDER_CTX: RefCell<Option<RenderContext<'static>>> = const { RefCell::new(None) };
+    static TLS_RENDER_CTX: RefCell<Option<Renderer>> = const { RefCell::new(None) };
     /// The last video frame mpv drew, kept so it can be shown again without asking
     /// mpv to redraw it (see `paint_video`)
     static VIDEO_TARGET: RefCell<Option<VideoTarget>> = const { RefCell::new(None) };
@@ -103,13 +105,13 @@ impl VideoTarget {
 /// which with a fast mouse meant hundreds of full redraws a second.
 ///
 /// Pictures are drawn differently, see PIC_FRAME.
-unsafe fn paint_video(gl: &glow::Context, rc: &mut RenderContext<'static>, x: i32, y: i32, w: i32, h: i32) -> bool {
+unsafe fn paint_video(gl: &glow::Context, rc: &Renderer, x: i32, y: i32, w: i32, h: i32) -> bool {
     if w <= 0 || h <= 0 {
         return false;
     }
     // Acknowledge mpv's update (its docs ask for this after every update callback);
     // it says whether mpv has a new picture for us
-    let new_frame = rc.update().map_or(true, |f| f & mpv_render_update::Frame != 0);
+    let new_frame = rc.new_frame();
     if new_frame {
         PIC_NEW.with(|p| p.set(true));
     }
@@ -120,6 +122,27 @@ unsafe fn paint_video(gl: &glow::Context, rc: &mut RenderContext<'static>, x: i3
             return drew;
         }
         // (no texture for it on this PC: drawn by mpv like a video frame)
+    }
+    // A picture is opening: mpv has the one just left drawn once more as it closes it,
+    // then the new one, and neither shows from here (the last one stays up, and the
+    // new one is drawn into its own texture). Taken without drawing them, for speed.
+    if matches!(frame, PicFrame::Keep(true) | PicFrame::Blank) {
+        if new_frame {
+            rc.take();
+            WIN_MISSED.with(|m| m.set(true));
+        }
+        if (matches!(frame, PicFrame::Keep(_)) || WIN_STALE.with(|s| s.get())) && draw_last_picture(gl, (x, y, w, h)) {
+            return false;
+        }
+        if matches!(frame, PicFrame::Blank) {
+            let (r, g, b) = PICTURE_GREY;
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(x, y, w, h);
+            gl.clear_color(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            gl.disable(glow::SCISSOR_TEST);
+            return false;
+        }
     }
     VIDEO_TARGET.with(|t| {
         let mut t = t.borrow_mut();
@@ -144,18 +167,19 @@ unsafe fn paint_video(gl: &glow::Context, rc: &mut RenderContext<'static>, x: i3
             if x != 0 || y != 0 {
                 return false;
             }
-            let _ = rc.render::<*mut std::os::raw::c_void>(0, w, h, true);
+            rc.draw(0, w, h);
             return true;
         };
         // The size is part of the picture too: a resize always redraws
         let size_changed = VIDEO_SIZE.with(|s| s.replace((w, h)) != (w, h));
-        let drew = fresh || new_frame || size_changed;
+        let drew = fresh || new_frame || size_changed || WIN_MISSED.with(|m| m.get());
         if drew {
-            let _ = rc.render::<*mut std::os::raw::c_void>(v.fbo.0.get() as i32, w, h, true);
+            rc.draw(v.fbo.0.get() as i32, w, h);
             if new_frame {
                 WIN_FRAMES.with(|f| f.set(f.get().wrapping_add(1)));
             }
             WIN_STALE.with(|s| s.set(false));
+            WIN_MISSED.with(|m| m.set(false));
         }
         if new_frame {
             VIDEO_STALE.with(|s| s.set(false));
@@ -163,17 +187,8 @@ unsafe fn paint_video(gl: &glow::Context, rc: &mut RenderContext<'static>, x: i3
         // The picture just left stays as it was until the next file shows
         // (see PicFrame::Keep), and so does a picture whose texture is newer
         // than what's here
-        if (matches!(frame, PicFrame::Keep) || WIN_STALE.with(|s| s.get())) && draw_last_picture(gl, (x, y, w, h)) {
+        if (matches!(frame, PicFrame::Keep(_)) || WIN_STALE.with(|s| s.get())) && draw_last_picture(gl, (x, y, w, h)) {
             return drew;
-        }
-        if matches!(frame, PicFrame::Blank) {
-            let (r, g, b) = PICTURE_GREY;
-            gl.enable(glow::SCISSOR_TEST);
-            gl.scissor(x, y, w, h);
-            gl.clear_color(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0);
-            gl.clear(glow::COLOR_BUFFER_BIT);
-            gl.disable(glow::SCISSOR_TEST);
-            return true;
         }
         // (the picture's texture is done with: its memory back)
         PIC_TARGET.with(|p| {
@@ -200,7 +215,7 @@ unsafe fn paint_video(gl: &glow::Context, rc: &mut RenderContext<'static>, x: i3
 /// to the window, stretched. (mpv's own zoom cuts the picture to the window in
 /// whole pixels of the picture: zoomed far in, it moved in visible jumps, and
 /// every step drew everything again.) None: no texture could be made.
-unsafe fn paint_picture(gl: &glow::Context, rc: &mut RenderContext<'static>, area: (i32, i32, i32, i32), v: PicView) -> Option<bool> {
+unsafe fn paint_picture(gl: &glow::Context, rc: &Renderer, area: (i32, i32, i32, i32), v: PicView) -> Option<bool> {
     let (_, _, w, h) = area;
     let (pw, ph) = (v.size.0.max(1.0), v.size.1.max(1.0));
     let max = MAX_TEX.with(|m| {
@@ -262,11 +277,12 @@ unsafe fn paint_picture(gl: &glow::Context, rc: &mut RenderContext<'static>, are
         let drew = pending || changed || p.drawn != (tw, th);
         if drew {
             gl.disable(glow::SCISSOR_TEST);
-            let _ = rc.render::<*mut std::os::raw::c_void>(p.t.fbo.0.get() as i32, tw, th, true);
+            rc.draw(p.t.fbo.0.get() as i32, tw, th);
             p.drawn = (tw, th);
             p.scale = s;
             p.size = v.size;
             PIC_NEW.with(|n| n.set(false));
+            WIN_MISSED.with(|m| m.set(false));
             PIC_WAIT.with(|t| t.set(None));
         }
         // (drawn at the zoom's own size: copied pixel for pixel)
@@ -356,7 +372,7 @@ fn video_callback(rect: Rect) -> egui::PaintCallback {
             // Render at the real pixel size so HiDPI scaling stays correct
             let vp = info.viewport_in_pixels();
             let started = std::time::Instant::now();
-            let drew = TLS_RENDER_CTX.with(|c| match c.borrow_mut().as_mut() {
+            let drew = TLS_RENDER_CTX.with(|c| match c.borrow().as_ref() {
                 Some(rc) => unsafe { paint_video(painter.gl(), rc, vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px) },
                 None => false,
             });
@@ -374,8 +390,9 @@ fn video_callback(rect: Rect) -> egui::PaintCallback {
 enum PicFrame {
     /// As mpv draws it, like a video frame (videos; a picture whose size isn't known yet)
     Off,
-    /// The picture just left, as it was, while the next file opens
-    Keep,
+    /// The picture just left, as it was, while the next file opens (true: another
+    /// picture)
+    Keep(bool),
     /// The picture, from its own texture
     View(PicView),
     /// Just the grey background: a picture opening whose size isn't known yet
@@ -427,6 +444,8 @@ thread_local! {
     static PIC_WAIT: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
     /// The video texture is older than the picture shown since
     static WIN_STALE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// mpv has given a frame that wasn't drawn for the window (see `paint_video`)
+    static WIN_MISSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many new frames from mpv the video texture has had
     static WIN_FRAMES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The graphics card's largest texture (0: not asked yet)
@@ -453,7 +472,7 @@ static WALLPAPER_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// Only once the picture is showing as it is now (PicFrame::View): just after R
 /// or mirroring, mpv is still making the new one, and its old frame drawn in the
 /// new shape came out squashed; the request waits for it meanwhile.
-unsafe fn grab_for_wallpaper(gl: &glow::Context, rc: &mut RenderContext<'static>) {
+unsafe fn grab_for_wallpaper(gl: &glow::Context, rc: &Renderer) {
     let PicFrame::View(v) = PIC_FRAME.with(|p| p.get()) else { return };
     let Some(req) = WALLPAPER_GRAB.lock().ok().and_then(|mut g| g.take()) else { return };
     // Its own size as shown; smaller only past what the graphics card takes, or
@@ -470,7 +489,7 @@ unsafe fn grab_for_wallpaper(gl: &glow::Context, rc: &mut RenderContext<'static>
         // (drawn as the picture's own texture is, see paint_picture: then the
         // texture's first row is the picture's bottom row)
         gl.disable(glow::SCISSOR_TEST);
-        let _ = rc.render::<*mut std::os::raw::c_void>(t.fbo.0.get() as i32, w, h, true);
+        rc.draw(t.fbo.0.get() as i32, w, h);
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.fbo));
         gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
         let mut buf = vec![0u8; w as usize * h as usize * 4];
@@ -657,6 +676,11 @@ fn needs_flatten(path: &str) -> bool {
 ///   reader is named instead (which also skips mpv's format check);
 /// - that reader takes the file for a short video, and went on to the grey
 ///   picture a second later, so only the first frame is shown.
+///
+/// FFmpeg's first look at a file is skipped (probe-info=no): it reads a picture
+/// through, and for most kinds decodes it, only to do it all again to show it. Not for
+/// a WebP or PNG that moves: it's how mpv knows how many frames they have, and the
+/// player that they move (see `pic_animated`).
 fn picture_options(path: &str) -> &'static str {
     let jpeg = has_ext(path, &["jpg", "jpeg", "jpe", "jfif"])
         && std::fs::File::open(path)
@@ -666,9 +690,11 @@ fn picture_options(path: &str) -> &'static str {
             })
             .is_ok_and(|b| b == [0xFF, 0xD8]);
     if jpeg {
-        "demuxer-lavf-format=jpeg_pipe,frames=1"
-    } else {
+        "demuxer-lavf-format=jpeg_pipe,frames=1,demuxer-lavf-probe-info=no"
+    } else if files::may_move(path) {
         "demuxer-lavf-probescore=25"
+    } else {
+        "demuxer-lavf-probescore=25,demuxer-lavf-probe-info=no"
     }
 }
 
@@ -2327,7 +2353,7 @@ impl FluentMediaPlayer {
     /// goes)
     fn pic_frame(&self, area: Rect) -> PicFrame {
         if self.hold.is_some() || self.preload.is_some() {
-            return PicFrame::Keep;
+            return PicFrame::Keep(self.preload.is_some() || self.is_picture());
         }
         // (mpv says when it's showing a file; and in case it never says, after a moment)
         let showing = self.restarted_here() || self.pic_since.elapsed().as_secs_f32() > 0.5;
@@ -3198,7 +3224,7 @@ impl FluentMediaPlayer {
         self.load_picture(&path);
         self.preload = Some(Preload { path, delta, source, restarts });
         // (this frame too: the picture was already set to be drawn from mpv)
-        PIC_FRAME.with(|p| p.set(PicFrame::Keep));
+        PIC_FRAME.with(|p| p.set(PicFrame::Keep(true)));
     }
 
     /// Whether the button `source` has a picture opening ahead (see step_press)
@@ -4089,21 +4115,11 @@ impl FluentMediaPlayer {
 
         // ── Initialize mpv OpenGL render context once GL is ready ─────────────
         if !self.render_ctx_initialized && frame.gl().is_some() {
-            let init_params = OpenGLInitParams {
-                get_proc_address: gl_proc_address,
-                ctx: std::ptr::null_mut::<std::os::raw::c_void>(),
-            };
-            let params = vec![
-                RenderParam::ApiType(RenderParamApiType::OpenGl),
-                RenderParam::InitParams(init_params),
-            ];
-            let mpv_ref = unsafe {
-                std::mem::transmute::<&Mpv, &'static Mpv>(&*self.mpv.lock().unwrap())
-            };
-            if let Ok(mut rc) = mpv_ref.create_render_context(params) {
+            let rc = Renderer::new(&self.mpv.lock().unwrap());
+            if let Some(rc) = rc {
                 // Register mpv's frame-update callback → send wakeup to our repaint thread
                 let tx = self.repaint_tx.clone();
-                rc.set_update_callback(move || { let _ = tx.try_send(()); });
+                rc.on_update(move || { let _ = tx.try_send(()); });
                 TLS_RENDER_CTX.with(|c| *c.borrow_mut() = Some(rc));
                 self.render_ctx_initialized = true;
             }
@@ -5310,7 +5326,41 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::glide;
+    use super::{glide, picture_options};
+
+    /// mpv's first look at a file is skipped for pictures, but not for ones that may
+    /// move: it finds out how many frames they have
+    #[test]
+    fn only_moving_pictures_are_looked_through_first() {
+        let dir = std::env::temp_dir().join(format!("rmp-options-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let looks = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            !picture_options(&p.to_string_lossy()).contains("demuxer-lavf-probe-info=no")
+        };
+        // (a PNG: its header, and after it `more`)
+        let png = |more: &[&[u8; 4]]| {
+            let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0crc_".to_vec();
+            for kind in more {
+                b.extend([0, 0, 0, 0]);
+                b.extend(*kind);
+                b.extend(b"crc_");
+            }
+            b
+        };
+        assert!(!looks("a.jpg", b"\xFF\xD8\xFF\xE0"));
+        assert!(!looks("a.gif", b"GIF89a"));
+        assert!(!looks("a.bmp", b"BM"));
+        assert!(!looks("a.png", &png(&[b"gAMA", b"IDAT"])));
+        assert!(looks("b.png", &png(&[b"acTL", b"IDAT"])));
+        assert!(looks("c.png", &png(&[b"gAMA"]))); // (can't tell)
+        assert!(!looks("a.webp", b"RIFF\x20\0\0\0WEBPVP8 \x0a\0\0\0"));
+        assert!(!looks("b.webp", b"RIFF\x20\0\0\0WEBPVP8X\x0a\0\0\0\x10\0\0\0\0\0\0\0\0\0"));
+        assert!(looks("c.webp", b"RIFF\x20\0\0\0WEBPVP8X\x0a\0\0\0\x12\0\0\0\0\0\0\0\0\0"));
+        assert!(!picture_options("archive://C%3A/a.zip|/a.png").contains("probe-info"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_time_shown_starts_where_the_video_is() {

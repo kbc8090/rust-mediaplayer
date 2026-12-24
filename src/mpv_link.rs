@@ -1214,6 +1214,24 @@ mod tests {
         assert!(readings(0.3) >= 6);
     }
 
+    /// A picture opened without mpv's first look at it (see `picture_options`) is
+    /// known by its size when mpv says it's showing. (The real mpv.)
+    #[test]
+    fn a_pictures_size_is_known_at_once() {
+        // (48 x 32, grey, uncompressed)
+        let mut bmp = b"BM\x36\x12\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0\x30\0\0\0\x20\0\0\0\x01\0\x18\0".to_vec();
+        bmp.resize(54, 0);
+        bmp.resize(54 + 48 * 3 * 32, 0x80);
+        let file = std::env::temp_dir().join(format!("rmp-test-{}.bmp", std::process::id()));
+        std::fs::write(&file, bmp).unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let m = test_mpv();
+        m.command("loadfile", &[&path, "replace", "-1", crate::picture_options(&path)]).unwrap();
+        wait_for(&|| matches!(m.wait_event(0.1), Some(Ok(libmpv2::events::Event::PlaybackRestart))));
+        assert_eq!((m.get_property::<i64>("width"), m.get_property::<i64>("height")), (Ok(48), Ok(32)));
+        let _ = std::fs::remove_file(&file);
+    }
+
     /// Why a link didn't open is known (and that it didn't, at once), though mpv's
     /// yt-dlp script throws the answer away as the file ends. (The real mpv, with a
     /// small script in that one's place.)

@@ -427,18 +427,59 @@ fn heif_meta_grid_turn(meta: &[u8]) -> Option<GridView> {
 /// a file inside an archive or online, or one that can't be read or
 /// understood: it may.
 pub(crate) fn may_have_alpha(path: &str) -> bool {
-    use std::io::Read;
     let png = has_ext(path, &["png"]);
     if !(png || has_ext(path, &["webp"])) || !on_disk(path) {
         return true;
     }
-    let Ok(file) = std::fs::File::open(path) else { return true };
-    let mut head = Vec::with_capacity(64 * 1024);
-    if file.take(64 * 1024).read_to_end(&mut head).is_err() {
-        return true;
-    }
+    let Some(head) = head_of(path) else { return true };
     let says = if png { png_alpha(&head) } else { webp_alpha(&head) };
     says.unwrap_or(true)
+}
+
+/// The file's first 64 KB
+fn head_of(path: &str) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut head = Vec::with_capacity(64 * 1024);
+    std::fs::File::open(path).ok()?.take(64 * 1024).read_to_end(&mut head).ok()?;
+    Some(head)
+}
+
+/// Whether a picture is a moving WebP or PNG, as far as its first bytes tell; one
+/// inside an archive or online, or that can't be understood: it may be. (Not asked of
+/// a GIF: mpv knows its frames either way.)
+pub(crate) fn may_move(path: &str) -> bool {
+    let png = has_ext(path, &["png"]);
+    if !(png || has_ext(path, &["webp"])) {
+        return false;
+    }
+    let head = if on_disk(path) { head_of(path) } else { None };
+    head.and_then(|b| if png { png_moves(&b) } else { webp_moves(&b) }).unwrap_or(true)
+}
+
+/// A moving PNG has an acTL chunk somewhere before its picture data. None: not a PNG,
+/// or that starts further in than `b` reaches.
+fn png_moves(b: &[u8]) -> Option<bool> {
+    if b.get(..8)? != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let mut i = 8;
+    loop {
+        let len = u32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?) as usize;
+        match b.get(i + 4..i + 8)? {
+            b"acTL" => return Some(true),
+            b"IDAT" => return Some(false),
+            _ => i = i.checked_add(12 + len)?,
+        }
+    }
+}
+
+/// A moving WebP says so in its first chunk (VP8X); the plain kinds can't move. None:
+/// not a WebP.
+fn webp_moves(b: &[u8]) -> Option<bool> {
+    if b.get(..4)? != b"RIFF" || b.get(8..12)? != b"WEBP" {
+        return None;
+    }
+    Some(b.get(12..16)? == b"VP8X" && b.get(20)? & 0x02 != 0)
 }
 
 /// A PNG's chunks up to its picture data: IHDR's colour type 3, 4 or 6

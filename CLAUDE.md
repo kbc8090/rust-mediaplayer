@@ -30,7 +30,8 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
 - **Mockups first** for anything visual (icons, layout, colours): show
   options and let him pick before building.
 - **He tests on:** Windows 10, AMD Radeon RX 570 (OpenGL driver quirks, see
-  below), 1080p 144 Hz screen, files on an old hard disk.
+  below), 1080p 144 Hz screen, files on an old hard disk. Processor: a Xeon X5675
+  (2010, no AVX / AVX2), so never libmpv's "v3" builds: the player wouldn't start.
 - **Don't add:** a log file, a recent-files list or any history (privacy), or
   extra files beside the .exe unless needed. Video comes first; pictures and
   music are second.
@@ -45,6 +46,7 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
 - `src/mpv_link.rs`: the mpv thread (every mpv call except drawing).
 - `src/taskbar.rs`: Win32: taskbar buttons and badges, full screen, window
   placement, single instance, file-type registration, cursors.
+- `src/render.rs`: mpv's drawing calls for the main picture (its render API).
 - `src/pace.rs`: smooth motion on a second screen: waiting for its refresh.
 - `src/quality.rs`: changing an online video's quality while it plays (mpv's side).
 - `src/files.rs`: which files open, folder listing and sorting, playlists,
@@ -68,6 +70,15 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   the file starts with FF D8). Newer FFmpeg's `jpeg_mpf` reader cuts off the
   bottom of phone photos (green bar), and phone photos hide a second
   "gain map" picture that mpv would otherwise switch to after a second.
+- **Going from picture to picture (Dec 2026, Kyle: no preloading, no other decoder):**
+  FFmpeg's first look at a file is skipped (`demuxer-lavf-probe-info=no` in
+  `picture_options`): it read each picture twice (open + decode, 12 MP: PNG 334 → 131
+  ms, WebP 210 → 110, AVIF 108 → 47, JPEG XL 283 → 75, JPEG 82 → 67). Not for moving
+  WebP / PNG (`may_move`): without it mpv doesn't know their number of frames. And of
+  the three drawings per step only the one shown is made (`Renderer::take`). Measured,
+  no gain: threads, `vd-lavc-fast`, direct rendering, reading the file in one go;
+  JPEGs at half size (`lowres`): 5%. What's left is mpv's decoding itself. Timing
+  steps under Wine: open files by their full path (a short one waits 1.5 s).
 - **PNG/WebP with transparency:** flattened onto the grey background by a
   video filter first. The AMD driver speckled RGBA pictures without it.
 - **Grey background** for pictures: #2B2C30.
