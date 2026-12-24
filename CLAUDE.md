@@ -255,7 +255,8 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   of drawing, 144 Hz, Tab open). Tab's "redraws/s" averages speeds: uneven redraws read too
   high, so it's no count. Also tried for that link: Google's decoder (`vd=libvpx-vp9`), 21 a
   second in the player against 29; the missing AVX costs FFmpeg's nothing here (57 / 56 ms a
-  picture). If it still drops: Tab's A/V climbing means decoding, at 0 the drawing.
+  picture). On his PC that section went from about 800 dropped to 300; he watches it in 1440p60
+  now (his choice). Should it come up again: Tab's A/V climbing means decoding, at 0 the drawing.
 - **A clip stuttering only when opened cold (Dec 2026):** its sound starts 1.3 s after its
   picture (saved before 476a179). With sound, starting that hides a slow first drawing; here,
   or with no sound at all, the clock runs at once and a player just started drops 9 (0.15 s
