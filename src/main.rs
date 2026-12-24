@@ -770,6 +770,9 @@ struct FluentMediaPlayer {
     /// while the same files are dragged (a folder is looked through on disk)
     pub(crate) drop_cache: Option<(Vec<String>, Option<controls::DropPreview>)>,
     pub(crate) drop_anim: Option<(controls::DropPreview, std::time::Instant)>,
+    /// What the time shown is running on for between mpv's readings (its path; "":
+    /// nothing moves), see glide
+    bar_on: String,
     /// The drag along the seek bar has seeked to keyframes only (an exact seek
     /// follows when it ends)
     pub(crate) drag_rough: bool,
@@ -1305,6 +1308,7 @@ impl FluentMediaPlayer {
             drop_seen: None,
             drop_cache: None,
             drop_anim: None,
+            bar_on: String::new(),
             drag_rough: false,
             drag_over: false,
             vol_drag: false,
@@ -3786,19 +3790,23 @@ impl FluentMediaPlayer {
                 }
             }
             if now >= self.hold_until {
-                // The mpv thread reads the time only ~10x a second. While playing,
-                // move on by the elapsed time every frame and ease toward mpv's value,
-                // so the seek bar glides instead of jumping in 100 ms steps.
-                let playing = !snap.paused && !snap.eof;
+                // The mpv thread reads the time only ~10x a second: in between, the
+                // seek bar glides on. Not before the video really moves: counting
+                // while it was still opening, the bar was up to 0.3 s ahead when it
+                // started, and stood still or slipped back (seen in short clips).
+                let playing = !snap.paused && !snap.eof && snap.moving;
+                let gliding = playing && self.bar_on == snap.path;
+                if !playing {
+                    self.bar_on.clear();
+                } else if !gliding {
+                    self.bar_on.clone_from(&snap.path);
+                }
                 let age = snap.taken.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
                 let target = if playing { snap.time_pos + age * self.speed } else { snap.time_pos };
                 if seek_waiting {
                     // (moved on above)
-                } else if playing && (target - self.time_pos).abs() < 0.5 {
-                    self.time_pos += dt * self.speed;
-                    self.time_pos += (target - self.time_pos) * 0.15;
                 } else {
-                    self.time_pos = target;
+                    self.time_pos = glide(self.time_pos, target, dt * self.speed, gliding);
                 }
                 // (a live stream's "duration" is only what's buffered so far, and
                 // moves: the time isn't held to it)
@@ -4959,6 +4967,17 @@ struct Startup {
     fonts: std::thread::JoinHandle<(egui::FontDefinitions, CaptionFont, fonts::StartFonts)>,
 }
 
+/// Where the time shown goes in `step` seconds of playing, `target` being where mpv
+/// is: gliding on with a little of what's between them, or straight there
+fn glide(shown: f64, target: f64, step: f64, gliding: bool) -> f64 {
+    if gliding && (target - shown).abs() < 0.5 {
+        let on = shown + step;
+        on + (target - on) * 0.15
+    } else {
+        target
+    }
+}
+
 // ── Window edge resizing ──────────────────────────────────────────────────────
 /// Which resize edge/corner (if any) the pointer is on, with its cursor icon
 fn hit_edge(p: Pos2, screen: Rect) -> Option<(egui::viewport::ResizeDirection, egui::CursorIcon)> {
@@ -5287,4 +5306,20 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(FluentMediaPlayer::new(cc, Startup { settings, window, files: arg_files, fonts })))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::glide;
+
+    #[test]
+    fn the_time_shown_starts_where_the_video_is() {
+        // The file took 0.44 s to open, and mpv is at 0.23 s: not 0.4
+        assert_eq!(glide(0.2, 0.23, 0.25, false), 0.23);
+        // Playing: on by the time that went by, and a little nearer to mpv's
+        let next = glide(10.0, 10.05, 0.007, true);
+        assert!(next > 10.007 && next < 10.05, "{next}");
+        // (a jump: straight there)
+        assert_eq!(glide(10.0, 60.0, 0.007, true), 60.0);
+    }
 }

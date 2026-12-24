@@ -142,6 +142,12 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   kind / size on the right in an accent tag like a song's "MP3" (Kyle didn't
   like it). Open, Kyle living with it first: no top fade for pictures, with
   the window buttons glowing too (mocked up; he leaned "leave it").
+- **Asking mpv for its state (Dec 2026, Kyle: not more often than needed):** ten times
+  a second while playing (0.2 ms each, 0.2% of a core), twice a second while paused,
+  on a still picture or with nothing open; a click, key or mpv's "playing again" is
+  read at once. The seek bar glides on in between, but only once mpv really plays
+  (`Snapshot::moving`): counting while a file was still opening put it 0.3 s ahead,
+  a visible jump in short clips.
 - **No crash.log:** the panic message box only (the no-log-file rule).
 - **Font (Dec 2026, Kyle's pick "A" from a mockup):** main menu → Font: a list of
   the 7 built-in fonts (Golos default; Bricolage Grotesque, Inter, Figtree,
@@ -208,6 +214,12 @@ remade when two frosted panels of different sizes show together.
 - **Choosing streams:** `+hasaud` stands before the sound codec (else YouTube's
   360p file with its own sound won, whatever sound was picked); for clips WebM
   comes first only among streams of the same size.
+- **Clips are cut twice** (Dec 2026): a copy's picture can only start at a key frame,
+  and straight from the source picture and sound started seconds apart (online: the
+  sound late, measured 2.3-5.7 s; .ts / .m2ts / .mpg: the picture late). So 12 s more
+  than picked is fetched (`CLIP_LEAD`), and the clip is the last part of that
+  (`Stretch::Last`). It still starts up to one key frame early (YouTube: 2-5 s):
+  exactly the times picked would need re-encoding.
 - **ffmpeg.exe's decoders** (4.3 MB instead of 2.9): .ts / HLS, .mpg, .flv and .aac
   keep the picture's size and the sound's rate inside the video and sound
   themselves, and without them no .mp4 / .mkv can be written. The build's test

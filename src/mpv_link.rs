@@ -30,6 +30,9 @@ pub struct Snapshot {
     pub duration: f64,
     pub volume: f64,
     pub paused: bool,
+    /// It really plays: pictures (or sound) are moving on. Not while a file is still
+    /// opening, though it isn't paused then either.
+    pub moving: bool,
     pub muted: bool,
     pub eof: bool,
     /// Displayed video size (0 for audio-only / nothing loaded)
@@ -232,6 +235,7 @@ impl MpvLink {
                 }
             }
         }
+        let (tx, rx) = mpsc::channel();
         // mpv's events, on a thread of their own (only two things are listened
         // for: a file's first picture being ready, see PLAYBACK_RESTARTS and
         // RESTART, and a file that doesn't open, see listen_for_failures). mpv
@@ -241,6 +245,7 @@ impl MpvLink {
             // just ends)
             let events: &'static Mpv = unsafe { std::mem::transmute::<&Mpv, &'static Mpv>(&*guard) };
             listen_for_failures(events);
+            let wake = tx.clone();
             let _ = std::thread::Builder::new().name("mpv-events".into()).spawn(move || loop {
                 match events.wait_event(1.0) {
                     Some(Ok(libmpv2::events::Event::PlaybackRestart)) => {
@@ -256,6 +261,8 @@ impl MpvLink {
                             *RESTART.lock().unwrap_or_else(|e| e.into_inner()) = (path, w, h, rotate);
                         }
                         PLAYBACK_RESTARTS.fetch_add(1, Ordering::Relaxed);
+                        // (the position now, for the seek bar)
+                        let _ = wake.send(Job::Wake);
                     }
                     Some(Ok(libmpv2::events::Event::Deprecated(e))) if e.event_id as u32 == EVENT_HOOK && !e.data.is_null() => {
                         let id = unsafe { (*e.data.cast::<HookEvent>()).id };
@@ -266,7 +273,6 @@ impl MpvLink {
                 }
             });
         }
-        let (tx, rx) = mpsc::channel();
         let state = Arc::new(Mutex::new(Arc::new(Snapshot::default())));
         let want_info = Arc::new(AtomicBool::new(false));
         let want_devices = Arc::new(AtomicBool::new(false));
@@ -329,6 +335,10 @@ impl MpvLink {
 /// (height / shrink ratio) into mpv's shaders, forcing a recompile per new size.
 const RESIZE_SETTINGS: [(&str, &str); 2] = [("dither-depth", "no"), ("correct-downscaling", "no")];
 
+/// How long after the last thing asked of mpv its state is still read as often as
+/// while playing (a jump while paused takes a moment to show)
+const REST_AFTER: Duration = Duration::from_millis(1500);
+
 fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, state: Arc<Mutex<Arc<Snapshot>>>, want_info: Arc<AtomicBool>, want_devices: Arc<AtomicBool>, lite: bool) {
     let mut resize_saved: Option<Vec<(String, String)>> = None;
     let mut dev = DeviceState::default();
@@ -353,11 +363,16 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
     // Changing a link's quality, and how soon that has something to do
     let mut quality = crate::quality::Switcher::new();
     let mut quality_next: Option<Duration> = None;
+    // Nothing moves by itself (paused, a picture, or nothing open), and since when nothing has
+    // been asked of mpv
+    let mut resting = false;
+    let mut last_job = Instant::now();
     loop {
         // Wait for work, or refresh the snapshot every 100 ms (25 ms just after a
-        // file was opened)
+        // file was opened; twice a second is plenty while nothing moves)
         let quick = quick_until.is_some_and(|t| Instant::now() < t);
-        let tick = Duration::from_millis(if quick { 25 } else { 100 });
+        let rest = resting && last_job.elapsed() > REST_AFTER;
+        let tick = Duration::from_millis(if quick { 25 } else if rest { 500 } else { 100 });
         let tick = quality_next.map_or(tick, |t| t.min(tick));
         let mut jobs = Vec::new();
         match rx.recv_timeout(tick) {
@@ -367,6 +382,9 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
         }
         while let Ok(job) = rx.try_recv() {
             jobs.push(job);
+        }
+        if !jobs.is_empty() {
+            last_job = Instant::now();
         }
         // For repeated settings of the same property (e.g. dragging the seek bar)
         // only the last one matters
@@ -392,6 +410,11 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
                             quality.before_jump(&m, value.parse().ok());
                         }
                         let _ = m.set_property(&name, value.as_str());
+                    }
+                    if name == "pause" && value == "no" {
+                        // Until it moves (a moment later), for the seek bar
+                        let soon = Instant::now() + Duration::from_millis(300);
+                        quick_until = Some(quick_until.map_or(soon, |t| t.max(soon)));
                     }
                     if name == "hwdec" {
                         // New decoding method: check the fallback again
@@ -487,6 +510,7 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
                 ..Snapshot::default()
             };
             drop(m);
+            resting = s.dwidth > 0; // (it's always paused: once the file is open)
             if let Ok(mut st) = state.lock() {
                 *st = Arc::new(s);
             }
@@ -499,6 +523,7 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
             duration: m.get_property::<f64>("duration").unwrap_or(0.0),
             volume: m.get_property::<f64>("volume").unwrap_or(0.0),
             paused: m.get_property::<bool>("pause").unwrap_or(true),
+            moving: !m.get_property::<bool>("core-idle").unwrap_or(true),
             muted: m.get_property::<bool>("mute").unwrap_or(false),
             eof: m.get_property::<bool>("eof-reached").unwrap_or(false),
             dwidth: m.get_property::<i64>("dwidth").unwrap_or(0),
@@ -687,6 +712,7 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
         }
         drop(m);
 
+        resting = (s.paused || s.idle || s.still) && opening.is_none();
         if let Ok(mut st) = state.lock() {
             *st = Arc::new(s);
         }
@@ -1130,6 +1156,64 @@ mod tests {
         assert_eq!(shown, ["Speakers", "SAMSUNG", "Headphones (USB Audio)", "Headphones (Bluetooth)", "wasapi/5"]);
     }
 
+    fn test_mpv() -> Mpv {
+        Mpv::with_initializer(|init| {
+            for (k, v) in [("vo", "null"), ("ao", "null"), ("idle", "yes"), ("load-scripts", "no"), ("ytdl", "no")] {
+                init.set_property(k, v)?;
+            }
+            Ok(())
+        })
+        .unwrap()
+    }
+
+    fn wait_for(what: &dyn Fn() -> bool) {
+        let since = Instant::now();
+        while !what() {
+            assert!(since.elapsed() < Duration::from_secs(20), "waited too long");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// mpv's state is read ten times a second only while something moves, and an
+    /// action while paused still shows at once. (The real mpv.)
+    #[test]
+    fn asks_less_often_while_nothing_moves() {
+        let link = MpvLink::start(Arc::new(Mutex::new(test_mpv())));
+        let readings = |secs: f64| {
+            let (since, mut last, mut n) = (Instant::now(), link.snapshot().taken, 0);
+            while since.elapsed().as_secs_f64() < secs {
+                std::thread::sleep(Duration::from_millis(5));
+                let taken = link.snapshot().taken;
+                n += u32::from(taken != last);
+                last = taken;
+            }
+            n
+        };
+        // Nothing open: it isn't paused, but nothing moves either
+        wait_for(&|| link.snapshot().valid);
+        assert!(!link.snapshot().paused && !link.snapshot().moving);
+        std::thread::sleep(REST_AFTER);
+        assert!(readings(1.5) <= 4);
+
+        link.command("loadfile", &["av://lavfi:testsrc=s=64x64:r=25", "replace"]);
+        wait_for(&|| link.snapshot().moving);
+        std::thread::sleep(Duration::from_millis(1600)); // (more often just after opening)
+        assert!(readings(1.0) >= 6);
+
+        link.set("pause", "yes");
+        wait_for(&|| link.snapshot().paused);
+        assert!(!link.snapshot().moving);
+        std::thread::sleep(REST_AFTER + Duration::from_millis(100));
+        assert!(readings(1.5) <= 4);
+        let asked = Instant::now();
+        link.set("volume", "40");
+        wait_for(&|| link.snapshot().volume == 40.0);
+        assert!(asked.elapsed() < Duration::from_millis(200));
+        // Playing again: more often for a moment, to see it start
+        link.set("pause", "no");
+        assert!(readings(0.3) >= 6);
+    }
+
     /// Why a link didn't open is known (and that it didn't, at once), though mpv's
     /// yt-dlp script throws the answer away as the file ends. (The real mpv, with a
     /// small script in that one's place.)
@@ -1145,21 +1229,8 @@ mod tests {
             mp.set_property("user-data/ready", "yes")
         "#;
         std::fs::write(&script, lua).unwrap();
-        let m = Mpv::with_initializer(|init| {
-            for (k, v) in [("vo", "null"), ("ao", "null"), ("idle", "yes"), ("load-scripts", "no"), ("ytdl", "no")] {
-                init.set_property(k, v)?;
-            }
-            Ok(())
-        })
-        .unwrap();
+        let m = test_mpv();
         m.command("load-script", &[&script.to_string_lossy()]).unwrap();
-        let wait_for = |what: &dyn Fn() -> bool| {
-            let since = Instant::now();
-            while !what() {
-                assert!(since.elapsed() < Duration::from_secs(20), "waited too long");
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        };
         wait_for(&|| m.get_property::<String>("user-data/ready").is_ok_and(|v| v.contains("yes")));
         let link = MpvLink::start(Arc::new(Mutex::new(m)));
         for times in 1..=2 {

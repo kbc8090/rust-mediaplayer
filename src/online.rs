@@ -1310,8 +1310,16 @@ struct Attempt {
 /// same video is saved again
 static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// How much from before its start a clip is first copied with, in seconds, to be cut
+/// from that (`Stretch::Last`). A copy's picture can only start at a key frame.
+/// Straight from the source, an online clip's sound started seconds after its picture
+/// (they're separate downloads, and only the picture goes back to a key frame), and
+/// a .ts one's picture seconds after its sound (such files have no list of key
+/// frames, so it was the next one).
+const CLIP_LEAD: f64 = 12.0;
+
 /// What to tell yt-dlp to save a link: the formats from `o`, `clip` to download
-/// only that stretch, `parts` for a video the site has in several (`LinkInfo`)
+/// only that stretch (and CLIP_LEAD before it), `parts` for a video the site has in several (`LinkInfo`)
 fn save_args(url: &str, o: &Online, clip: Option<(f64, f64)>, parts: bool) -> Vec<String> {
     let audio_only = o.max_height == 0;
     let mut args: Vec<String> = Vec::new();
@@ -1323,14 +1331,13 @@ fn save_args(url: &str, o: &Online, clip: Option<(f64, f64)>, parts: bool) -> Ve
     }
     add(&["-f", &o.format(), "-S", &if clip.is_some() { o.clip_sort() } else { o.sort() }]);
     add(&["--merge-output-format", "mp4/webm/mkv"]);
-    // A clip: only that stretch is downloaded (yt-dlp has ffmpeg fetch just that
-    // part of the streams), cut at the nearest keyframes, no re-encoding
+    // A clip: only that part is downloaded (yt-dlp has ffmpeg fetch just that much
+    // of the streams), no re-encoding
     let mut tag = String::new();
     if let Some((a, b)) = clip {
-        add(&["--download-sections", &format!("*{a:.2}-{b:.2}")]);
-        // The clip starts at the keyframe before its start, so its first
-        // moments have negative times; players then show the wrong length and
-        // jump ahead when it starts. This moves the clip's start to 0:00.
+        add(&["--download-sections", &format!("*{:.2}-{b:.2}", (a - CLIP_LEAD).max(0.0))]);
+        // It starts at the keyframe before that, so its first moments have
+        // negative times. This moves its start to 0:00.
         add(&["--downloader-args", "ffmpeg_o:-avoid_negative_ts make_zero"]);
         tag = format!(" [{}]", clip_tag(a, b));
     }
@@ -1369,14 +1376,20 @@ fn free_name(folder: &Path, name: &str, ext: &str) -> PathBuf {
     out
 }
 
-/// The finished download out of its work folder and into the one picked, never
-/// over a file that's there. `saved`: where yt-dlp said it is. None: it isn't there.
-fn take_out(work: &Path, folder: &Path, saved: &str) -> Option<PathBuf> {
-    let mut file = PathBuf::from(saved);
-    if !file.is_file() {
-        // (a video in parts: yt-dlp joins them, and names only the last part)
-        file = std::fs::read_dir(work).ok()?.flatten().map(|e| e.path()).find(|p| p.is_file() && !is_piece(p))?;
+/// The finished download in its work folder. `saved`: where yt-dlp said it is.
+/// None: it isn't there.
+fn downloaded(work: &Path, saved: &str) -> Option<PathBuf> {
+    let file = PathBuf::from(saved);
+    if file.is_file() {
+        return Some(file);
     }
+    // (a video in parts: yt-dlp joins them, and names only the last part)
+    std::fs::read_dir(work).ok()?.flatten().map(|e| e.path()).find(|p| p.is_file() && !is_piece(p))
+}
+
+/// The finished `file` out of its work folder and into the one picked, never over a
+/// file that's there
+fn take_out(work: &Path, folder: &Path, file: PathBuf) -> Option<PathBuf> {
     let (name, ext) = (file.file_stem()?.to_string_lossy().into_owned(), file.extension()?.to_string_lossy().into_owned());
     // (it can stay locked for a moment, by a virus scanner for one)
     for _ in 0..10 {
@@ -1442,13 +1455,15 @@ impl SaveJob {
     }
 
     /// Start yt-dlp saving into `folder` (`args`: see `save_args`). If it fails,
-    /// yt-dlp updates itself and it's tried once more.
-    fn start(ctx: &egui::Context, title: String, folder: &str, args: Vec<String>) -> Self {
+    /// yt-dlp updates itself and it's tried once more. `clip`: how many seconds, the
+    /// last ones of what's downloaded.
+    fn start(ctx: &egui::Context, title: String, folder: &str, args: Vec<String>, clip: Option<f64>) -> Self {
         let Some(exe) = ytdlp_path() else {
             return Self::failed(title, "yt-dlp.exe isn't in the player's folder");
         };
         let tools = exe.parent().map(Path::to_path_buf).unwrap_or_default();
-        if !tools.join("ffmpeg.exe").is_file() {
+        let ffmpeg = tools.join("ffmpeg.exe");
+        if !ffmpeg.is_file() {
             return Self::failed(title, "ffmpeg.exe isn't in the player's folder");
         }
         let folder = PathBuf::from(folder);
@@ -1492,7 +1507,17 @@ impl SaveJob {
                     UpdateOutcome::Failed => note = " (updating yt-dlp didn't work: offline?)",
                 }
             }
-            match attempt.saved.and_then(|p| take_out(&work, &folder, &p)) {
+            let mut file = attempt.saved.and_then(|p| downloaded(&work, &p));
+            if let (Some(whole), Some(secs)) = (&file, clip) {
+                // (in a folder inside the work folder: it keeps the name)
+                let out = work.join("clip").join(whole.file_name().unwrap_or_default());
+                let _ = std::fs::remove_file(&out); // (cut short by closing the player)
+                match cut(&ffmpeg, whole, &out, Stretch::Last(secs), &shared, &set) {
+                    Ok(()) => file = Some(out),
+                    Err(why) => (file, attempt.error, note) = (None, Some(why), ""),
+                }
+            }
+            match file.and_then(|f| take_out(&work, &folder, f)) {
                 Some(path) => set(SaveStage::Done(path.to_string_lossy().into_owned())),
                 None => {
                     remove_work(&work);
@@ -1774,7 +1799,10 @@ impl FluentMediaPlayer {
         }
         self.save = Some(match p.clip {
             Some((a, b)) if !is_url(&p.source) => SaveJob::cut_local(ctx, &p.source, title, folder, a, b),
-            _ => SaveJob::start(ctx, title, folder, save_args(&p.source, &self.save_settings(&p.source), p.clip, p.parts)),
+            _ => {
+                let args = save_args(&p.source, &self.save_settings(&p.source), p.clip, p.parts);
+                SaveJob::start(ctx, title, folder, args, p.clip.map(|(a, b)| b - a))
+            }
         });
     }
 
@@ -1961,14 +1989,30 @@ fn clip_ext(path: &str) -> String {
     }
 }
 
-/// What to tell ffmpeg to cut `start`..`end` out of `path` into `out`
-fn cut_args(path: &str, out: &Path, start: f64, end: f64) -> Vec<std::ffi::OsString> {
+/// Videos without a list of their key frames (see CLIP_LEAD)
+const UNLISTED: [&str; 5] = ["ts", "m2ts", "mts", "mpg", "mpeg"];
+
+/// Which part of a file to cut out, in seconds
+#[derive(Clone, Copy)]
+enum Stretch {
+    Between(f64, f64),
+    /// The last so many
+    Last(f64),
+}
+
+/// What to tell ffmpeg to cut `what` out of `path` into `out`
+fn cut_args(path: &Path, out: &Path, what: Stretch) -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = Vec::new();
     let mut add = |list: &[&str]| args.extend(list.iter().map(Into::into));
     add(&["-hide_banner", "-nostdin", "-loglevel", "error", "-nostats", "-progress", "pipe:1"]);
     // (.avi and .mpg don't store a time for every picture, and .mkv needs one)
     add(&["-fflags", "+genpts"]);
-    add(&["-ss", &format!("{start:.3}"), "-to", &format!("{end:.3}"), "-i", path]);
+    match what {
+        Stretch::Between(start, end) => add(&["-ss", &format!("{start:.3}"), "-to", &format!("{end:.3}")]),
+        Stretch::Last(secs) => add(&["-sseof", &format!("-{secs:.3}")]),
+    }
+    args.extend(["-i".into(), path.into()]);
+    let mut add = |list: &[&str]| args.extend(list.iter().map(Into::into));
     // The pictures and sound (not cover art, subtitles or data), copied as they are
     add(&["-map", "0:V?", "-map", "0:a?", "-c", "copy", "-avoid_negative_ts", "make_zero", "-map_metadata", "0"]);
     match out.extension().and_then(|e| e.to_str()) {
@@ -1995,13 +2039,14 @@ impl SaveJob {
         };
         let stem = Path::new(path).file_stem().map_or_else(|| "clip".to_owned(), |s| s.to_string_lossy().into_owned());
         // "Name [12m30s-13m15s].mp4", or "... (2).mp4" if that's taken
-        let out = free_name(Path::new(folder), &format!("{stem} [{}]", clip_tag(start, end)), &clip_ext(path));
-        let args = cut_args(path, &out, start, end);
+        let name = format!("{stem} [{}]", clip_tag(start, end));
+        let out = free_name(Path::new(folder), &name, &clip_ext(path));
+        let work = work_folder(Path::new(folder), &[path.to_owned(), name]);
+        let path = PathBuf::from(path);
 
         let stage = Arc::new(std::sync::Mutex::new(SaveStage::Cutting(None)));
         let run = Arc::new(SaveRun::default());
         let (st, shared, ctx) = (stage.clone(), run.clone(), ctx.clone());
-        let length = (end - start).max(0.1);
         std::thread::spawn(move || {
             let set = |s: SaveStage| {
                 if let Ok(mut slot) = st.lock() {
@@ -2009,7 +2054,21 @@ impl SaveJob {
                 }
                 ctx.request_repaint();
             };
-            let result = run_ffmpeg_cut(&ffmpeg, &args, &shared, length, &set);
+            let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            // (first into an .mkv, which has that list, and the clip from there)
+            let more = work.join("more.mkv");
+            let _ = std::fs::remove_file(&more); // (cut short by closing the player)
+            let early = Stretch::Between((start - CLIP_LEAD).max(0.0), end);
+            let listed = UNLISTED.contains(&ext.as_str()) && cut(&ffmpeg, &path, &more, early, &shared, &set).is_ok();
+            let result = if listed {
+                cut(&ffmpeg, &more, &out, Stretch::Last(end - start), &shared, &set)
+            } else {
+                // (also if an .mkv can't hold it: Blu-ray's own sound, say)
+                cut(&ffmpeg, &path, &out, Stretch::Between(start, end), &shared, &set)
+            };
+            if work.exists() {
+                remove_work(&work);
+            }
             match result {
                 Ok(()) if out.is_file() => set(SaveStage::Done(out.to_string_lossy().into_owned())),
                 other => {
@@ -2029,12 +2088,20 @@ impl SaveJob {
     }
 }
 
-/// Run ffmpeg once, reading its progress ("out_time_us=…" lines) as it cuts
-fn run_ffmpeg_cut(exe: &Path, args: &[std::ffi::OsString], run: &SaveRun, length: f64, set: &dyn Fn(SaveStage)) -> Result<(), String> {
+/// Cut `what` out of `path` into `out` (its folder is made if it isn't there) with
+/// ffmpeg, reading its progress ("out_time_us=…" lines) as it goes
+fn cut(ffmpeg: &Path, path: &Path, out: &Path, what: Stretch, run: &SaveRun, set: &dyn Fn(SaveStage)) -> Result<(), String> {
     use std::io::BufRead;
     use std::sync::atomic::Ordering;
-    let mut cmd = hidden_command(exe);
-    cmd.args(args)
+    let length = match what {
+        Stretch::Between(start, end) => end - start,
+        Stretch::Last(secs) => secs,
+    };
+    if let Some(dir) = out.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut cmd = hidden_command(ffmpeg);
+    cmd.args(cut_args(path, out, what))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -2066,7 +2133,7 @@ fn run_ffmpeg_cut(exe: &Path, args: &[std::ffi::OsString], run: &SaveRun, length
     if let Some(out) = child.stdout.take() {
         for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
             if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.trim().parse::<f64>().ok()) {
-                set(SaveStage::Cutting(Some(((us / 1e6) / length).clamp(0.0, 1.0) as f32)));
+                set(SaveStage::Cutting(Some(((us / 1e6) / length.max(0.1)).clamp(0.0, 1.0) as f32)));
             }
         }
     }
@@ -2192,7 +2259,11 @@ mod tests {
         assert_eq!(work(&one), work(&save_args("YTDL://youtu.be/abc", &Online::default(), None, false)));
         let other = Online { max_height: 720, ..Online::default() };
         assert_ne!(work(&one), work(&save_args("YTDL://youtu.be/abc", &other, None, false)));
-        assert_ne!(work(&one), work(&save_args("YTDL://youtu.be/abc", &Online::default(), Some((1.0, 2.0)), false)));
+        let clip = |a, b| save_args("YTDL://youtu.be/abc", &Online::default(), Some((a, b)), false);
+        assert_ne!(work(&one), work(&clip(1.0, 2.0)));
+        // A clip is fetched with some of what's before it (as much as there is)
+        assert!(has(&clip(3662.0, 3665.0), ["--download-sections", "*3650.00-3665.00"]));
+        assert!(has(&clip(5.0, 8.0), ["--download-sections", "*0.00-8.00"]));
     }
 
     /// A folder of its own for a test, emptied
@@ -2210,7 +2281,8 @@ mod tests {
         std::fs::write(folder.join("Film.webm"), "720p").unwrap();
         std::fs::write(work.join("Film.webm"), "1080p").unwrap();
         std::fs::write(work.join("Film.f303.webm.part"), "a piece").unwrap();
-        let out = take_out(&work, &folder, &work.join("Film.webm").to_string_lossy()).unwrap();
+        let take = |saved: &str| take_out(&work, &folder, downloaded(&work, saved)?);
+        let out = take(&work.join("Film.webm").to_string_lossy()).unwrap();
         assert_eq!(out, folder.join("Film (2).webm"));
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "1080p");
         assert_eq!(std::fs::read_to_string(folder.join("Film.webm")).unwrap(), "720p");
@@ -2220,23 +2292,25 @@ mod tests {
         std::fs::create_dir_all(&work).unwrap();
         std::fs::write(work.join("Show.f12.mp4"), "a piece").unwrap();
         std::fs::write(work.join("Show.mp4"), "joined").unwrap();
-        let out = take_out(&work, &folder, &work.join("Show part 2.mp4").to_string_lossy()).unwrap();
+        let out = take(&work.join("Show part 2.mp4").to_string_lossy()).unwrap();
         assert_eq!(std::fs::read_to_string(out).unwrap(), "joined");
-        assert_eq!(take_out(&work, &folder, "gone.mp4"), None);
+        assert_eq!(take("gone.mp4"), None);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
     fn clips_are_cut_to_a_kind_that_can_hold_them() {
-        let args = |path: &str| {
+        let cut = |path: &str, what| {
             let out = PathBuf::from(format!("clip.{}", clip_ext(path)));
-            cut_args(path, &out, 1.0, 2.5).iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
+            cut_args(Path::new(path), &out, what).iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
         };
+        let args = |path: &str| cut(path, Stretch::Between(1.0, 2.5));
         for song in ["a.flac", "a.AIFF", "a.wv", "a.ape"] {
             assert!(args(song).ends_with("-c:a flac -n clip.flac"), "{}", args(song));
         }
         assert!(args("a.m4v").ends_with("-f mp4 -movflags +faststart -n clip.m4v"));
         assert!(args("a.mp3").ends_with("-map_metadata 0 -n clip.mp3"));
         assert!(args("a.avi").contains("-fflags +genpts -ss 1.000 -to 2.500 -i a.avi ") && args("a.avi").ends_with("clip.mkv"));
+        assert!(cut("a.webm", Stretch::Last(3.0)).contains("-fflags +genpts -sseof -3.000 -i a.webm "));
     }
 }
