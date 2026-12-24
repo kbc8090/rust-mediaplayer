@@ -243,6 +243,7 @@ pub struct MpvLink {
     state: Arc<Mutex<Arc<Snapshot>>>,
     want_info: Arc<AtomicBool>,
     want_devices: Arc<AtomicBool>,
+    start: Arc<crate::heavy::Start>,
 }
 
 /// mpv's "yes" / "no"
@@ -300,10 +301,10 @@ impl MpvLink {
                         // be wrong, so nothing is stored; its own restart follows)
                         let same = events.get_property::<String>("path").is_ok_and(|p| p == path);
                         if same {
-                            *RESTART.lock().unwrap_or_else(|e| e.into_inner()) = (path, w, h, rotate);
+                            *RESTART.lock().unwrap_or_else(|e| e.into_inner()) = (path.clone(), w, h, rotate);
                         }
                         PLAYBACK_RESTARTS.fetch_add(1, Ordering::Relaxed);
-                        start.ready();
+                        start.ready(path, w);
                         // (the position now, for the seek bar)
                         let _ = wake.send(Job::Wake);
                     }
@@ -329,12 +330,12 @@ impl MpvLink {
         let state = Arc::new(Mutex::new(Arc::new(Snapshot::default())));
         let want_info = Arc::new(AtomicBool::new(false));
         let want_devices = Arc::new(AtomicBool::new(false));
-        let (st, wi, wd, wake) = (state.clone(), want_info.clone(), want_devices.clone(), tx.clone());
+        let (st, wi, wd, wake, opening) = (state.clone(), want_info.clone(), want_devices.clone(), tx.clone(), start.clone());
         std::thread::Builder::new()
             .name("mpv-link".into())
-            .spawn(move || run(mpv, rx, wake, st, wi, wd, gave_up, start, lite))
+            .spawn(move || run(mpv, rx, wake, st, wi, wd, gave_up, opening, lite))
             .expect("could not start the mpv worker thread");
-        Self { tx, state, want_info, want_devices }
+        Self { tx, state, want_info, want_devices, start }
     }
 
     /// Set a property (any value mpv accepts as text: "yes", "80", "12.5", ...)
@@ -375,6 +376,11 @@ impl MpvLink {
     /// isn't connected, the Windows default plays until it is.
     pub fn audio_device(&self, name: &str) {
         let _ = self.tx.send(Job::AudioDevice(name.to_owned()));
+    }
+
+    /// How the file being played started (see heavy.rs), also for other threads
+    pub fn opening(&self) -> Arc<crate::heavy::Start> {
+        self.start.clone()
     }
 
     /// The most recent state. Never waits for mpv. (Shared, not copied: it's
@@ -520,7 +526,7 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
                         file = args.first().cloned().unwrap_or_default();
                         link = if crate::online::is_url(&file) { file.clone() } else { String::new() };
                         opening = Some(Instant::now());
-                        starts = PLAYBACK_RESTARTS.load(Ordering::Relaxed);
+                        starts = start.starts().0;
                         (played, nothing) = (false, false);
                         quality.reset();
                         // A previous file may have needed software threads (see below);
@@ -779,13 +785,13 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
                 failed = (failed.0 + 1, file.clone());
                 opening = None;
             }
-        } else if let (Some(since), true) = (opening, link.is_empty() && PLAYBACK_RESTARTS.load(Ordering::Relaxed) > starts) {
+        } else if let (Some(since), true) = (opening, link.is_empty() && start.starts().0 > starts) {
             // A file: it's playing. (Not once its length is known: mpv can still give
             // up on it then, when it can't decode anything in it.) A damaged picture
             // "plays" too, but has no size, and is at its end at once.
             let (path, width) = {
-                let r = RESTART.lock().unwrap_or_else(|e| e.into_inner());
-                (r.0 == file, r.1.max(s.width))
+                let (_, path, width) = start.starts();
+                (path == file, width.max(s.width))
             };
             let picture = crate::files::media_kind(&file) == Some(crate::files::MediaKind::Image);
             if path && picture && width <= 0 && since.elapsed() < Duration::from_secs(3) {

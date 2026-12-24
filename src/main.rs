@@ -1900,7 +1900,7 @@ impl FluentMediaPlayer {
         // (already playing the first one, e.g. the first of several opened from
         // Explorer: carry on, don't start it again)
         let playing_it = self.has_file && self.current_file == first;
-        self.start_playlist_rows(&entries);
+        self.start_playlist_rows(&entries, &first);
         self.folder_files = entries.into_iter().map(|e| e.path).collect();
         self.playlist_noun = noun_of(&self.folder_files);
         self.folder_index = Some(at);
@@ -1915,8 +1915,8 @@ impl FluentMediaPlayer {
 
     /// The playlist panel's rows: what the playlist itself says (or the file
     /// names) at once, then the songs' own title tags and lengths, and the
-    /// videos' lengths, read on another thread
-    fn start_playlist_rows(&mut self, entries: &[files::PlaylistEntry]) {
+    /// videos' lengths, read on another thread. (`playing`: the entry that plays)
+    fn start_playlist_rows(&mut self, entries: &[files::PlaylistEntry], playing: &str) {
         use std::sync::atomic::Ordering;
         self.playlist_rows = entries
             .iter()
@@ -1932,13 +1932,18 @@ impl FluentMediaPlayer {
         let gen = self.playlist_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let (live, found, ctx) = (self.playlist_gen.clone(), self.playlist_found.clone(), self.egui_ctx.clone());
         let paths: Vec<String> = entries.iter().map(|e| e.path.to_string_lossy().into_owned()).collect();
+        let (playing, opening) = (playing.to_owned(), self.link.opening());
         let _ = std::thread::Builder::new().name("playlist".into()).spawn(move || {
             // Out of the way of what's playing, from the same disk perhaps: a video
             // gets a head start, songs are read in Windows' background mode, and the
             // quiet mpv, whose own threads that doesn't cover, rests in between
             // (stuttered on a hard disk)
-            let video = paths.first().is_some_and(|p| media_kind(p) == Some(MediaKind::Video));
-            std::thread::sleep(std::time::Duration::from_millis(if video { 2000 } else { 300 }));
+            let asked = std::time::Instant::now();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let video = media_kind(&playing) == Some(MediaKind::Video);
+            while video && !opening.settled(&playing, asked.elapsed()) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
             // (made when the first video / file in an archive needs it)
             let mut probe: Option<Option<libmpv2::Mpv>> = None;
             for (i, p) in paths.iter().enumerate() {

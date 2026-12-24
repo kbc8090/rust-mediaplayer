@@ -33,6 +33,11 @@ const UNDRAWN: Duration = Duration::from_millis(500);
 /// And whatever happens, it doesn't wait longer than this
 const LONGEST: Duration = Duration::from_secs(3);
 
+/// How long a video gets before other files are read: from its opening, or (a heavy one,
+/// or one that hasn't opened yet) from being asked for
+const SETTLED: Duration = Duration::from_millis(500);
+const HEAD_START: Duration = Duration::from_secs(2);
+
 /// The window's thread is having mpv draw a picture that's waited for; how many of those
 /// it has drawn; and one is waited for
 static DRAWING: AtomicBool = AtomicBool::new(false);
@@ -81,6 +86,11 @@ struct Held {
 #[derive(Default)]
 pub struct Start {
     held: Mutex<Option<Held>>,
+    /// The file that opened last, when, and whether it's a heavy video
+    opened: Mutex<Option<(String, Instant, bool)>>,
+    /// How many times playback has (re)started, and the last time's file and width:
+    /// `PLAYBACK_RESTARTS` and `RESTART`, of this mpv only (the tests have several)
+    starts: Mutex<(u64, String, i64)>,
 }
 
 impl Start {
@@ -90,7 +100,10 @@ impl Start {
 
     /// A file is open, its decoders not started yet (mpv waits meanwhile)
     pub fn preloaded(&self, m: &Mpv) {
-        if !opens_heavy(m) {
+        let path = m.get_property::<String>("path").unwrap_or_default();
+        let heavy = opens_heavy(m, &path);
+        *self.opened.lock().unwrap_or_else(|e| e.into_inner()) = Some((path, Instant::now(), heavy));
+        if !heavy {
             return;
         }
         let mut held = self.lock();
@@ -110,11 +123,27 @@ impl Start {
         WAITING.store(true, Ordering::SeqCst);
     }
 
+    /// Whether `path`, asked for `waited` ago, has had its start to itself, so that other
+    /// files can be read from the same disk
+    pub fn settled(&self, path: &str, waited: Duration) -> bool {
+        let opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
+        waited >= HEAD_START
+            || opened.as_ref().is_some_and(|(p, at, heavy)| p == path && !heavy && at.elapsed() >= SETTLED)
+    }
+
     /// mpv says playback (re)starts: the first picture is ready
-    pub fn ready(&self) {
+    pub fn ready(&self, path: String, width: i64) {
+        {
+            let mut s = self.starts.lock().unwrap_or_else(|e| e.into_inner());
+            *s = (s.0 + 1, path, width);
+        }
         if let Some(h) = self.lock().as_mut() {
             h.ready.get_or_insert_with(Instant::now);
         }
+    }
+
+    pub fn starts(&self) -> (u64, String, i64) {
+        self.starts.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Paused or played by the player. True: nothing to tell mpv, which is held.
@@ -132,6 +161,7 @@ impl Start {
     /// Have mpv open something (`open`): what was held isn't any more
     pub fn replace(&self, m: &Mpv, open: impl FnOnce()) {
         let mut held = self.lock();
+        *self.opened.lock().unwrap_or_else(|e| e.into_inner()) = None;
         open();
         if held.as_ref().is_some_and(|h| h.play) {
             let _ = m.set_property("pause", "no");
@@ -167,10 +197,9 @@ impl Start {
 }
 
 /// Whether the file being opened is a heavy video (never a link, a picture or a song)
-fn opens_heavy(m: &Mpv) -> bool {
+fn opens_heavy(m: &Mpv, path: &str) -> bool {
     use crate::files::{media_kind, MediaKind};
-    let path = m.get_property::<String>("path").unwrap_or_default();
-    if crate::online::is_url(&path) || matches!(media_kind(&path), Some(MediaKind::Image | MediaKind::Music)) {
+    if crate::online::is_url(path) || matches!(media_kind(path), Some(MediaKind::Image | MediaKind::Music)) {
         return false;
     }
     let count = m.get_property::<i64>("track-list/count").unwrap_or(0);
@@ -203,19 +232,52 @@ mod tests {
         assert!(is_heavy(3840, 2160, 0.0));
     }
 
-    /// A 4K60 video starts once its first picture is drawn; others at once. (The real
-    /// mpv; the drawing is the test's.)
-    #[test]
-    fn a_heavy_video_waits_for_its_first_picture() {
-        const BIG: &str = "av://lavfi:color=s=3840x2160:r=60";
-        const SMALL: &str = "av://lavfi:color=s=64x64:r=60";
+    const BIG: &str = "av://lavfi:color=s=3840x2160:r=60";
+    const SMALL: &str = "av://lavfi:color=s=64x64:r=60";
+
+    fn test_mpv() -> Arc<Mutex<Mpv>> {
         let mpv = Mpv::with_initializer(|init| {
             for (k, v) in [("vo", "null"), ("ao", "null"), ("idle", "yes"), ("load-scripts", "no"), ("ytdl", "no")] {
                 init.set_property(k, v)?;
             }
             Ok(())
         });
-        let mpv = Arc::new(Mutex::new(mpv.unwrap()));
+        Arc::new(Mutex::new(mpv.unwrap()))
+    }
+
+    /// A playlist's lengths are read half a second after its first video has opened, but
+    /// 2 seconds after a heavy one was asked for, or one that takes long. (The real mpv.)
+    #[test]
+    fn other_files_are_read_once_it_has_settled() {
+        let link = MpvLink::start(test_mpv());
+        let start = link.opening();
+        let open = |file: &str| {
+            link.command("loadfile", &[file, "replace"]);
+            link.set("pause", "no");
+            let since = Instant::now();
+            while !link.snapshot().moves(file) {
+                assert!(since.elapsed() < Duration::from_secs(10), "waited too long");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let soon = Duration::from_millis(700);
+        assert!(!start.settled(SMALL, soon), "nothing has opened");
+        open(SMALL);
+        assert!(!start.settled(SMALL, soon), "it only just opened");
+        std::thread::sleep(SETTLED);
+        assert!(start.settled(SMALL, soon));
+        assert!(!start.settled(BIG, soon), "that's another file");
+        open(BIG);
+        std::thread::sleep(SETTLED);
+        assert!(!start.settled(BIG, soon) && !start.settled(SMALL, soon));
+        assert!(start.settled(BIG, HEAD_START));
+    }
+
+    /// A 4K60 video starts once its first picture is drawn; others at once. (The real
+    /// mpv; the drawing is the test's.)
+    #[test]
+    fn a_heavy_video_waits_for_its_first_picture() {
+        let mpv = test_mpv();
         let link = MpvLink::start(mpv.clone());
         let get = |name: &str| mpv.lock().unwrap().get_property::<String>(name).unwrap_or_default();
         let wait_for = |what: &dyn Fn() -> bool| {

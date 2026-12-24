@@ -186,7 +186,8 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
 - **Out of mpv's way (Dec 2026 review, Kyle: hard disk, old PC):** files are read 8 s
   ahead (`read_ahead`; mpv's own is 1 s with `cache=no`, however many MB are allowed).
   Playlists, folders and dragged folders are read on other threads (`open_list`,
-  `peek_folder`). A playlist's titles / lengths: 2 s after a video starts, in Windows'
+  `peek_folder`). A playlist's titles / lengths: half a second after its
+  first video has opened (`Start::settled`; 2 s for 4K60 or a slow one), in Windows'
   background mode, resting in between, and only until anything else is opened
   (`drop_playlist`). The playlist panel draws only the rows in view (5000 took 15 ms a
   frame). Kyle: leave the reading of the neighbouring pictures as it is.
