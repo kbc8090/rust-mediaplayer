@@ -49,7 +49,8 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   placement, single instance, file-type registration, cursors.
 - `src/render.rs`: mpv's drawing calls for the main picture (its render API).
 - `src/pace.rs`: smooth motion on a second screen: waiting for its refresh.
-- `src/heavy.rs`: which videos wait for their first picture to be drawn (4K60, no sound).
+- `src/heavy.rs`: 4K60: waiting for the first picture to be drawn (videos with no sound too),
+  decoding ahead, late pictures, VP9 links in strips.
 - `src/quality.rs`: changing an online video's quality while it plays (mpv's side).
 - `src/files.rs`: which files open, folder listing and sorting, playlists,
   picture header checks.
@@ -231,6 +232,20 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   files: his gta6 is the other kind, which loses by it (73 -> 53 with 4 cores). AV1 for that
   video was much worse on his PC, although a test clip of mine said otherwise: don't suggest it.
   After a quality change Tab's "Buffered" is only the sound's.
+- **That link still dropping whole stretches (Dec 2026; Kyle: "when a lot is going on"):** there
+  it has 71 Mb/s, twice its average, for seconds. 8 strips is all a 4K VP9 picture has, and each
+  waits for the slowest, so half the processor is about the most it can use (his question). Once
+  a picture is late, mpv throws away all but ten a second *already decoded* ones, so a PC a few
+  percent short showed 11 of 60 and never got out of it, also in calm parts after. For heavy
+  videos now (links too, `heavy.rs`): up to a second of pictures kept ready instead of 12
+  (`stock`: a quarter of the free memory, 768 MB at most; `Pace::grow`: ten more a second, as
+  filling it at once cost his GTA clip 7 pictures at its start), and with none ready the late
+  ones show (`Late`). In the player, busy bursts: 329-712 of 1200 dropped -> 31-45, level
+  with the sound; far too heavy: 584 of 1000 -> 65, 11 shown a second -> 40-67, up to 2 s
+  behind the sound (3 before). With pictures waiting, or drawing that takes long, mpv's way stays (a
+  slow graphics card would show it in slow motion: seen here, 5 s behind after 6). FFmpeg's VP9
+  can't skip work when late (no `skip_frame`, no `skip_loop_filter`). This machine's speed
+  drifts 5-10%: compare in turns, with bursts well over what it can do.
 - **A clip stuttering only when opened cold (Dec 2026):** its sound starts 1.3 s after its
   picture (saved before 476a179). With sound, starting that hides a slow first drawing; here,
   or with no sound at all, the clock runs at once and a player just started drops 9 (0.15 s

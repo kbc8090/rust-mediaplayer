@@ -387,7 +387,10 @@ fn video_callback(rect: Rect) -> egui::PaintCallback {
             // (timings only count real mpv draws, not copies of the last picture)
             if drew {
                 let ms = started.elapsed().as_secs_f32() * 1000.0;
-                RENDER_MS.with(|r| r.set(r.get() * 0.8 + ms * 0.2));
+                RENDER_MS.with(|r| {
+                    r.set(r.get() * 0.8 + ms * 0.2);
+                    heavy::drew(r.get());
+                });
             }
         })),
     }

@@ -825,7 +825,7 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
         s.failed.clone_from(&failed);
         s.link_info = link_info.clone();
         let w = wake.clone();
-        start.follow(&m, s.time_pos, s.moving);
+        start.follow(&m, s.time_pos, s.moving, crate::heavy::is_heavy(s.width, s.height, s.fps).then_some(s.fps));
         quality_next = quality.tick(&m, &mut s, link_info.as_ref(), move || {
             let _ = w.send(Job::Wake);
         });
