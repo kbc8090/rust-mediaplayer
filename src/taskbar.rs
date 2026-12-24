@@ -2206,15 +2206,24 @@ fn put_in_order(files: &mut [std::path::PathBuf], order: &[String]) {
 }
 
 /// Everything selected, in the order it shows them, in the open Explorer window
-/// whose selection includes all of `files` (None if there's no such window).
-/// Asked on another thread, with a time limit: a busy Explorer mustn't hold up
-/// the player. (A shorter one for a single file: every file opened from Explorer
-/// waits for this, to find out if it's one of several. Without an answer it's opened
-/// by itself, and the others join it as they arrive.)
+/// whose selection includes all of `files` (None if there's no such window)
 pub fn explorer_selection_with(files: Vec<String>) -> Option<Vec<String>> {
+    ask_explorer(files).answer()
+}
+
+/// Explorer being asked for that, on another thread and with a time limit: a busy
+/// Explorer mustn't hold up the player. (A shorter one for a single file: every file
+/// opened from Explorer waits for this, to find out if it's one of several. Without an
+/// answer it's opened by itself, and the others join it as they arrive.)
+pub struct Asking {
+    answer: std::sync::mpsc::Receiver<Option<Vec<String>>>,
+    limit: Duration,
+}
+
+pub fn ask_explorer(files: Vec<String>) -> Asking {
     let wanted: Vec<String> = files.iter().map(|f| f.to_lowercase()).collect();
     let limit = Duration::from_millis(if wanted.len() > 1 { 700 } else { 300 });
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, answer) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let order = unsafe {
             CoInitializeEx(std::ptr::null_mut(), 0x0 /* COINIT_MULTITHREADED */);
@@ -2224,7 +2233,14 @@ pub fn explorer_selection_with(files: Vec<String>) -> Option<Vec<String>> {
         };
         let _ = tx.send(order);
     });
-    rx.recv_timeout(limit).ok().flatten()
+    Asking { answer, limit }
+}
+
+impl Asking {
+    /// What it says (waited for from now on, if it hasn't said yet)
+    pub fn answer(self) -> Option<Vec<String>> {
+        self.answer.recv_timeout(self.limit).ok().flatten()
+    }
 }
 
 /// Can a window with `selected` files selected be the one `wanted` were opened or
@@ -3318,6 +3334,19 @@ mod tests {
     fn hand_over(files: &[&str]) -> Option<Vec<String>> {
         let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
         forward_to_running_instance(files, true)
+    }
+
+    /// Explorer is asked while the window is being made: its answer is there by then, and
+    /// the file needn't wait for it (40 ms, up to 300)
+    #[test]
+    fn explorer_is_asked_meanwhile() {
+        let asking = ask_explorer(vec![r"C:\films\a.mp4".to_owned()]);
+        std::thread::sleep(Duration::from_millis(400));
+        let since = Instant::now();
+        let selection = asking.answer();
+        let took = since.elapsed();
+        assert_eq!(selection, None);
+        assert!(took < Duration::from_millis(5), "{took:?}");
     }
 
     /// The first player takes longer than three seconds to start (an old hard disk):

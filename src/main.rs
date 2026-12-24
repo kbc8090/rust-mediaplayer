@@ -1022,6 +1022,8 @@ struct FluentMediaPlayer {
     hw_decode: usize,
     /// File given on the command line (drop on the .exe / "Open with"), played once ready
     startup_file: Option<String>,
+    /// That file, and Explorer being asked whether it's one of several selected
+    startup_asking: Option<(String, taskbar::Asking)>,
     /// Files arriving from Explorer together (see open_arriving), and when the
     /// last one came
     arriving: Vec<String>,
@@ -1422,6 +1424,7 @@ impl FluentMediaPlayer {
             // ones default to their own video output (a separate "mpv" window).
             let _ = init.set_property("vo", "libmpv");
             let _ = init.set_property("video-timing-offset", 0.0_f64);
+            render::small_dither(&init);
             // Decoding: software by default (mpv's own default, and the newer mpv's
             // hardware decoder garbled frames on one AMD setup). H cycles through the
             // hardware decoding methods; the choice is remembered.
@@ -1551,6 +1554,7 @@ impl FluentMediaPlayer {
             explorer_plan: None,
             plan_unchecked: false,
             startup_file,
+            startup_asking: startup.asking,
             start_max: saved.maximized,
             start_max_done: false,
             start_time: std::time::Instant::now(),
@@ -2197,7 +2201,12 @@ impl FluentMediaPlayer {
             return;
         }
         if !is_url(&path) {
-            if let Some(selection) = taskbar::explorer_selection_with(vec![path.clone()]) {
+            // (the file the player was started with: asked since then, see main)
+            let selection = match self.startup_asking.take() {
+                Some((file, asking)) if file == path => asking.answer(),
+                _ => taskbar::explorer_selection_with(vec![path.clone()]),
+            };
+            if let Some(selection) = selection {
                 let media: Vec<String> = selection.into_iter().filter(|s| is_media_file(s)).collect();
                 if media.len() > 1 {
                     let entries: Vec<PlaylistEntry> = media.iter().map(|p| PlaylistEntry { path: PathBuf::from(p), title: None, secs: None }).collect();
@@ -5242,12 +5251,14 @@ fn read_fonts() -> (egui::FontDefinitions, CaptionFont, fonts::StartFonts) {
 
 /// What `main` has read before the window opens, handed to the player so
 /// nothing is read twice: the settings, the window's last place, the files on
-/// the command line, and the fonts (being read on another thread meanwhile)
+/// the command line, and the fonts and Explorer's answer about the first of those files
+/// (both on other threads meanwhile)
 struct Startup {
     settings: Settings,
     window: Option<WinState>,
     files: Vec<String>,
     fonts: std::thread::JoinHandle<(egui::FontDefinitions, CaptionFont, fonts::StartFonts)>,
+    asking: Option<(String, taskbar::Asking)>,
 }
 
 /// Where the time shown goes in `step` seconds of playing, `target` being where mpv
@@ -5547,6 +5558,9 @@ fn main() -> eframe::Result<()> {
     if let Some(own) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
         let _ = std::env::set_current_dir(own);
     }
+    // Is the file one of several selected in Explorer? Asked while the window is made
+    // (see `open_first_arrival`): asked only then, the file waited 40 ms for the answer.
+    let asking = arg_files.first().filter(|f| !is_url(f)).map(|f| (f.clone(), taskbar::ask_explorer(vec![f.clone()])));
     // The fonts (a few MB from Windows' font folder) are read on another thread,
     // while libmpv loads and the window is made, rather than one after the other
     let fonts = std::thread::Builder::new().name("fonts".into()).spawn(read_fonts).expect("a thread for the fonts");
@@ -5591,7 +5605,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Rust Media Player",
         options,
-        Box::new(move |cc| Ok(Box::new(FluentMediaPlayer::new(cc, Startup { settings, window, files: arg_files, fonts })))),
+        Box::new(move |cc| Ok(Box::new(FluentMediaPlayer::new(cc, Startup { settings, window, files: arg_files, fonts, asking })))),
     )
 }
 

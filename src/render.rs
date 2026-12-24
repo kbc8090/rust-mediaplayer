@@ -1,7 +1,7 @@
 //! mpv's drawing for the main picture: its render API, called directly. (libmpv2 has
 //! the same, which the thumbnails use, but not `take`.)
 
-use libmpv2::Mpv;
+use libmpv2::{Mpv, MpvInitializer};
 use std::ffi::{c_char, c_int, c_void, CStr};
 
 type GetProc = extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
@@ -105,5 +105,30 @@ impl Renderer {
 
     fn render(&self, params: &mut [Param]) {
         unsafe { mpv_render_context_render(self.ctx, params.as_mut_ptr()) };
+    }
+}
+
+/// The dither pattern 32 x 32 instead of 64 x 64. mpv works it out in its first drawing:
+/// 15 ms (1 for this size), long enough for a video to drop a picture at its start. It
+/// looks the same (measured on a gentle dark 10-bit ramp: as close to the true shades).
+pub fn small_dither(init: &MpvInitializer) {
+    let _ = init.set_property("dither-size-fruit", "5");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// mpv takes the smaller pattern under that name (a name it doesn't know is refused
+    /// without a word), and still dithers
+    #[test]
+    fn the_dither_pattern_is_small() {
+        let m = Mpv::with_initializer(|init| {
+            small_dither(&init);
+            Ok(())
+        })
+        .unwrap();
+        let get = |name| m.get_property::<String>(name).unwrap();
+        assert_eq!((get("dither-size-fruit"), get("dither"), get("dither-depth")), ("5".into(), "fruit".into(), "auto".into()));
     }
 }

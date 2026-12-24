@@ -213,6 +213,16 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   `audio-pts` isn't there yet for normal videos either). Not every video: normal ones would
   start 0.2 s later. This machine's own libmpv freezes 0.8 s on such files, the player's
   doesn't: measure with the player's (under Wine).
+- **Cold launches (Dec 2026; Kyle: "a beat slower"?):** they weren't: five versions of three
+  days, stamped inside the player and launched in turns, were all the same. The 1-2 pictures
+  most videos drop at their start: the first drawing takes too long (at 30 fps here: some from
+  70 ms on). In it mpv works out its dither pattern (15 ms, processor): 32 x 32 now, not 64 x 64
+  (`small_dither`; no difference in how close a dark 10-bit ramp comes to its true shades).
+  And Explorer is asked what's selected (40 ms) while the window is being made
+  (`Startup::asking`), not after. Together 57 ms sooner, a picture dropped in 1 of 25
+  launches instead of 12. The rest of opening: 40 ms is mpv finding the sound device.
+  Timing versions with one target folder: cargo takes an unpacked old version for built
+  already (its files' dates are older), so `touch` them and look that the .exe differs.
 - **A file that doesn't open** is reported like a link (`Snapshot::failed`): a note
   names it, and a playlist (or a folder playing on by itself) goes on. mpv never says
   `eof` for one, except a song that starts well and is noise after (at its end at 0:00,
