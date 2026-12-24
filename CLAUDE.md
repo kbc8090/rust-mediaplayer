@@ -167,6 +167,13 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   read at once. The seek bar glides on in between, but only once mpv really plays
   (`Snapshot::moving`): counting while a file was still opening put it 0.3 s ahead,
   a visible jump in short clips.
+- **No raw mouse reports (Dec 2026):** winit asks Windows for every report a mouse sends
+  (Kyle's: 1000 a second; he may get an 8000 Hz one), which only games need:
+  `stop_raw_mouse` takes that back at startup. Moving the mouse still redraws (hover,
+  the bars), at most once per screen refresh: 3.6% CPU / 6% GPU on his PC, normal.
+  Under Wine 8000 Hz stops the drawing either way (not known if Windows does).
+  Testing drags there: delete window.txt before each run (the window's place is
+  remembered), and hold the button 0.15 s before moving.
 - **No crash.log:** the panic message box only (the no-log-file rule).
 - **Font (Dec 2026, Kyle's pick "A" from a mockup):** main menu → Font: a list of
   the 7 built-in fonts (Golos default; Bricolage Grotesque, Inter, Figtree,

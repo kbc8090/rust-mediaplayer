@@ -433,8 +433,9 @@ pub fn post_fullscreen(hwnd: isize, enter: bool) {
 }
 
 /// Install the window-procedure hook (taskbar clicks, fullscreen, erase-background)
-/// and switch off Windows' own window animations.
+/// and switch off Windows' own window animations, and the mouse's raw reports.
 pub fn hook_window(hwnd: isize) -> bool {
+    stop_raw_mouse();
     unsafe {
         let ok = SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, 0) != 0;
         // A tag on the window, so a second launch can find this player (see
@@ -451,6 +452,31 @@ pub fn hook_window(hwnd: isize) -> bool {
         DwmSetWindowAttribute(hwnd, 3, &on as *const i32 as *const c_void, 4);
         ok
     }
+}
+
+/// A kind of device whose raw reports Windows sends the program
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawDevice {
+    page: u16,
+    usage: u16,
+    flags: u32,
+    target: isize,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn RegisterRawInputDevices(devices: *const RawDevice, count: u32, size: u32) -> i32;
+}
+
+/// No raw mouse reports: winit asks Windows for every one a mouse sends (1000 a second,
+/// or 8000), for games. Nothing here uses them: the pointer's place, clicks and the wheel
+/// come as ordinary messages, which Windows doesn't let pile up. (Asked for once, as
+/// the program starts, so taken back once.)
+fn stop_raw_mouse() {
+    // (page 1, usage 2: mice; RIDEV_REMOVE, which wants no window named)
+    let mouse = RawDevice { page: 1, usage: 2, flags: 1, target: 0 };
+    unsafe { RegisterRawInputDevices(&mouse, 1, std::mem::size_of::<RawDevice>() as u32) };
 }
 
 // ── Starting maximized ────────────────────────────────────────────────────────
@@ -2638,5 +2664,34 @@ pub fn cursor_over(hwnd: isize) -> Option<(i32, i32)> {
             return None;
         }
         (p.x >= 0 && p.y >= 0 && p.x < r.right && p.y < r.bottom).then_some((p.x, p.y))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetRegisteredRawInputDevices(devices: *mut RawDevice, count: *mut u32, size: u32) -> u32;
+    }
+
+    /// The mouse's raw reports are given up, and nothing else is
+    #[test]
+    fn no_raw_mouse_reports() {
+        const SIZE: u32 = std::mem::size_of::<RawDevice>() as u32;
+        let asked_for = || {
+            let (mut list, mut count) = ([RawDevice::default(); 8], 8);
+            let n = unsafe { GetRegisteredRawInputDevices(list.as_mut_ptr(), &mut count, SIZE) };
+            let mut kinds: Vec<_> = list[..n as usize].iter().map(|d| (d.page, d.usage)).collect();
+            kinds.sort_unstable();
+            kinds
+        };
+        // (as winit does: the mouse and the keyboard)
+        let both = [2, 6].map(|usage| RawDevice { page: 1, usage, ..Default::default() });
+        assert_ne!(unsafe { RegisterRawInputDevices(both.as_ptr(), 2, SIZE) }, 0);
+        assert_eq!(asked_for(), [(1, 2), (1, 6)]);
+        stop_raw_mouse();
+        assert_eq!(asked_for(), [(1, 6)]);
     }
 }
