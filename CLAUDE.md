@@ -219,6 +219,18 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   playlist by itself, mpv's drawing replaced by so many ms of work (`take`), the swap by a wait
   for a made-up screen's refresh, GL_RASTERIZER_DISCARD on, everything at half speed for a PC
   twice as fast, and `ao=null` (the stand-in sound plays 20% slow, which hides drops).
+- **Online 4K60 stuttering with the processor at 25% (Dec 2026; Kyle's link:
+  youtu.be/ZZYuIgDB32o, 37 Mb/s):** his card decodes no VP9 (Tab: Method "Hardware", Decoder
+  "Software"), and much of YouTube's VP9 (`frame_parallel_decoding_mode` 0; his gta6 clip has
+  1) lets a picture be read only after the one before it: FFmpeg's threads, one picture each,
+  keep 2.5 cores busy however many there are (50 pictures a second at most on a heavy 4K60
+  clip). So VP9 links are decoded in strips (`in_strips`, `thread_type=slice`; from 8 threads
+  on, 12 pictures ahead): 48 -> 57 with the 4 cores here, 72 worked out for 6 from the timing of
+  each strip. Set as the link opens, whatever its size: changed while it plays, mpv stands still
+  for 3 s. The first picture comes sooner too (1440p60: 77 ms instead of 340, 4 cores). Not for
+  files: his gta6 is the other kind, which loses by it (73 -> 53 with 4 cores). AV1 for that
+  video was much worse on his PC, although a test clip of mine said otherwise: don't suggest it.
+  After a quality change Tab's "Buffered" is only the sound's.
 - **A clip stuttering only when opened cold (Dec 2026):** its sound starts 1.3 s after its
   picture (saved before 476a179). With sound, starting that hides a slow first drawing; here,
   or with no sound at all, the clock runs at once and a player just started drops 9 (0.15 s

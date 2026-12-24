@@ -893,6 +893,8 @@ fn read_info(m: &Mpv, stream_codec: Option<&str>) -> Vec<InfoRow> {
         let threads = match int("vd-lavc-threads") {
             Some(1) => "1 thread".to_owned(),
             Some(n) if n > 1 => format!("{n} threads"),
+            // (see heavy.rs: a VP9 link)
+            _ if text("vd-lavc-o").is_some_and(|o| o.contains("thread_type=slice")) => "all threads, in strips".to_owned(),
             _ => "all threads".to_owned(),
         };
         info.push(Item(

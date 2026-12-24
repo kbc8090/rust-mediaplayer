@@ -13,10 +13,11 @@
 //! drawn, it dropped 5-8 of the first 60, on any PC that decodes it only just in time;
 //! with the reserve 1-2. A fast PC fills it at once, a slow one waits 0.15 s longer.
 //! Without sound none is left out at all (there's nothing to keep up with: a late picture
-//! just shows late), unless the PC is so slow that it would play in slow motion. And everything else keeps out of the way of such a video: the
-//! seek bar's thumbnails open it only when the seek bar is hovered (their decoder, 1.2 s
-//! into the video, cost 4-8 more), and the controls are redrawn with its pictures, not
-//! in between (a PC that only just manages: 6-8 dropped instead of 13-18).
+//! just shows late), unless the PC is so slow that it would play in slow motion. And
+//! everything else keeps out of the way of such a video: the seek bar's thumbnails open it
+//! only when the seek bar is hovered (their decoder, 1.2 s into the video, cost 4-8 more),
+//! and the controls are redrawn with its pictures, not in between (a PC that only just
+//! manages: 6-8 dropped instead of 13-18).
 //!
 //! Videos without sound, or whose sound starts later (clips the player saved before
 //! 24 Dec 2026), wait for it too: with sound, starting that takes long enough to hide a
@@ -25,7 +26,8 @@
 //! only the first drawing is slow). Waiting costs these nothing: their first picture
 //! shows as soon as before. A normal video would start 0.2 s later, so it doesn't wait.
 //!
-//! Every other video, and links, start as they always did.
+//! Every other video, and links, start as they always did. A VP9 link is decoded another
+//! way, though (`in_strips`), and 12 pictures ahead too.
 
 use libmpv2::Mpv;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -176,6 +178,13 @@ impl Start {
     /// A file is open, its decoders not started yet (mpv waits meanwhile)
     pub fn preloaded(&self, m: &Mpv) {
         let path = m.get_property::<String>("path").unwrap_or_default();
+        // (settled now for all of the link's qualities: changed while it plays, mpv starts
+        // the decoder again from the last key frame, and stands still for seconds)
+        if crate::online::is_url(&path) && in_strips(&picture_codec(m), processor_threads()) {
+            let _ = m.set_property("file-local-options/vd-lavc-o", "thread_type=slice");
+            // (one picture at a time, none would be ready ahead for a slow one)
+            set_ahead(m);
+        }
         let video = opens_video(m, &path);
         let heavy = video.as_ref().is_some_and(|v| v.heavy);
         *self.opened.lock().unwrap_or_else(|e| e.into_inner()) = Some((path, Instant::now(), heavy));
@@ -194,9 +203,7 @@ impl Start {
         // (not with the graphics card decoding: it has only so many pictures to fill)
         let mut reserve = None;
         if heavy && m.get_property::<String>("hwdec").is_ok_and(|h| h == "no") {
-            for (name, value) in AHEAD {
-                let _ = m.set_property(&format!("file-local-options/{name}"), value);
-            }
+            set_ahead(m);
             reserve = Some(Reserve::new(video.fps, m.get_property::<i64>("vd-lavc-threads").unwrap_or(0)));
         }
         // (nothing to keep up with: every picture shows, a late one late)
@@ -362,6 +369,42 @@ fn opens_video(m: &Mpv, path: &str) -> Option<Video> {
         }
     }
     video.map(|(heavy, fps)| Video { heavy, fps, silent })
+}
+
+/// Have the file opening decoded 12 pictures ahead
+fn set_ahead(m: &Mpv) {
+    for (name, value) in AHEAD {
+        let _ = m.set_property(&format!("file-local-options/{name}"), value);
+    }
+}
+
+/// Whether an online video in this format is decoded in strips, on a processor that runs
+/// this many threads at once.
+///
+/// FFmpeg's own way is to work on several pictures at once. But much of YouTube's VP9 is
+/// made so that a picture can only be read once the one before it has been: however many
+/// cores there are, some 2.5 of them are kept busy, and 4K at 60 fps stutters with the
+/// processor at a quarter. The other way is one picture at a time, in the upright strips
+/// it's made of (8 from 1440p up, 4 at 1080p). Measured on a heavy 4K60 stream: at most 50
+/// pictures a second the first way; in strips 48-57 with 4 cores, 72 worked out for 6 and
+/// 110 for 9. (With few cores it gains little, and VP9 without that hitch loses by it.)
+/// The first picture comes sooner as well, as there aren't 13 of them to work through
+/// before one is shown: 0.08 s instead of 0.34 at 1440p60.
+fn in_strips(codec: &str, threads: usize) -> bool {
+    codec == "vp9" && threads >= 8
+}
+
+/// How many threads the processor runs at once (the tests: as if on a big one)
+fn processor_threads() -> usize {
+    if cfg!(test) { 12 } else { std::thread::available_parallelism().map_or(1, |n| n.get()) }
+}
+
+/// The format of an online video's picture ("" without one)
+fn picture_codec(m: &Mpv) -> String {
+    (0..m.get_property::<i64>("track-list/count").unwrap_or(0))
+        .find(|i| m.get_property::<String>(&format!("track-list/{i}/type")).is_ok_and(|t| t == "video"))
+        .and_then(|i| m.get_property::<String>(&format!("track-list/{i}/codec")).ok())
+        .unwrap_or_default()
 }
 
 /// Whether the sound of the video just starting comes in later than its picture
@@ -651,5 +694,55 @@ mod tests {
         assert!(too_slow(1.0, 0.5, 1.0));
         assert!(!too_slow(1.0, 0.5, 0.5) && too_slow(1.0, 1.0, 2.0), "its speed set to that");
         assert!(!too_slow(1.0, -3.0, 1.0) && !too_slow(1.0, 9.0, 1.0), "it jumped");
+    }
+
+    #[test]
+    fn what_is_decoded_in_strips() {
+        assert!(in_strips("vp9", 12) && in_strips("vp9", 8));
+        assert!(!in_strips("vp9", 4), "no faster with so few");
+        assert!(!in_strips("h264", 12) && !in_strips("av1", 12) && !in_strips("", 12));
+    }
+
+    /// A web server for one file: its address
+    fn served(file: &'static [u8]) -> String {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/video.webm", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for asked in server.incoming() {
+                let Ok(mut s) = asked else { return };
+                let _ = s.read(&mut [0; 4096]);
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: video/webm\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", file.len());
+                let _ = s.write_all(file);
+            }
+        });
+        address
+    }
+
+    /// A VP9 link is decoded in strips, before its first picture (changing that later
+    /// stops it for seconds); a file of one's own isn't, nor what's opened after the link.
+    /// (The real mpv.)
+    #[test]
+    fn a_vp9_link_is_decoded_in_strips() {
+        let _one = DRAWS.lock().unwrap_or_else(|e| e.into_inner());
+        let mpv = test_mpv();
+        let link = MpvLink::start(mpv.clone());
+        let vp9 = include_bytes!("../assets/test/vp9.webm");
+        let own = std::env::temp_dir().join("rmp-test-vp9.webm");
+        std::fs::write(&own, vp9).unwrap();
+        let (own, online) = (own.to_string_lossy().into_owned(), served(vp9));
+        for (file, strips) in [(online.as_str(), true), (own.as_str(), false), (SMALL, false), (online.as_str(), true)] {
+            link.command("loadfile", &[file, "replace"]);
+            link.set("pause", "no");
+            let since = Instant::now();
+            while !link.snapshot().moves(file) {
+                assert!(since.elapsed() < Duration::from_secs(10), "waited too long for {file}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let m = mpv.lock().unwrap();
+            assert_eq!(m.get_property::<String>("vd-lavc-o").unwrap().contains("thread_type=slice"), strips, "{file}");
+            assert_eq!(m.get_property::<String>("vd-queue-enable").unwrap() == "yes", strips, "{file}");
+        }
+        let _ = std::fs::remove_file(own);
     }
 }
