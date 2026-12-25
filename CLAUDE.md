@@ -193,7 +193,7 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   ahead (`read_ahead`; mpv's own is 1 s with `cache=no`, however many MB are allowed).
   Playlists, folders and dragged folders are read on other threads (`open_list`,
   `peek_folder`). A playlist's titles / lengths: half a second after its
-  first video has opened (`Start::settled`; 2 s for 4K60 or a slow one), in Windows'
+  first video has opened (`Start::settled`; 2 s for 4K60, however long opening took), in Windows'
   background mode, resting in between, and only until anything else is opened
   (`drop_playlist`). The playlist panel draws only the rows in view (5000 took 15 ms a
   frame). Kyle: leave the reading of the neighbouring pictures as it is.
@@ -227,11 +227,12 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   keep 2.5 cores busy however many there are (50 pictures a second at most on a heavy 4K60
   clip). So VP9 links are decoded in strips (`in_strips`, `thread_type=slice`; from 8 threads
   on, 12 pictures ahead): 48 -> 57 with the 4 cores here, 72 worked out for 6 from the timing of
-  each strip. Set as the link opens, whatever its size: changed while it plays, mpv stands still
-  for 3 s. The first picture comes sooner too (1440p60: 77 ms instead of 340, 4 cores). Not for
-  files: his gta6 is the other kind, which loses by it (73 -> 53 with 4 cores). AV1 for that
-  video was much worse on his PC, although a test clip of mine said otherwise: don't suggest it.
-  After a quality change Tab's "Buffered" is only the sound's.
+  each strip. Changed under a decoder at work, mpv stands still for 3 s: set as the link opens,
+  and when a quality is picked with no decoder in between (`switch_to`). The first picture comes
+  sooner too (1440p60: 77 ms instead of 340, 4 cores). Not for files: his gta6 is the other kind,
+  which loses by it (73 -> 53 with 4 cores). AV1 for that video was much worse on his PC, although
+  a test clip of mine said otherwise: don't suggest it. After a quality change Tab's "Buffered" is
+  only the sound's.
 - **That link still dropping whole stretches (Dec 2026; Kyle: "when a lot is going on"):** there
   it has 71 Mb/s, twice its average, for seconds. 8 strips is all a 4K VP9 picture has, and each
   waits for the slowest, so half the processor is about the most it can use (his question). Once
@@ -246,6 +247,26 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   slow graphics card would show it in slow motion: seen here, 5 s behind after 6). FFmpeg's VP9
   can't skip work when late (no `skip_frame`, no `skip_loop_filter`). This machine's speed
   drifts 5-10%: compare in turns, with bursts well over what it can do.
+- **After a review of heavy.rs (Dec 2026, 16 findings).** Fixed: with the decoding method on
+  Hardware and a format the card doesn't know (Kyle's setup), heavy files had nothing decoded
+  ahead. The card's decoder has its one thread from `hwdec-threads` now (more garbled AMD);
+  `vd-lavc-threads` stays 0, so mpv needn't start its decoder a second time when the processor
+  takes over. As mpv closes a video it has its last picture drawn again, 10 ms before the new
+  one's first: the frame's "redraw" flag tells them apart (`Renderer::again`; mpv's restart
+  event can come later than the picture). Going between a link's qualities that are decoded in
+  different ways, mpv shows black for a moment: `between` hides it, up to the first picture
+  *after* the black (one of the old ones can still be waiting). A stream joined in at a key
+  frame is "rawvideo" to mpv: `KeyFrame::vp9` says what it is. dav1d works on few pictures at
+  once (`at_once`). A `.ts` doesn't start at 0.
+- **Weighed in that review, right as it was (measured in turns):** late pictures show from
+  50 ms on (from the first one left out, 10 ms: no more showed in the busy parts, 0.3-0.6 s
+  behind instead of 0.06-0.15). Going back and forth between showing them and mpv's way, on a
+  60 Hz screen, is how it catches up (0.6 s in 2.5 s; mpv's way until in step: 8-10 pictures a
+  second meanwhile). New: from 0.2 s behind `framedrop=decoder`: H.264 / HEVC skip pictures
+  (far too heavy HEVC: 0.5 s behind instead of 1.1, 28 shown a second instead of 35). VP9 and
+  AV1 can't, so there a PC far too slow gets ever later; jumping doesn't help either (mpv
+  starts from an *earlier* key frame). Only a lower quality would: not built, Kyle's choice.
+  Measuring: no builds at the same time (one made a run look like a bug).
 - **Every picture of a video drew the window twice (Dec 2026; the same link, "still pretty
   bad", worse with Tab open):** egui does two redraws for each `request_repaint()`, and the
   needless one can hold up the next picture (mpv drops one that's 10 ms late, with A/V at 0 and

@@ -23,6 +23,7 @@
 //! was found: mpv reads from the right place after a jump, but the sound waits for
 //! the picture.
 
+use crate::heavy::switch_to;
 use crate::mpv_link::{Picture, Snapshot};
 use crate::online::LinkInfo;
 use libmpv2::events::Event;
@@ -50,6 +51,15 @@ struct KeyFrame {
     lead: f64,
     size: (i64, i64),
     fps: f64,
+    /// The stream is VP9 (for a joined one, mpv says "rawvideo": the part before it)
+    vp9: bool,
+}
+
+impl KeyFrame {
+    /// The stream's format, for `switch_to` (None: nothing special, as mpv says)
+    fn codec(&self) -> Option<&'static str> {
+        self.vp9.then_some("vp9")
+    }
 }
 
 /// The second mpv at work
@@ -145,7 +155,7 @@ impl Switcher {
             return;
         }
         if let Some(id) = track(m, &j.url) {
-            let _ = m.set_property("vid", id);
+            switch_to(m, Some(id), None);
             self.joined = None;
             return;
         }
@@ -197,11 +207,11 @@ impl Switcher {
             match want {
                 Picture::Own => {
                     if let Some(id) = track(m, "") {
-                        let _ = m.set_property("vid", id);
+                        switch_to(m, Some(id), None);
                     }
                 }
                 _ => {
-                    let _ = m.set_property("vid", "no");
+                    switch_to(m, None, None);
                 }
             }
             self.joined = None;
@@ -221,9 +231,6 @@ impl Switcher {
                     Some(None) => self.whole(m),
                     Some(Some(key)) if !in_reach(key.at - s.time_pos) => self.look(m, s, url, speed, info, wake),
                     Some(Some(key)) => {
-                        // (a stream added is read by as many threads as there are
-                        // cores if the graphics card can't decode it)
-                        let _ = m.set_property("vd-lavc-threads", 0_i64);
                         let j = Joined { edl: joined_at(url, &key), url: url.clone(), key };
                         // ("async": this thread, and anything pressed meanwhile,
                         // doesn't wait for it to open)
@@ -246,7 +253,7 @@ impl Switcher {
                 if wait > 0.01 {
                     return Some(Duration::from_secs_f64(wait.min(1.0)));
                 }
-                let _ = m.set_property("vid", id);
+                switch_to(m, Some(id), j.key.codec());
                 let joined = self.joined.replace(j.clone());
                 // (another one picked before the last had shown: still what was
                 // playing before that)
@@ -269,7 +276,7 @@ impl Switcher {
             Stage::Whole { since } => {
                 if let Some(id) = track(m, url) {
                     let at = self.here(m, s);
-                    let _ = m.set_property("vid", id);
+                    switch_to(m, Some(id), None);
                     let _ = m.command("seek", &[&format!("{at:.3}"), "absolute+exact"]);
                     self.joined = None;
                     self.done(m, &want);
@@ -281,13 +288,14 @@ impl Switcher {
                     self.stage = Stage::Idle;
                     self.failures += 1;
                     if let Some((id, joined)) = self.before.take() {
+                        let codec = joined.as_ref().and_then(|j| j.key.codec());
                         self.joined = joined;
                         if let Some(id) = id {
                             let at = self.here(m, s);
-                            let _ = m.set_property("vid", id);
+                            switch_to(m, Some(id), codec);
                             let _ = m.command("seek", &[&format!("{at:.3}"), "absolute+exact"]);
                         } else {
-                            let _ = m.set_property("vid", "no");
+                            switch_to(m, None, None);
                         }
                     }
                     self.jump = None;
@@ -333,7 +341,6 @@ impl Switcher {
         self.stop_looking();
         if let Some(Picture::Stream(url)) = &self.want {
             if track(m, url).is_none() {
-                let _ = m.set_property("vd-lavc-threads", 0_i64);
                 let _ = m.command("async", &["video-add", url, "auto"]);
             }
         }
@@ -384,7 +391,7 @@ fn switch_in(ahead: f64, speed: f64, lead: f64) -> Option<f64> {
 /// pictures shown, so mpv has it only then. (Not "video-params": the size is known
 /// before anything is decoded, the rest once something is. A PC that can't catch up
 /// decodes on and on without showing any of it.)
-fn picture_showing(m: &Mpv) -> bool {
+pub(crate) fn picture_showing(m: &Mpv) -> bool {
     m.get_property::<f64>("estimated-vf-fps").is_ok()
 }
 
@@ -514,6 +521,7 @@ fn find_key_frame(a: &Ask, cancel: &AtomicBool) -> Option<KeyFrame> {
                 lead: lead_for(jump, size, fps),
                 size,
                 fps,
+                vp9: m.get_property::<String>("current-tracks/video/codec").is_ok_and(|c| c == "vp9"),
             });
         }
     }
@@ -550,7 +558,7 @@ mod tests {
 
     #[test]
     fn joined_stream() {
-        let k = KeyFrame { at: 125.0, start: 10.0, lead: 0.4, size: (3840, 2160), fps: 59.94 };
+        let k = KeyFrame { at: 125.0, start: 10.0, lead: 0.4, size: (3840, 2160), fps: 59.94, vp9: true };
         assert_eq!(
             joined_at("https://x/a;b,c", &k),
             "edl://!no_chapters;%48%memory://YUV4MPEG2 W3840 H2160 F59940:1000 C420\n,start=0,length=125.005;%15%https://x/a;b,c,start=135.005"
@@ -630,7 +638,7 @@ mod tests {
     #[test]
     fn back_to_the_old_one() {
         let m = mpv_playing(&video(250));
-        let key = KeyFrame { at: 5.0, start: 0.0, lead: 0.1, size: (16, 16), fps: 25.0 };
+        let key = KeyFrame { at: 5.0, start: 0.0, lead: 0.1, size: (16, 16), fps: 25.0, vp9: false };
         let j = Joined { edl: video(0), url: "http://127.0.0.1:1/gone".to_owned(), key };
         m.command("video-add", &[&j.edl, "auto"]).unwrap();
         let mut q = Switcher::new();
@@ -651,7 +659,7 @@ mod tests {
     fn a_jump_back_while_switching() {
         let m = mpv_playing(&video(250));
         m.set_property("time-pos", 4.7).unwrap();
-        let key = KeyFrame { at: 5.0, start: 0.0, lead: 0.1, size: (16, 16), fps: 25.0 };
+        let key = KeyFrame { at: 5.0, start: 0.0, lead: 0.1, size: (16, 16), fps: 25.0, vp9: false };
         let url = video(250);
         let j = Joined { edl: joined_at(&url, &key), url: url.clone(), key };
         m.command("video-add", &[&j.edl, "auto"]).unwrap();
@@ -674,5 +682,50 @@ mod tests {
         let at = m.get_property::<f64>("time-pos").unwrap();
         assert!((1.0..3.0).contains(&at), "jumped to 1 s, but at {at}");
         assert!(picture_showing(&m) && q.want.is_none());
+    }
+
+    /// A link that opened in another format: its VP9 stream is decoded in strips, with
+    /// pictures ready ahead, from its first picture on; and what's not VP9 isn't
+    #[test]
+    fn a_picked_quality_is_decoded_its_own_way() {
+        let m = mpv_playing(&video(250));
+        let vp9 = std::env::temp_dir().join(format!("rmp-test-quality-{}.webm", std::process::id()));
+        std::fs::write(&vp9, include_bytes!("../assets/test/vp9.webm")).unwrap();
+        let url = vp9.to_string_lossy().into_owned();
+        let how = || (m.get_property::<String>("vd-lavc-o").unwrap().contains("thread_type=slice"), m.get_property::<String>("vd-queue-enable").unwrap());
+        assert_eq!(how(), (false, "no".into()));
+        m.command("video-add", &[&url, "auto"]).unwrap();
+        let mut q = Switcher::new();
+        q.want = Some(Picture::Stream(url.clone()));
+        q.stage = Stage::Whole { since: Instant::now() };
+        let s = Snapshot { time_pos: 0.1, duration: 10.0, ..Snapshot::default() };
+        q.step(&m, &s, None, || {});
+        assert_eq!((m.get_property::<i64>("vid").unwrap(), how()), (2, (true, "yes".into())));
+        q.want = Some(Picture::Own);
+        q.step(&m, &s, None, || {});
+        assert_eq!((m.get_property::<i64>("vid").unwrap(), how().0), (1, false));
+        // (with no sound either there's nothing at all for a moment: it goes on all the same)
+        assert!(within_a_second(|| picture_showing(&m)));
+        assert_eq!((m.get_property::<bool>("eof-reached").unwrap(), m.get_property::<bool>("pause").unwrap()), (false, false));
+
+        // From a key frame on: mpv calls that "rawvideo", whatever it is
+        let m = mpv_playing(&video(250));
+        let how = || (m.get_property::<String>("vd-lavc-o").unwrap().contains("thread_type=slice"), m.get_property::<String>("vd-queue-enable").unwrap());
+        let at = m.get_property::<f64>("time-pos").unwrap() + 0.5;
+        let key = KeyFrame { at, start: -at, lead: 0.2, size: (64, 64), fps: 25.0, vp9: true };
+        let j = Joined { edl: joined_at(&url, &key), url: url.clone(), key };
+        m.command("video-add", &[&j.edl, "auto"]).unwrap();
+        let mut q = Switcher::new();
+        q.want = Some(Picture::Stream(url));
+        q.stage = Stage::Waiting { j, since: Instant::now() };
+        q.step(&m, &Snapshot { time_pos: at - 0.2, duration: 10.0, ..Snapshot::default() }, None, || {});
+        assert_eq!((m.get_property::<i64>("vid").unwrap(), how()), (2, (true, "yes".into())));
+        assert!(within_a_second(|| picture_showing(&m)));
+        // It's no use after all: back to the one before, in its own way too
+        q.stage = Stage::Whole { since: Instant::now().checked_sub(Duration::from_secs(9)).unwrap() };
+        q.want = Some(Picture::Stream("gone".to_owned()));
+        q.step(&m, &s, None, || {});
+        assert_eq!((m.get_property::<i64>("vid").unwrap(), how().0), (1, false));
+        let _ = std::fs::remove_file(vp9);
     }
 }

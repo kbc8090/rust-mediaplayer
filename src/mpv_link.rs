@@ -413,8 +413,6 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
     // Just after a file is opened, the snapshot is refreshed more often, so its
     // length, chapters and picture size reach the UI without waiting a full tick
     let mut quick_until: Option<Instant> = None;
-    // Software fallback check (see below): which file, since when, and whether done
-    let mut fallback_check: (String, Instant, bool) = (String::new(), Instant::now(), false);
     // yt-dlp's answer about the last link: the link opened ("" for a file), the
     // address read about (that link, or a video of its playlist), what was found
     let (mut link, mut link_read) = (String::new(), String::new());
@@ -481,6 +479,9 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
                         if name == "time-pos" {
                             quality.before_jump(&m, value.parse().ok());
                         }
+                        if name == "hwdec" {
+                            crate::heavy::room_for(&m, &value);
+                        }
                         if !(name == "pause" && start.pause(value == "yes")) {
                             let _ = m.set_property(&name, value.as_str());
                         }
@@ -489,15 +490,6 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
                         // Until it moves (a moment later), for the seek bar
                         let soon = Instant::now() + Duration::from_millis(300);
                         quick_until = Some(quick_until.map_or(soon, |t| t.max(soon)));
-                    }
-                    if name == "hwdec" {
-                        // (the graphics card has only so many pictures to fill: none
-                        // decoded ahead)
-                        if value != "no" {
-                            let _ = m.set_property("vd-queue-max-samples", 1_i64);
-                        }
-                        // New decoding method: check the fallback again
-                        fallback_check = (String::new(), Instant::now(), false);
                     }
                 }
                 Job::Command(name, _) if name == "seek" && last_seek != Some(i) => {}
@@ -513,10 +505,7 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
                             dev.check(&m, !fresh);
                         }
                         quick_until = Some(Instant::now() + Duration::from_millis(1500));
-                        // Each file opened is checked afresh: the software
-                        // fallback (the same file opened again had kept the old
-                        // "done", and its single thread), and its chapters
-                        fallback_check = (String::new(), Instant::now(), false);
+                        // Each file's chapters and subtitles are read afresh
                         chapter_key = (String::new(), -1);
                         subs_key = (String::new(), -1);
                         // Forget yt-dlp's answer about the last link: opening the same
@@ -532,11 +521,6 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
                         starts = start.starts().0;
                         (played, nothing) = (false, false);
                         quality.reset();
-                        // A previous file may have needed software threads (see below);
-                        // a hardware decoder gets its single thread back
-                        if m.get_property::<String>("hwdec").is_ok_and(|h| h != "no") {
-                            let _ = m.set_property("vd-lavc-threads", 1_i64);
-                        }
                     }
                     if name == "seek" || name == "frame-back-step" {
                         let to = args.first().filter(|_| args.get(1).is_some_and(|how| how.starts_with("absolute")));
@@ -566,9 +550,6 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
                 }
                 Job::Picture(p) => {
                     quality.pick(&m, p);
-                    // (quality.rs gives a stream added all the threads, should the
-                    // graphics card not decode it: nothing to check)
-                    fallback_check.2 = true;
                 }
                 Job::Wake => {}
                 Job::AudioDevice(name) => {
@@ -735,31 +716,6 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
             subs = Arc::new(list);
             s.subs = subs.clone();
             subs_key = sk;
-        }
-        // Hardware decoding was asked for, but this file's format can't be decoded
-        // by the GPU (AV1 on older cards, say): mpv quietly decodes it in software,
-        // still held to the single thread meant for the hardware decoder, and 1440p
-        // or 4K at 60 fps can't keep up on one core. Give it all threads back: mpv
-        // restarts the decoder for that by itself, where it was. (No "video-reload":
-        // it does nothing for a file's own track, and a quality changed to, see
-        // quality.rs, would be read from the start of the video again: a picture
-        // standing still for half a minute.) (Checked for the first seconds of each
-        // file: mpv can also give up on the GPU a moment into decoding.)
-        if fallback_check.0 != path {
-            fallback_check = (path, Instant::now(), false);
-        }
-        if !fallback_check.2 && fallback_check.1.elapsed() < Duration::from_secs(4) {
-            let wanted = m.get_property::<String>("hwdec").unwrap_or_default();
-            let current = m.get_property::<String>("hwdec-current");
-            let image = m.get_property::<bool>("current-tracks/video/image").unwrap_or(false);
-            if wanted != "no"
-                && current.as_deref() == Ok("no")
-                && !image
-                && m.get_property::<i64>("vd-lavc-threads").unwrap_or(0) == 1
-            {
-                let _ = m.set_property("vd-lavc-threads", 0_i64);
-                fallback_check.2 = true;
-            }
         }
         // A link: once it plays (or mpv gives up on it), read what yt-dlp said
         // about it, once. (The app clears mpv's copy before opening each link.)

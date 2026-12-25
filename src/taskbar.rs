@@ -431,6 +431,13 @@ pub fn take_monitor_changed() -> bool {
     MONITOR_CHANGED.swap(false, Ordering::Relaxed)
 }
 
+/// The refresh rate of the screen the window is on, as Windows rounds it. (Before it ever
+/// moved: the main one's.)
+pub fn screen_hz() -> Option<f64> {
+    let here = MONITOR.load(Ordering::Relaxed);
+    unsafe { monitor_mode(if here != 0 { here } else { MonitorFromWindow(0, 1) }) }.map(|(_, hz, _)| hz as f64)
+}
+
 /// Ask the window procedure to switch fullscreen on/off. The switch is *posted*, so it
 /// runs between two frames instead of in the middle of one: the old frame is never
 /// stretched into the resized window, which is what looked like flicker.

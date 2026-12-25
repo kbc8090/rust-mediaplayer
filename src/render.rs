@@ -11,6 +11,7 @@ unsafe extern "C" {
     fn mpv_render_context_set_update_callback(ctx: *mut c_void, callback: extern "C" fn(*mut c_void), data: *mut c_void);
     fn mpv_render_context_update(ctx: *mut c_void) -> u64;
     fn mpv_render_context_render(ctx: *mut c_void, params: *mut Param) -> c_int;
+    fn mpv_render_context_get_info(ctx: *mut c_void, param: Param) -> c_int;
 }
 
 /// One setting of a call: a list of them ends with kind 0
@@ -32,9 +33,20 @@ const API_TYPE: c_int = 1;
 const OPENGL_INIT: c_int = 2;
 const OPENGL_FBO: c_int = 3;
 const FLIP_Y: c_int = 4;
+const NEXT_FRAME_INFO: c_int = 11;
 const SKIP_RENDERING: c_int = 13;
 /// `mpv_render_context_update`: there's a new frame
 const UPDATE_FRAME: u64 = 1;
+/// What the next frame is: what was shown last, wanted once more
+const FRAME_REDRAW: u64 = 2;
+
+/// `mpv_render_frame_info`
+#[repr(C)]
+#[derive(Default)]
+struct FrameInfo {
+    flags: u64,
+    target_time: i64,
+}
 
 #[repr(C)]
 struct OpenGlInit {
@@ -89,6 +101,14 @@ impl Renderer {
         unsafe { mpv_render_context_update(self.ctx) & UPDATE_FRAME != 0 }
     }
 
+    /// Whether the new frame is only what mpv showed last, to be drawn again (something about
+    /// the picture was changed, or its video is being closed). To be asked before it's drawn.
+    pub fn again(&self) -> bool {
+        let mut info = FrameInfo::default();
+        let got = unsafe { mpv_render_context_get_info(self.ctx, Param::new(NEXT_FRAME_INFO, &mut info)) };
+        got >= 0 && info.flags & FRAME_REDRAW != 0
+    }
+
     /// Draw the newest frame into `fbo` (0: the window), upright
     pub fn draw(&self, fbo: i32, w: i32, h: i32) {
         let mut target = OpenGlFbo { fbo, w, h, format: 0 };
@@ -130,5 +150,60 @@ mod tests {
         .unwrap();
         let get = |name| m.get_property::<String>(name).unwrap();
         assert_eq!((get("dither-size-fruit"), get("dither"), get("dither-depth")), ("5".into(), "fruit".into(), "auto".into()));
+    }
+
+    /// The previous video's last picture, which mpv wants drawn again as it closes that one,
+    /// can be told from the new one's first. (The real mpv, drawing into memory.)
+    #[test]
+    fn a_new_picture_is_told_from_an_old_one() {
+        const SW_SIZE: c_int = 17;
+        const SW_FORMAT: c_int = 18;
+        const SW_STRIDE: c_int = 19;
+        const SW_POINTER: c_int = 20;
+        // (never closed: with a renderer still there mpv ends the whole process)
+        let m = std::mem::ManuallyDrop::new(
+            Mpv::with_initializer(|init| {
+                for (k, v) in [("vo", "libmpv"), ("ao", "null"), ("load-scripts", "no"), ("ytdl", "no"), ("idle", "yes")] {
+                    init.set_property(k, v)?;
+                }
+                Ok(())
+            })
+            .unwrap(),
+        );
+        let mut ctx = std::ptr::null_mut();
+        let mut params = [Param { kind: API_TYPE, data: c"sw".as_ptr().cast_mut().cast() }, Param::END];
+        assert!(unsafe { mpv_render_context_create(&mut ctx, m.ctx.as_ptr().cast(), params.as_mut_ptr()) } >= 0);
+        let r = Renderer { ctx };
+        // Whether each picture drawn in the next moment is red (or blue), and `again`
+        let watch = || {
+            let mut seen = Vec::new();
+            let since = std::time::Instant::now();
+            while since.elapsed() < std::time::Duration::from_millis(500) {
+                if r.new_frame() {
+                    let again = r.again();
+                    let (mut size, mut stride, mut px) = ([16 as c_int, 16], 64_usize, [0_u8; 16 * 64]);
+                    r.render(&mut [
+                        Param::new(SW_SIZE, &mut size),
+                        Param { kind: SW_FORMAT, data: c"rgb0".as_ptr().cast_mut().cast() },
+                        Param::new(SW_STRIDE, &mut stride),
+                        Param::new(SW_POINTER, &mut px),
+                        Param::END,
+                    ]);
+                    seen.push((px[8 * 64 + 32] > 100, again));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            seen
+        };
+        m.command("loadfile", &["av://lavfi:color=red:s=64x64:r=30"]).unwrap();
+        assert_eq!(watch().first(), Some(&(true, false)), "its first picture is a new one");
+        for (file, red) in [("av://lavfi:color=blue:s=64x64:r=30", false), ("av://lavfi:color=red:s=64x64:r=30", true)] {
+            m.command("loadfile", &[file]).unwrap();
+            let seen = watch();
+            let first = seen.iter().position(|(r, _)| *r == red).expect("it shows");
+            // (one more of the old video may have been on its way)
+            assert!(seen[..first].iter().skip(1).all(|(_, again)| *again), "{seen:?}");
+            assert!(!seen[first].1, "{seen:?}");
+        }
     }
 }

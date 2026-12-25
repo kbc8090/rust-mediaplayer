@@ -26,8 +26,12 @@
 //! only the first drawing is slow). Waiting costs these nothing: their first picture
 //! shows as soon as before. A normal video would start 0.2 s later, so it doesn't wait.
 //!
+//! What counts is the first *new* picture: as mpv closes the video before, it has that
+//! one's last picture drawn again, 10 ms before the new one's first (`waiting`).
+//!
 //! Every other video, and links, start as they always did. A VP9 link is decoded another
-//! way, though (`in_strips`), and 12 pictures ahead too.
+//! way, though (`in_strips`), and 12 pictures ahead too. Decided again for every quality
+//! picked (`switch_to`).
 //!
 //! While it plays, a heavy video (links too) has busy moments that take longer to decode
 //! than to show: Kyle's 4K60 link, twice its usual bitrate whenever much moves. So once it
@@ -41,6 +45,11 @@
 //! Measured with bursts 15% too heavy, of 3 and 6 s: 770
 //! dropped before; 89 with 40 pictures ready, none with 60; none with 12 and the late ones
 //! shown (0.4 s behind the sound at worst, made up for after).
+//!
+//! From 0.2 s behind, the decoder is also told to skip pictures that no other one is built
+//! on: H.264 and HEVC have some (measured far too heavy: 1.4 s behind after 4 s instead of
+//! 2.5). VP9 and AV1 have none it can skip, so on a PC far too slow for one of those the
+//! picture gets ever later, whatever mpv does with it: only a lower quality helps.
 
 use libmpv2::Mpv;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -55,14 +64,9 @@ const HEAVY: f64 = 300e6;
 /// in seconds, from which the sound starts late (0.4 at most when they start together)
 const LATE: f64 = 0.6;
 
-/// Pictures decoded ahead (12 MB each at 4K, twice that in 10 bits, and at most this much)
+/// Pictures decoded ahead (12 MB each at 4K, twice that in 10 bits), and at most this much
 const AHEAD_PICTURES: usize = 12;
-const AHEAD: [(&str, &str); 4] = [
-    ("vd-queue-enable", "yes"),
-    ("vd-queue-max-samples", "12"), // (AHEAD_PICTURES)
-    ("vd-queue-max-secs", "1"),
-    ("vd-queue-max-bytes", "192MiB"),
-];
+const AHEAD_BYTES: u64 = 192 << 20;
 
 /// FFmpeg's option for that (see `in_strips`)
 const STRIPS: &str = "thread_type=slice";
@@ -75,6 +79,8 @@ const MOST_PICTURES: i64 = 120;
 /// again below that
 const BEHIND: f64 = 0.05;
 const ON_TIME: f64 = 0.02;
+/// Later than this, those that no other picture is built on aren't decoded at all
+const TOO_LATE: f64 = 0.2;
 
 /// Not drawn this long after its first picture was ready (the window is minimized): it
 /// starts anyway
@@ -88,16 +94,25 @@ const LONGEST: Duration = Duration::from_secs(3);
 const RESERVE_LIMIT: Duration = Duration::from_millis(400);
 const STUCK: Duration = Duration::from_millis(100);
 
-/// How long a video gets before other files are read: from its opening, or (a heavy one,
-/// or one that hasn't opened yet) from being asked for
+/// How long a video gets before other files are read, from its opening: a heavy one more
 const SETTLED: Duration = Duration::from_millis(500);
 const HEAD_START: Duration = Duration::from_secs(2);
+/// And this long to open at all (a hard disk that slept)
+const OPENING: Duration = Duration::from_secs(10);
 
 /// The window's thread is having mpv draw a picture that's waited for; how many of those
-/// it has drawn; and one is waited for
+/// it has drawn; one is waited for; and it's there by now
 static DRAWING: AtomicBool = AtomicBool::new(false);
 static DRAWN: AtomicU32 = AtomicU32::new(0);
 static WAITING: AtomicBool = AtomicBool::new(false);
+static THERE: AtomicBool = AtomicBool::new(false);
+/// mpv is going from one of a link's pictures to another without a decoder for a moment
+/// (see `switch_to`): one of these
+static BETWEEN: AtomicU32 = AtomicU32::new(NOT_BETWEEN);
+const NOT_BETWEEN: u32 = 0;
+const LEFT: u32 = 1;
+/// The black in between has been hidden: the next picture is the new one's
+const BLACK: u32 = 2;
 
 /// (`w`, `h`, `fps`: 0 while not known)
 pub fn is_heavy(w: i64, h: i64, fps: f64) -> bool {
@@ -106,9 +121,23 @@ pub fn is_heavy(w: i64, h: i64, fps: f64) -> bool {
     w.max(0) as f64 * h.max(0) as f64 * fps >= HEAVY
 }
 
-/// Whether a video waits for its first picture to be drawn
-pub fn waiting() -> bool {
-    WAITING.load(Ordering::SeqCst)
+/// Whether a video waits for its first picture to be drawn, and this may be it. `again`:
+/// mpv only wants what it showed last drawn again. As it closes the video before, it does
+/// that twice, the second time 10 ms before the new one's first picture.
+pub fn waiting(again: bool) -> bool {
+    WAITING.load(Ordering::SeqCst) && (!again || THERE.load(Ordering::SeqCst))
+}
+
+/// Whether what mpv has to draw isn't for showing: the black between two of a link's
+/// pictures (`again`: as for `waiting`; the new one's first picture is none of those, nor
+/// is one of the old one's that was still to be drawn)
+pub fn between(again: bool) -> bool {
+    if again {
+        let _ = BETWEEN.compare_exchange(LEFT, BLACK, Ordering::SeqCst, Ordering::SeqCst);
+        return BETWEEN.load(Ordering::SeqCst) != NOT_BETWEEN;
+    }
+    let _ = BETWEEN.compare_exchange(BLACK, NOT_BETWEEN, Ordering::SeqCst, Ordering::SeqCst);
+    false
 }
 
 /// Lasts as long as mpv draws that picture
@@ -142,9 +171,8 @@ struct Held {
 
 /// Pictures decoded ahead before a heavy video starts
 struct Reserve {
-    /// How far the decoder has read when it's full, in seconds from the picture showing
-    full: f64,
-    /// How far it has now, and since when
+    fps: f64,
+    /// How far the decoder has read now, in seconds from the picture showing, and since when
     read: f64,
     since: Instant,
     /// Since when it's the only thing waited for
@@ -152,16 +180,15 @@ struct Reserve {
 }
 
 impl Reserve {
-    /// `working`: how many the decoder works on at once, besides those done
-    fn new(fps: f64, working: usize) -> Self {
-        let pictures = (AHEAD_PICTURES + working) as f64 - 0.5;
-        Self { full: pictures / if fps > 0.0 { fps } else { 60.0 }, read: 0.0, since: Instant::now(), waiting: None }
+    fn new(fps: f64) -> Self {
+        Self { fps, read: 0.0, since: Instant::now(), waiting: None }
     }
 
     /// Whether there's no use waiting for it any longer. `ahead`: how far the decoder has
-    /// read now; `ready`: since when there's a first picture (it may have been at that one
-    /// for long); `last`: nothing else is waited for.
-    fn done(&mut self, ahead: f64, ready: Option<Instant>, last: bool) -> bool {
+    /// read now; `working`: how many pictures it works on at once, besides those done;
+    /// `ready`: since when there's a first picture (it may have been at that one for long);
+    /// `last`: nothing else is waited for.
+    fn done(&mut self, ahead: f64, working: usize, ready: Option<Instant>, last: bool) -> bool {
         if ahead > self.read {
             (self.read, self.since) = (ahead, Instant::now());
         }
@@ -169,7 +196,8 @@ impl Reserve {
             return false;
         }
         let waiting = *self.waiting.get_or_insert_with(Instant::now);
-        self.read >= self.full || self.since.max(ready.unwrap_or(waiting)).elapsed() > STUCK || waiting.elapsed() > RESERVE_LIMIT
+        let full = ((AHEAD_PICTURES + working) as f64 - 0.5) / if self.fps > 0.0 { self.fps } else { 60.0 };
+        self.read >= full || self.since.max(ready.unwrap_or(waiting)).elapsed() > STUCK || waiting.elapsed() > RESERVE_LIMIT
     }
 }
 
@@ -178,6 +206,8 @@ struct Pace {
     /// More pictures are kept ready than the 12 of the start
     ready: Option<Ready>,
     late: Late,
+    /// It was a heavy video at the last look
+    heavy: bool,
 }
 
 struct Ready {
@@ -212,6 +242,8 @@ struct Late {
     before: bool,
     /// They're shown: how late they were, and when that was
     shown: Option<(f64, Instant)>,
+    /// And the decoder leaves out what it can (`TOO_LATE`)
+    skipping: bool,
     /// Showing them didn't help: not again until they've been on time
     gave_up: bool,
 }
@@ -226,6 +258,13 @@ impl Late {
     /// come are shown, late or not. That ends when they're on time again; or enough are
     /// waiting; or they get no further towards it for a second (the decoder keeps up, but
     /// a 60 Hz screen shows no more pictures a second than the video has).
+    ///
+    /// Then what's waiting by now goes at once, 0.2 s of it, and the next ones show again
+    /// while the decoder gets ahead once more. Meant to be so: in the player 0.6 s were made
+    /// up for within 2.5 s of the busy part's end, at nearly full smoothness. (Tried: mpv's
+    /// way until it's on time again, or for a second: 8-10 pictures a second meanwhile, and
+    /// later. And showing them from the first one left out, 10 ms late, not from `BEHIND`: no
+    /// more of them showed in the busy parts, 0.3-0.6 s behind instead of 0.06-0.15.)
     fn look(&mut self, late: f64, waiting: Option<f64>, now: Instant) -> Option<&'static str> {
         if late < ON_TIME {
             self.gave_up = false;
@@ -242,6 +281,10 @@ impl Late {
         // (a guess, that the decoder is what's slow, isn't to put the picture seconds behind)
         self.gave_up = waiting.is_none() && late > 1.0;
         if late >= ON_TIME && !enough && !self.gave_up {
+            if late > TOO_LATE && !self.skipping {
+                self.skipping = true;
+                return Some("decoder");
+            }
             if now.saturating_duration_since(since) < Duration::from_secs(1) {
                 return None;
             }
@@ -250,9 +293,49 @@ impl Late {
                 return None;
             }
         }
-        (self.before, self.shown) = (false, None);
+        (self.before, self.shown, self.skipping) = (false, None, false);
         Some("vo")
     }
+}
+
+/// Whether a silent video that shows every picture keeps up: a PC that can't at all isn't
+/// to play it in slow motion
+#[derive(Default)]
+struct Unhurried {
+    /// When it was last looked at, and where it was then (None: it wasn't moving)
+    last: Option<(Instant, f64)>,
+    /// For how long it has been watched, how far it went, and how far it should have
+    took: f64,
+    went: f64,
+    due: f64,
+    /// It was too slow for the second before too
+    slow: bool,
+}
+
+impl Unhurried {
+    /// `at`: where it is now. Whether it's too slow: for two seconds on end (one alone may
+    /// be the hard disk). Where it jumped or began again (Repeat) says nothing.
+    fn too_slow(&mut self, at: f64, moving: bool, speed: f64, now: Instant) -> bool {
+        let Some((then, was)) = std::mem::replace(&mut self.last, moving.then_some((now, at))) else { return false };
+        let (took, went) = (now.saturating_duration_since(then).as_secs_f64(), at - was);
+        if !moving || went < 0.0 || went > took * speed + 0.5 {
+            return false;
+        }
+        (self.took, self.went, self.due) = (self.took + took, self.went + went, self.due + took * speed);
+        if self.took < 1.0 {
+            return false;
+        }
+        let slow = self.went < 0.85 * self.due;
+        (self.took, self.went, self.due) = (0.0, 0.0, 0.0);
+        std::mem::replace(&mut self.slow, slow) && slow
+    }
+}
+
+/// Whether every picture of a silent video can be shown: not if it has more a second than
+/// the screen (120 fps on a TV played at half its speed). `hz`: as Windows rounds it
+/// (59 is 59.94)
+fn screen_keeps_up(fps: f64, hz: Option<f64>) -> bool {
+    hz.is_none_or(|hz| fps <= (hz + 1.0) * 1.01)
 }
 
 /// How much of the video is waiting to be shown, in seconds, when its decoder has read
@@ -266,11 +349,19 @@ fn working_on(m: &Mpv) -> usize {
     if m.get_property::<String>("vd-lavc-o").is_ok_and(|o| o.contains(STRIPS)) {
         return 1;
     }
-    match m.get_property::<i64>("vd-lavc-threads").unwrap_or(0) {
+    let threads = match m.get_property::<i64>("vd-lavc-threads").unwrap_or(0) {
         // (mpv's own choice: one more than the processor has)
         0 => std::thread::available_parallelism().map_or(1, |n| n.get() + 1).min(16),
         n => n.max(1) as usize,
-    }
+    };
+    at_once(&m.get_property::<String>("current-tracks/video/codec").unwrap_or_default(), threads)
+}
+
+/// FFmpeg's own decoders: a picture for each thread. AV1's (dav1d) has several threads on
+/// each: the square root of their number, rounded up, and one more it holds on to.
+/// (Measured: 5 with 13 threads, 4 with 5.)
+fn at_once(codec: &str, threads: usize) -> usize {
+    if codec == "av1" { ((threads as f64).sqrt().ceil() as usize).min(8) + 1 } else { threads }
 }
 
 /// How long drawing one of mpv's pictures takes, in microseconds
@@ -294,9 +385,8 @@ pub struct Start {
     watched: Mutex<Option<u32>>,
     /// The file that opened last, when, and whether it's a heavy video
     opened: Mutex<Option<(String, Instant, bool)>>,
-    /// A silent heavy video of which every picture shows, as long as it keeps up: when it
-    /// was last looked at, and where it was then (None: it wasn't moving)
-    unhurried: Mutex<Option<Option<(Instant, f64)>>>,
+    /// A silent heavy video of which every picture shows, as long as it keeps up
+    unhurried: Mutex<Option<Unhurried>>,
     /// How the video playing keeps up
     pace: Mutex<Pace>,
     /// How many times playback has (re)started, and the last time's file and width:
@@ -318,16 +408,19 @@ impl Start {
         if online {
             // (settled now for all of the link's qualities: changed while it plays, mpv
             // starts the decoder again from the last key frame, and stands still for seconds)
-            let strips = in_strips(&picture_codec(m), processor_threads());
+            let strips = pictures(m).next().is_some_and(|p| in_strips(&p.codec, processor_threads()));
             if strips {
                 let _ = m.set_property("file-local-options/vd-lavc-o", STRIPS);
             }
-            // (one picture at a time, none would be ready ahead for a slow one. Not where a
-            // graphics card keeps them: it has only so many pictures to fill)
-            let ahead = strips || video.as_ref().is_some_and(|v| v.heavy);
-            if ahead && m.get_property::<String>("hwdec").is_ok_and(|h| h != "nvdec") {
+            // (one picture at a time, none would be ready ahead for a slow one)
+            if strips || video.as_ref().is_some_and(|v| v.heavy) {
                 set_ahead(m);
             }
+        }
+        BETWEEN.store(NOT_BETWEEN, Ordering::SeqCst);
+        *self.unhurried.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(v) = video.as_ref().filter(|v| v.heavy && v.silent && (online || is_a_video(&path))) {
+            self.show_every_picture(m, v.fps);
         }
         let video = video.filter(|_| !online && is_a_video(&path));
         let heavy = video.as_ref().is_some_and(|v| v.heavy);
@@ -339,38 +432,45 @@ impl Start {
             return;
         }
         let drawn = DRAWN.load(Ordering::SeqCst);
+        THERE.store(false, Ordering::SeqCst);
         WAITING.store(true, Ordering::SeqCst);
         if !heavy && !video.silent {
             *self.watched.lock().unwrap_or_else(|e| e.into_inner()) = Some(drawn);
             return;
         }
-        // (not with the graphics card decoding: it has only so many pictures to fill)
-        let mut reserve = None;
-        if heavy && m.get_property::<String>("hwdec").is_ok_and(|h| h == "no") {
+        // (whatever the decoding method: the card may turn out not to know this format, and
+        // mpv decodes it on the processor then)
+        let reserve = heavy.then(|| Reserve::new(video.fps));
+        if heavy {
             set_ahead(m);
-            reserve = Some(Reserve::new(video.fps, working_on(m)));
-        }
-        // (nothing to keep up with: every picture shows, a late one late)
-        if heavy && video.silent {
-            let _ = m.set_property("file-local-options/framedrop", "no");
-            *self.unhurried.lock().unwrap_or_else(|e| e.into_inner()) = Some(None);
         }
         let paused = m.get_property::<bool>("pause").unwrap_or(false);
         let _ = m.set_property("pause", "yes");
         *held = Some(Held { since: Instant::now(), ready: None, drawn, reserve, play: !paused });
     }
 
-    /// Whether `path`, asked for `waited` ago, has had its start to itself, so that other
-    /// files can be read from the same disk
-    pub fn settled(&self, path: &str, waited: Duration) -> bool {
-        let opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
-        waited >= HEAD_START
-            || opened.as_ref().is_some_and(|(p, at, heavy)| p == path && !heavy && at.elapsed() >= SETTLED)
+    /// Nothing to keep up with: every picture shows, a late one late
+    fn show_every_picture(&self, m: &Mpv, fps: f64) {
+        if screen_keeps_up(fps, crate::taskbar::screen_hz()) {
+            let _ = m.set_property("file-local-options/framedrop", "no");
+            *self.unhurried.lock().unwrap_or_else(|e| e.into_inner()) = Some(Unhurried::default());
+        }
     }
 
-    /// Whether `path` is open and a heavy video
-    pub fn heavy(&self, path: &str) -> bool {
-        self.opened.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(p, _, heavy)| p == path && *heavy)
+    /// Whether `path`, asked for `waited` ago, has had its start to itself, so that other
+    /// files can be read from the same disk. (Or another one opened since: that has.)
+    pub fn settled(&self, path: &str, waited: Duration) -> bool {
+        match self.opened.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            Some((p, at, heavy)) => at.elapsed() >= if *heavy { HEAD_START } else { SETTLED } && (p == path || waited >= HEAD_START),
+            None => waited >= OPENING,
+        }
+    }
+
+    /// Whether `path` has been open for a moment and is no heavy video. (Not open yet: no,
+    /// it may well be one.)
+    pub fn light(&self, path: &str) -> bool {
+        let opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
+        opened.as_ref().is_some_and(|(p, at, heavy)| p == path && !heavy && at.elapsed() >= SETTLED)
     }
 
     /// mpv says playback (re)starts: the first picture is ready
@@ -379,6 +479,7 @@ impl Start {
             let mut s = self.starts.lock().unwrap_or_else(|e| e.into_inner());
             *s = (s.0 + 1, path, width);
         }
+        THERE.store(true, Ordering::SeqCst);
         let mut held = self.lock();
         if let Some(h) = held.as_mut() {
             h.ready.get_or_insert_with(Instant::now);
@@ -420,8 +521,11 @@ impl Start {
         if held.as_ref().is_some_and(|h| h.play) {
             let _ = m.set_property("pause", "no");
         }
-        Self::forget(&mut held);
-        *self.watched.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // (only if it was this mpv's: the thumbnails' one opens things too)
+        let watched = self.watched.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if held.is_some() || watched.is_some() {
+            Self::forget(&mut held);
+        }
     }
 
     /// Let it play if its first picture is drawn (and a heavy one's reserve is full).
@@ -429,9 +533,14 @@ impl Start {
     pub fn tick(&self, m: &Mpv) -> bool {
         let mut held = self.lock();
         let Some(h) = held.as_mut() else { return false };
+        room_after_all(m);
         let drawn = !DRAWING.load(Ordering::SeqCst)
             && h.ready.is_some_and(|r| DRAWN.load(Ordering::SeqCst) != h.drawn || r.elapsed() > UNDRAWN);
-        let full = h.reserve.as_mut().is_none_or(|r| r.done(decoder_ahead(m).unwrap_or(0.0), h.ready, drawn));
+        // (none with the card decoding: that's quick enough)
+        if h.reserve.is_some() && m.get_property::<String>("hwdec-current").is_ok_and(|how| how != "no") {
+            h.reserve = None;
+        }
+        let full = h.reserve.as_mut().is_none_or(|r| r.done(decoder_ahead(m).unwrap_or(0.0), working_on(m), h.ready, drawn));
         if !(drawn && full) && h.since.elapsed() < LONGEST {
             return true;
         }
@@ -445,7 +554,12 @@ impl Start {
     /// Called while a file is open, ten times a second, with its position, whether it's
     /// moving, and a heavy video's frame rate (now: a link's quality can change)
     pub fn follow(&self, m: &Mpv, at: f64, moving: bool, heavy: Option<f64>) {
+        // (no black was drawn in between, and the new one shows)
+        if BETWEEN.load(Ordering::SeqCst) != NOT_BETWEEN && crate::quality::picture_showing(m) {
+            BETWEEN.store(NOT_BETWEEN, Ordering::SeqCst);
+        }
         if moving {
+            room_after_all(m);
             self.keep_pace(m, at, heavy);
         }
         self.not_in_slow_motion(m, at, moving);
@@ -454,8 +568,21 @@ impl Start {
     /// Pictures kept ready, and what happens to late ones: see the notes at the top
     fn keep_pace(&self, m: &Mpv, at: f64, heavy: Option<f64>) {
         let mut pace = self.pace.lock().unwrap_or_else(|e| e.into_inner());
-        let far = heavy.is_some() && m.get_property::<String>("hwdec-current").is_ok_and(|h| h == "no");
-        if far {
+        let began = !std::mem::replace(&mut pace.heavy, heavy.is_some());
+        let Some(fps) = heavy else {
+            // (a lighter quality picked)
+            if pace.ready.take().is_some() {
+                room_for(m, &m.get_property::<String>("hwdec-current").unwrap_or_default());
+            }
+            let silent = !began && self.unhurried.lock().unwrap_or_else(|e| e.into_inner()).take().is_some();
+            let late = std::mem::take(&mut pace.late);
+            if late.shown.is_some() || silent {
+                let _ = m.set_property("file-local-options/framedrop", "vo");
+            }
+            return;
+        };
+        let how = m.get_property::<String>("hwdec-current").unwrap_or_default();
+        if how == "no" {
             if pace.ready.is_none() {
                 let _ = m.set_property("file-local-options/vd-queue-max-bytes", stock(free_memory()) as i64);
             }
@@ -463,40 +590,39 @@ impl Start {
                 let _ = m.set_property("file-local-options/vd-queue-max-samples", pictures);
             }
         } else if pace.ready.take().is_some() {
-            set_ahead(m);
+            room_for(m, &how);
         }
-        // (0 without sound: nothing to be late for)
-        let late = heavy.map_or(0.0, |_| m.get_property::<f64>("avsync").unwrap_or(0.0));
-        let waiting = if late > BEHIND {
-            let fps = heavy.unwrap_or(0.0);
-            // (mpv doesn't say after a link's quality was changed: slow drawing tells, then.
-            // Not otherwise: with every core busy decoding, it's slow now and then too)
-            decoder_ahead(m).map(|a| ready(a, working_on(m), fps)).or_else(|| {
-                (!draws_quickly(DRAW_TIME.load(Ordering::Relaxed) as f64 / 1000.0, fps)).then_some(f64::MAX)
-            })
-        } else {
-            None // (not asked for then)
-        };
-        if let Some(how) = pace.late.look(late, waiting, Instant::now()) {
-            let _ = m.set_property("file-local-options/framedrop", how);
+        if m.get_property::<i64>("current-tracks/audio/id").is_err() {
+            // (nothing to be late for. A heavy quality of a silent link picked: as if it
+            // had opened with that)
+            if began && self.unhurried.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+                self.show_every_picture(m, fps);
+            }
+            return;
         }
+        let late = m.get_property::<f64>("avsync").unwrap_or(0.0);
+        // (mpv doesn't say after a link's quality was changed, and what stays in the
+        // graphics card can't be ready ahead: slow drawing tells, then. Not otherwise:
+        // with every core busy decoding, it's slow now and then too)
+        let ahead = if how == "nvdec" { None } else { decoder_ahead(m) };
+        let waiting = ahead.map(|a| ready(a, working_on(m), fps)).or_else(|| {
+            (!draws_quickly(DRAW_TIME.load(Ordering::Relaxed) as f64 / 1000.0, fps)).then_some(f64::MAX)
+        });
+        let Some(how) = pace.late.look(late, waiting, Instant::now()) else { return };
+        if how == "no" && !screen_keeps_up(fps, crate::taskbar::screen_hz()) {
+            // (some have to be left out: showing each would play it in slow motion)
+            pace.late = Late { gave_up: true, ..Late::default() };
+            return;
+        }
+        let _ = m.set_property("file-local-options/framedrop", how);
     }
 
     /// A PC that can't keep up at all isn't to play a silent video in slow motion: there
     /// pictures are left out after all
     fn not_in_slow_motion(&self, m: &Mpv, at: f64, moving: bool) {
         let mut unhurried = self.unhurried.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(from) = unhurried.as_mut() else { return };
-        let Some((since, was)) = (*from).filter(|_| moving) else {
-            *from = moving.then(|| (Instant::now(), at));
-            return;
-        };
-        let took = since.elapsed().as_secs_f64();
-        if took < 1.0 {
-            return;
-        }
-        *from = Some((Instant::now(), at));
-        if too_slow(took, at - was, m.get_property::<f64>("speed").unwrap_or(1.0)) {
+        let Some(u) = unhurried.as_mut() else { return };
+        if u.too_slow(at, moving, m.get_property::<f64>("speed").unwrap_or(1.0), Instant::now()) {
             let _ = m.set_property("file-local-options/framedrop", "vo");
             *unhurried = None;
         }
@@ -521,10 +647,35 @@ struct Video {
     silent: bool,
 }
 
-/// Whether a video that went on by `went` seconds in `took` (played at `speed`) runs slow
-fn too_slow(took: f64, went: f64, speed: f64) -> bool {
-    // (backwards: it jumped)
-    (0.0..0.85 * took * speed).contains(&went)
+/// One of a file's or link's moving pictures (not a cover)
+struct Picture {
+    /// mpv's number for it, its size, and frame rate (0: not known)
+    id: i64,
+    size: (i64, i64),
+    fps: f64,
+    codec: String,
+}
+
+impl Picture {
+    fn heavy(&self) -> bool {
+        is_heavy(self.size.0, self.size.1, self.fps)
+    }
+}
+
+fn tracks<'a>(m: &'a Mpv, kind: &'a str) -> impl Iterator<Item = i64> + 'a {
+    (0..m.get_property::<i64>("track-list/count").unwrap_or(0)).filter(move |i| m.get_property::<String>(&format!("track-list/{i}/type")).is_ok_and(|t| t == kind))
+}
+
+fn pictures(m: &Mpv) -> impl Iterator<Item = Picture> + '_ {
+    tracks(m, "video").filter(|i| !m.get_property::<bool>(&format!("track-list/{i}/image")).unwrap_or(false)).map(|i| {
+        let number = |what: &str| m.get_property::<i64>(&format!("track-list/{i}/{what}")).unwrap_or(0);
+        Picture {
+            id: number("id"),
+            size: (number("demux-w"), number("demux-h")),
+            fps: m.get_property::<f64>(&format!("track-list/{i}/demux-fps")).unwrap_or(0.0),
+            codec: m.get_property::<String>(&format!("track-list/{i}/codec")).unwrap_or_default(),
+        }
+    })
 }
 
 /// By a file's name (one it doesn't know may be a video)
@@ -533,40 +684,69 @@ fn is_a_video(path: &str) -> bool {
     !matches!(media_kind(path), Some(MediaKind::Image | MediaKind::Music))
 }
 
-/// The picture of what's opening, if it has one
+/// The picture of what's opening, if it has one (a heavy one, if it has several)
 fn video_in(m: &Mpv) -> Option<Video> {
-    let mut video: Option<(bool, f64)> = None;
-    let mut silent = true;
-    for i in 0..m.get_property::<i64>("track-list/count").unwrap_or(0) {
-        let of = |what: &str| format!("track-list/{i}/{what}");
-        match m.get_property::<String>(&of("type")).unwrap_or_default().as_str() {
-            "audio" => silent = false,
-            // (not a cover)
-            "video" if !m.get_property::<bool>(&of("image")).unwrap_or(false) => {
-                let size = |what: &str| m.get_property::<i64>(&of(what)).unwrap_or(0);
-                let fps = m.get_property::<f64>(&of("demux-fps")).unwrap_or(0.0);
-                let heavy = is_heavy(size("demux-w"), size("demux-h"), fps);
-                if heavy || video.is_none() {
-                    video = Some((heavy, fps));
-                }
-            }
-            _ => {}
-        }
-    }
-    video.map(|(heavy, fps)| Video { heavy, fps, silent })
+    let all: Vec<Picture> = pictures(m).collect();
+    let one = all.iter().find(|p| p.heavy()).or(all.first())?;
+    Some(Video { heavy: one.heavy(), fps: one.fps, silent: tracks(m, "audio").next().is_none() })
 }
 
 /// Have the file opening decoded 12 pictures ahead
 fn set_ahead(m: &Mpv) {
-    for (name, value) in AHEAD {
-        let _ = m.set_property(&format!("file-local-options/{name}"), value);
+    let _ = m.set_property("file-local-options/vd-queue-enable", "yes");
+    let _ = m.set_property("file-local-options/vd-queue-max-secs", "1");
+    room_for(m, &m.get_property::<String>("hwdec").unwrap_or_default());
+}
+
+/// How many pictures may be ready with this decoding method, where they are at all: 12,
+/// or just one where they stay in the graphics card, which has only so many to fill
+pub fn room_for(m: &Mpv, method: &str) {
+    let pictures = if method == "nvdec" { 1 } else { AHEAD_PICTURES as i64 };
+    let _ = m.set_property("file-local-options/vd-queue-max-bytes", AHEAD_BYTES as i64);
+    let _ = m.set_property("file-local-options/vd-queue-max-samples", pictures);
+}
+
+/// Room for one picture only, but the graphics card doesn't know this format: mpv decodes
+/// it on the processor
+fn room_after_all(m: &Mpv) {
+    if m.get_property::<i64>("vd-queue-max-samples").is_ok_and(|n| n == 1)
+        && m.get_property::<String>("hwdec-current").is_ok_and(|how| how == "no")
+    {
+        room_for(m, "no");
     }
+}
+
+/// Another of a link's pictures from now on (mpv's track number; None: no picture):
+/// decoded the way a link opened with that would be. `codec`: its format, if mpv doesn't
+/// know (see quality.rs: a stream joined in).
+///
+/// mpv reads how many pictures to keep ready as it makes the new one's decoder. Whether
+/// it works in strips can't change under a decoder at work (that stops the sound too), so
+/// then there's none in between. mpv would show black meanwhile: see `between`. (Without
+/// sound too: it doesn't take the video for over.)
+pub fn switch_to(m: &Mpv, track: Option<i64>, codec: Option<&str>) {
+    let Some(id) = track else {
+        BETWEEN.store(NOT_BETWEEN, Ordering::SeqCst);
+        let _ = m.set_property("vid", "no");
+        return;
+    };
+    let new = pictures(m).find(|p| p.id == id);
+    let strips = new.as_ref().is_some_and(|p| in_strips(codec.unwrap_or(&p.codec), processor_threads()));
+    if (strips || new.is_some_and(|p| p.heavy())) && m.get_property::<String>("vd-queue-enable").is_ok_and(|on| on == "no") {
+        set_ahead(m);
+    }
+    if strips != m.get_property::<String>("vd-lavc-o").is_ok_and(|o| o.contains(STRIPS)) {
+        BETWEEN.store(LEFT, Ordering::SeqCst);
+        let _ = m.set_property("vid", "no");
+        let _ = m.set_property("file-local-options/vd-lavc-o", if strips { STRIPS } else { "" });
+    }
+    let _ = m.set_property("vid", id);
 }
 
 /// How many bytes of pictures a heavy video may have ready, with so many free in memory:
 /// at 4K 60 pictures are 750 MB, a second's worth, and 12 are 192 MB in 10 bits
 fn stock(free: u64) -> u64 {
-    (free / 4).clamp(192 << 20, 768 << 20)
+    (free / 4).clamp(AHEAD_BYTES, 768 << 20)
 }
 
 /// Bytes of memory free now (0: Windows doesn't say)
@@ -613,14 +793,6 @@ fn processor_threads() -> usize {
     if cfg!(test) { 12 } else { std::thread::available_parallelism().map_or(1, |n| n.get()) }
 }
 
-/// The format of an online video's picture ("" without one)
-fn picture_codec(m: &Mpv) -> String {
-    (0..m.get_property::<i64>("track-list/count").unwrap_or(0))
-        .find(|i| m.get_property::<String>(&format!("track-list/{i}/type")).is_ok_and(|t| t == "video"))
-        .and_then(|i| m.get_property::<String>(&format!("track-list/{i}/codec")).ok())
-        .unwrap_or_default()
-}
-
 /// Whether the sound of the video just starting comes in later than its picture
 fn sound_is_late(m: &Mpv) -> bool {
     // (it has begun: most often it hasn't quite, so that alone says little)
@@ -633,7 +805,9 @@ fn sound_is_late(m: &Mpv) -> bool {
 /// How far the video's decoder has read beyond the picture showing, in seconds
 fn decoder_ahead(m: &Mpv) -> Option<f64> {
     let state = m.get_property::<String>("demuxer-cache-state").ok()?;
-    Some(read_to(&state, "video")? - m.get_property::<f64>("time-pos").ok()?)
+    // (the file's own time, which needn't start at 0 (.ts): "time-pos" does)
+    let start = m.get_property::<f64>("demuxer-start-time").unwrap_or(0.0);
+    Some(read_to(&state, "video")? - start - m.get_property::<f64>("time-pos").ok()?)
 }
 
 /// How much further mpv has read into the sound than into the picture, in seconds
@@ -707,7 +881,7 @@ mod tests {
     }
 
     /// A playlist's lengths are read half a second after its first video has opened, but
-    /// 2 seconds after a heavy one was asked for, or one that takes long. (The real mpv.)
+    /// 2 seconds after a heavy one has. (The real mpv.)
     #[test]
     fn other_files_are_read_once_it_has_settled() {
         let link = MpvLink::start(test_mpv());
@@ -731,6 +905,7 @@ mod tests {
         open(BIG);
         std::thread::sleep(SETTLED);
         assert!(!start.settled(BIG, soon) && !start.settled(SMALL, soon));
+        std::thread::sleep(HEAD_START - SETTLED);
         assert!(start.settled(BIG, HEAD_START));
     }
 
@@ -852,14 +1027,16 @@ mod tests {
     #[test]
     fn a_reserve_is_waited_for() {
         let ago = |ms| Instant::now().checked_sub(Duration::from_millis(ms));
-        let reserve = |fps| Reserve { read: 0.05, since: ago(300).unwrap(), ..Reserve::new(fps, 4) }; // (4 threads)
-        assert!(!reserve(60.0).done(0.05, ago(2), true), "its first picture has only just come");
-        assert!(reserve(60.0).done(0.05, ago(200), true), "no further since that");
-        assert!(!reserve(60.0).done(0.2, ago(200), true), "it has read on");
-        assert!(reserve(60.0).done(0.26, ago(2), true), "full: 12 and one for each of 4 threads");
-        assert!(!reserve(60.0).done(0.26, ago(2), false), "not drawn yet");
-        assert!(!reserve(30.0).done(0.26, ago(2), true));
-        assert!(!reserve(0.0).done(0.2, ago(2), true) && reserve(0.0).done(0.26, ago(2), true), "60 when it doesn't say");
+        let reserve = |fps| Reserve { read: 0.05, since: ago(300).unwrap(), ..Reserve::new(fps) };
+        // (4 threads)
+        assert!(!reserve(60.0).done(0.05, 4, ago(2), true), "its first picture has only just come");
+        assert!(reserve(60.0).done(0.05, 4, ago(200), true), "no further since that");
+        assert!(!reserve(60.0).done(0.2, 4, ago(200), true), "it has read on");
+        assert!(reserve(60.0).done(0.26, 4, ago(2), true), "full: 12 and one for each of 4 threads");
+        assert!(!reserve(60.0).done(0.26, 13, ago(2), true), "with 13 it isn't");
+        assert!(!reserve(60.0).done(0.26, 4, ago(2), false), "not drawn yet");
+        assert!(!reserve(30.0).done(0.26, 4, ago(2), true));
+        assert!(!reserve(0.0).done(0.2, 4, ago(2), true) && reserve(0.0).done(0.26, 4, ago(2), true), "60 when it doesn't say");
     }
 
     /// Without sound there's nothing to keep up with: no picture of a heavy video is left
@@ -869,7 +1046,11 @@ mod tests {
         let _one = DRAWS.lock().unwrap_or_else(|e| e.into_inner());
         let mpv = test_mpv();
         let link = MpvLink::start(mpv.clone());
-        for (file, how, heavy) in [(BIG, "no", true), (BIG_WITH_SOUND, "vo", true), (BIG, "no", true), (SILENT, "vo", false)] {
+        // (nor where the screen can't show each one. Without a real screen, Windows doesn't
+        // say: then as always.)
+        let hz = crate::taskbar::screen_hz();
+        let too_many = format!("av://lavfi:color=s=3840x2160:r={}", 2.0 * hz.unwrap_or(72.0));
+        for (file, how, heavy) in [(BIG, "no", true), (BIG_WITH_SOUND, "vo", true), (BIG, "no", true), (&too_many, if hz.is_some() { "vo" } else { "no" }, true), (SILENT, "vo", false)] {
             link.command("loadfile", &[file, "replace"]);
             link.set("pause", "no");
             let since = Instant::now();
@@ -877,8 +1058,9 @@ mod tests {
                 assert!(since.elapsed() < Duration::from_secs(10), "waited too long");
                 std::thread::sleep(Duration::from_millis(2));
             }
-            assert_eq!(link.opening().heavy(file), heavy, "{file}");
-            assert!(!link.opening().heavy("another file"));
+            std::thread::sleep(SETTLED);
+            assert_eq!(link.opening().light(file), !heavy, "{file}");
+            assert!(!link.opening().light("another file"));
             assert_eq!(mpv.lock().unwrap().get_property::<String>("framedrop").unwrap(), how, "{file}");
         }
     }
@@ -903,12 +1085,46 @@ mod tests {
         }
     }
 
+    /// Played for a while, looked at ten times a second: after how many looks it's too slow.
+    /// `at`: where the video is by then
+    fn slow_after(secs: f64, speed: f64, at: impl Fn(f64) -> f64) -> Option<usize> {
+        let (start, mut u) = (Instant::now(), Unhurried::default());
+        (0..(secs * 10.0) as usize).find(|i| {
+            let t = *i as f64 / 10.0;
+            u.too_slow(at(t), true, speed, start + Duration::from_secs_f64(t))
+        })
+    }
+
     #[test]
     fn whether_a_video_keeps_up() {
-        assert!(!too_slow(1.0, 0.95, 1.0) && !too_slow(1.0, 0.88, 1.0), "a little late");
-        assert!(too_slow(1.0, 0.5, 1.0));
-        assert!(!too_slow(1.0, 0.5, 0.5) && too_slow(1.0, 1.0, 2.0), "its speed set to that");
-        assert!(!too_slow(1.0, -3.0, 1.0) && !too_slow(1.0, 9.0, 1.0), "it jumped");
+        assert_eq!(slow_after(20.0, 1.0, |t| t), None);
+        assert_eq!(slow_after(20.0, 1.0, |t| t * 0.9), None, "a little late");
+        assert!(slow_after(20.0, 1.0, |t| t * 0.5).is_some_and(|n| n <= 23), "half its speed, for two seconds");
+        assert_eq!(slow_after(20.0, 0.5, |t| t * 0.5), None, "its speed set to that");
+        assert!(slow_after(20.0, 2.0, |t| t).is_some());
+        // The hard disk held it up, once
+        assert_eq!(slow_after(20.0, 1.0, |t| if t < 5.0 { t } else { (t - 0.4).max(5.0) }), None);
+        // It jumped, on and back
+        assert_eq!(slow_after(20.0, 1.0, |t| if t < 5.0 { t } else { t + 60.0 }), None);
+        assert_eq!(slow_after(20.0, 1.0, |t| if t < 5.0 { t } else { t - 0.7 }), None);
+        // On Repeat, shorter than a second or not
+        for length in [0.5, 0.9, 1.05, 3.0] {
+            assert_eq!(slow_after(20.0, 1.0, |t| t % length), None, "{length} s");
+            assert!(slow_after(20.0, 1.0, |t| (t * 0.5) % length).is_some(), "{length} s, at half its speed");
+        }
+        let mut u = Unhurried::default();
+        for i in 0..40 {
+            assert!(!u.too_slow(5.0, false, 1.0, Instant::now() + Duration::from_millis(i * 100)), "paused");
+        }
+    }
+
+    /// A silent video with more pictures a second than the screen mustn't show each of them
+    #[test]
+    fn what_a_screen_can_show() {
+        assert!(screen_keeps_up(60.0, Some(60.0)) && screen_keeps_up(60.0, Some(59.0)) && screen_keeps_up(59.94, Some(60.0)));
+        assert!(screen_keeps_up(120.0, Some(144.0)) && screen_keeps_up(240.0, Some(500.0)) && screen_keeps_up(24.0, Some(23.0)));
+        assert!(!screen_keeps_up(120.0, Some(60.0)) && !screen_keeps_up(144.0, Some(120.0)) && !screen_keeps_up(60.0, Some(50.0)));
+        assert!(screen_keeps_up(120.0, None), "Windows doesn't say");
     }
 
     /// How much is kept decoded: all it may at most, or a quarter of the memory that's free
@@ -974,13 +1190,14 @@ mod tests {
         assert_eq!(l.look(0.08, none, at(300)), None);
         assert_eq!(l.look(0.1, none, at(400)), Some("no"), "still late, and there are none ready to go on with");
         assert_eq!(l.look(0.2, none, at(900)), None);
-        assert_eq!(l.look(0.3, none, at(1500)), None, "ever later");
+        assert_eq!(l.look(0.3, none, at(1500)), Some("decoder"), "ever later: it's to leave out what it can");
+        assert_eq!(l.look(0.35, none, at(1600)), None);
         assert_eq!(l.look(0.2, Some(0.1), at(2600)), None, "catching up by itself");
         assert_eq!(l.look(0.01, none, at(3000)), Some("vo"));
         // On a 60 Hz screen it can't catch up by itself: as late as it was, a second later
-        assert_eq!((l.look(0.3, none, at(4000)), l.look(0.3, none, at(4100))), (None, Some("no")));
-        assert_eq!(l.look(0.302, none, at(4500)), None);
-        assert_eq!(l.look(0.297, none, at(5200)), Some("vo"));
+        assert_eq!((l.look(0.19, none, at(4000)), l.look(0.19, none, at(4100))), (None, Some("no")));
+        assert_eq!(l.look(0.192, none, at(4500)), None);
+        assert_eq!(l.look(0.187, none, at(5200)), Some("vo"));
         // Enough of them ready again to make up for it at once
         assert_eq!((l.look(0.3, none, at(6000)), l.look(0.3, none, at(6100))), (None, Some("no")));
         assert_eq!(l.look(0.25, Some(0.4), at(6200)), Some("vo"));
@@ -996,7 +1213,7 @@ mod tests {
         let at = |ms| Instant::now() + Duration::from_millis(ms);
         let mut l = Late::default();
         assert_eq!((l.look(0.2, None, at(0)), l.look(0.2, None, at(100))), (None, Some("no")));
-        assert_eq!(l.look(0.6, None, at(500)), None);
+        assert_eq!(l.look(0.6, None, at(500)), Some("decoder"));
         assert_eq!(l.look(1.1, None, at(900)), Some("vo"), "it doesn't help");
         assert_eq!((l.look(1.2, None, at(1000)), l.look(1.3, None, at(1100))), (None, None), "nor will it");
         assert_eq!(l.look(0.0, None, at(1200)), None);
@@ -1029,7 +1246,8 @@ mod tests {
         let get = |name: &str| mpv.lock().unwrap().get_property::<String>(name).unwrap_or_default();
         // (the sound comes on its own: the picture isn't to hold it up)
         link.set("audio-files", "av://lavfi:sine=300");
-        for (file, how) in [(BIG_AND_TOO_SLOW, "no"), (BIG_AND_SLOW, "vo"), (SMALL_AND_TOO_SLOW, "vo"), (BIG_AND_TOO_SLOW, "no")] {
+        // ("decoder": all that it decodes, see TOO_LATE)
+        for (file, how) in [(BIG_AND_TOO_SLOW, "decoder"), (BIG_AND_SLOW, "vo"), (SMALL_AND_TOO_SLOW, "vo"), (BIG_AND_TOO_SLOW, "decoder")] {
             link.command("loadfile", &[file, "replace"]);
             link.set("pause", "no");
             let since = Instant::now();
@@ -1039,6 +1257,192 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(1500));
             assert_eq!(get("framedrop"), how, "{file}, late: {}", get("avsync"));
+        }
+    }
+
+    /// Waits until `what`, 10 s at most
+    fn wait_for(what: impl Fn() -> bool) {
+        let since = Instant::now();
+        while !what() {
+            assert!(since.elapsed() < Duration::from_secs(10), "waited too long");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The decoding method set to the graphics card, which can't do this one: its pictures
+    /// are ready ahead all the same, and all threads decode them. (The real mpv.)
+    #[test]
+    fn a_heavy_video_the_card_cannot_decode_is_ready_ahead_too() {
+        let _one = DRAWS.lock().unwrap_or_else(|e| e.into_inner());
+        for how in ["auto-copy", "nvdec"] {
+            let mpv = test_mpv();
+            let link = MpvLink::start(mpv.clone());
+            let get = |name: &str| mpv.lock().unwrap().get_property::<String>(name).unwrap_or_default();
+            link.set("hwdec", how);
+            link.command("loadfile", &[BIG_AND_SLOW, "replace"]);
+            link.set("pause", "no");
+            wait_for(|| get("dwidth") == "3840" && link.opening().holds());
+            drop(drawing());
+            wait_for(|| !link.opening().holds());
+            assert_eq!((get("vd-queue-enable"), get("vd-lavc-threads")), ("yes".into(), "0".into()), "{how}");
+            let ahead = decoder_ahead(&mpv.lock().unwrap()).unwrap();
+            assert!(ahead > 11.0 / 60.0, "{how}: {ahead} s ahead");
+        }
+    }
+
+    /// The thumbnails' mpv opening something is no business of the video that's waiting
+    #[test]
+    fn thumbnails_do_not_end_the_waiting() {
+        let _one = DRAWS.lock().unwrap_or_else(|e| e.into_inner());
+        let (mpv, thumbs) = (test_mpv(), test_mpv());
+        let (link, lite) = (MpvLink::start(mpv.clone()), MpvLink::start_lite(thumbs.clone()));
+        link.command("loadfile", &[BIG, "replace"]);
+        link.set("pause", "no");
+        wait_for(|| link.opening().holds());
+        assert!(waiting(false));
+        lite.command("loadfile", &[SMALL]);
+        wait_for(|| lite.snapshot().dwidth == 64);
+        assert!(waiting(false) && link.opening().holds(), "its first drawing isn't looked out for any more");
+        link.command("loadfile", &[SMALL, "replace"]);
+        wait_for(|| link.snapshot().moves(SMALL));
+        assert!(!waiting(false));
+    }
+
+    /// The video before is drawn again as it closes: that isn't the new one's first picture
+    #[test]
+    fn an_old_picture_is_not_waited_for() {
+        let _one = DRAWS.lock().unwrap_or_else(|e| e.into_inner());
+        let mpv = test_mpv();
+        let link = MpvLink::start(mpv.clone());
+        link.command("loadfile", &["av://lavfi:color=s=3840x2160:r=60,realtime=speed=0.03", "replace"]);
+        link.set("pause", "no");
+        wait_for(|| link.opening().holds());
+        assert!(waiting(false) && !waiting(true));
+        wait_for(|| THERE.load(Ordering::SeqCst));
+        assert!(waiting(true), "its own, drawn again before it was drawn at all");
+        link.command("loadfile", &[SMALL, "replace"]);
+        wait_for(|| link.snapshot().moves(SMALL));
+    }
+
+    /// The black between two of a link's pictures doesn't show, whatever comes after does
+    #[test]
+    fn nothing_black_in_between() {
+        let _one = DRAWS.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!between(true) && !between(false));
+        BETWEEN.store(LEFT, Ordering::SeqCst);
+        assert!(!between(false), "one of the old one's that was still waiting");
+        assert!(between(true) && between(true));
+        assert!(!between(false), "the new one's first picture");
+        assert!(!between(true));
+
+        // (none was seen: over all the same, once the new one shows. The real mpv.)
+        let link = MpvLink::start(test_mpv());
+        link.command("loadfile", &[SMALL, "replace"]);
+        link.set("pause", "no");
+        wait_for(|| link.snapshot().moves(SMALL));
+        BETWEEN.store(LEFT, Ordering::SeqCst);
+        wait_for(|| !between(true));
+    }
+
+    /// Other files are read once a video has had its time from opening on, however long
+    /// that took (a hard disk that slept)
+    #[test]
+    fn a_slow_disk_gets_its_time() {
+        let ago = |ms| Instant::now().checked_sub(Duration::from_millis(ms)).unwrap();
+        let start = Start::default();
+        let opened = |what: Option<(&str, u64, bool)>| *start.opened.lock().unwrap() = what.map(|(p, ms, heavy)| (p.to_owned(), ago(ms), heavy));
+        let after = |secs| start.settled("a", Duration::from_secs(secs));
+        opened(None);
+        assert!(!after(3) && !after(9), "it's still opening");
+        assert!(after(11), "it never will");
+        opened(Some(("a", 1500, true)));
+        assert!(!after(5), "a heavy one, just open");
+        opened(Some(("a", 2100, true)));
+        assert!(after(5));
+        assert!(!start.light("a"));
+        opened(Some(("a", 300, false)));
+        assert!(!after(1) && !start.light("a"));
+        opened(Some(("a", 600, false)));
+        assert!(after(1) && start.light("a") && !start.light("b"));
+        // (another one picked from the playlist meanwhile, or still the one before)
+        opened(Some(("b", 600, false)));
+        assert!(!after(1) && after(3));
+        opened(Some(("b", 600, true)));
+        assert!(!after(3));
+    }
+
+    /// How far the decoder is ahead, in a file whose time doesn't start at 0. (The real mpv.)
+    #[test]
+    fn ahead_in_a_file_that_starts_late() {
+        let _one = DRAWS.lock().unwrap_or_else(|e| e.into_inner());
+        let mpv = test_mpv();
+        let link = MpvLink::start(mpv.clone());
+        link.command("loadfile", &["av://lavfi:color=s=3840x2160:r=60,setpts=PTS+30/TB", "replace"]);
+        link.set("pause", "no");
+        wait_for(|| link.snapshot().dwidth == 3840);
+        std::thread::sleep(Duration::from_millis(200));
+        let ahead = decoder_ahead(&mpv.lock().unwrap()).unwrap();
+        assert!((0.0..1.0).contains(&ahead), "{ahead} s ahead");
+        // (it's waiting to be drawn: not into the next test)
+        wait_for(|| !link.opening().holds());
+    }
+
+    /// How many pictures each decoder really works on: those read beyond the 12 that are
+    /// ready. (The real mpv, all on 13 threads.)
+    #[test]
+    fn how_many_a_decoder_works_on() {
+        let _one = DRAWS.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, file, fps) in [("4k60.mp4", &include_bytes!("../assets/test/4k60.mp4")[..], 60.0), ("av1.webm", &include_bytes!("../assets/test/av1.webm")[..], 60.0)] {
+            let mpv = test_mpv();
+            let m = mpv.lock().unwrap();
+            for (k, v) in [("vd-lavc-threads", "13"), ("pause", "yes"), ("vd-queue-enable", "yes"), ("vd-queue-max-samples", "12"), ("vd-queue-max-bytes", "192MiB")] {
+                m.set_property(k, v).unwrap();
+            }
+            m.command("loadfile", &[&served(file, name)]).unwrap();
+            wait_for(|| m.get_property::<i64>("dwidth").unwrap_or(0) > 0);
+            std::thread::sleep(Duration::from_millis(700));
+            let read = decoder_ahead(&m).unwrap() * fps;
+            let working = working_on(&m) as f64;
+            assert!((read - 12.0 - working).abs() < 1.6, "{name}: {read} pictures read, {working} being worked on");
+        }
+    }
+
+    /// A link without sound: no picture is left out either, but it doesn't wait. (The real mpv.)
+    #[test]
+    fn a_silent_heavy_link_leaves_no_picture_out() {
+        let _one = DRAWS.lock().unwrap_or_else(|e| e.into_inner());
+        let mpv = test_mpv();
+        let link = MpvLink::start(mpv.clone());
+        let online = served(include_bytes!("../assets/test/4k60.mp4"), "video.mp4");
+        for (file, how) in [(online.as_str(), "no"), (SMALL, "vo")] {
+            link.command("loadfile", &[file, "replace"]);
+            link.set("pause", "no");
+            wait_for(|| link.snapshot().moves(file));
+            assert!(!link.opening().holds());
+            assert_eq!(mpv.lock().unwrap().get_property::<String>("framedrop").unwrap(), how, "{file}");
+        }
+    }
+
+    /// H pressed until it's back at Software: a VP9 link has its pictures ready ahead
+    /// again. (The real mpv.)
+    #[test]
+    fn going_round_the_decoding_methods() {
+        let _one = DRAWS.lock().unwrap_or_else(|e| e.into_inner());
+        let mpv = test_mpv();
+        let link = MpvLink::start(mpv.clone());
+        let online = served(include_bytes!("../assets/test/vp9.webm"), "video.webm");
+        link.set("loop-file", "inf");
+        link.command("loadfile", &[&online, "replace"]);
+        link.set("pause", "no");
+        wait_for(|| link.snapshot().moves(&online));
+        let samples = || mpv.lock().unwrap().get_property::<i64>("vd-queue-max-samples").unwrap();
+        assert_eq!(samples(), 12);
+        for how in ["auto-copy", "nvdec", "no"] {
+            link.set("hwdec", how);
+            wait_for(|| mpv.lock().unwrap().get_property::<String>("hwdec").unwrap() == how);
+            std::thread::sleep(Duration::from_millis(400));
+            // (this PC has no card for it: software all along)
+            assert_eq!(samples(), 12, "{how}");
         }
     }
 

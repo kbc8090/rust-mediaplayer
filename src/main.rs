@@ -112,7 +112,14 @@ unsafe fn paint_video(gl: &glow::Context, rc: &Renderer, x: i32, y: i32, w: i32,
     }
     // Acknowledge mpv's update (its docs ask for this after every update callback);
     // it says whether mpv has a new picture for us
-    let new_frame = rc.new_frame();
+    let mut new_frame = rc.new_frame();
+    // (only what it showed last, to be drawn again)
+    let again = new_frame && rc.again();
+    if new_frame && heavy::between(again) {
+        // (going from one quality to another: the last picture stays)
+        rc.take();
+        new_frame = false;
+    }
     if new_frame {
         PIC_NEW.with(|p| p.set(true));
     }
@@ -177,7 +184,7 @@ unsafe fn paint_video(gl: &glow::Context, rc: &Renderer, x: i32, y: i32, w: i32,
         if drew {
             // (some videos wait for their first picture, see heavy.rs: on the graphics card
             // for good, not just handed to the driver. Not the drawing before there is one.)
-            let first = (new_frame && heavy::waiting()).then(heavy::drawing);
+            let first = (new_frame && heavy::waiting(again)).then(heavy::drawing);
             rc.draw(v.fbo.0.get() as i32, w, h);
             if first.is_some() {
                 gl.finish();
@@ -1450,11 +1457,11 @@ impl FluentMediaPlayer {
             // Don't decode straight into GPU-mapped buffers (another known source of
             // garbled frames on some drivers).
             let _ = init.set_property("vd-lavc-dr", "no");
-            // One decoding thread while hardware decoding. mpv 0.36 did this itself;
-            // newer mpv runs the hardware decoder multithreaded, which produced
-            // garbled blocks with copy-back decoding on AMD. (Software decoding gets
-            // automatic threads again, see toggle_hw_decode.)
-            let _ = init.set_property("vd-lavc-threads", if st.hwdec > 0 { "1" } else { "0" });
+            // One thread for a hardware decoder. mpv 0.36 did this itself; newer mpv runs
+            // it multithreaded, which produced garbled blocks with copy-back decoding on
+            // AMD. (Decoding on the processor has all threads, also when it takes over
+            // because the graphics card doesn't know a video's format.)
+            let _ = init.set_property("hwdec-threads", 1_i64);
             // Subtitles start off; the captions button turns them on
             let _ = init.set_property("sid", "no");
             let _ = init.set_property("volume-max", VOL_MAX);
@@ -2929,8 +2936,6 @@ impl FluentMediaPlayer {
     /// different methods; the info overlay opens to show whether it took.
     fn toggle_hw_decode(&mut self) {
         self.hw_decode = (self.hw_decode + 1) % HW_MODES.len();
-        // Threads must be set before the decoder is re-opened by the hwdec change
-        self.link.set("vd-lavc-threads", if self.hw_decode > 0 { "1" } else { "0" });
         self.link.set("hwdec", HW_MODES[self.hw_decode].0);
         self.picture_again();
         self.show_info = true;
@@ -4423,8 +4428,9 @@ impl FluentMediaPlayer {
                 self.thumbs.init_gl(ctx, gl_proc_address);
             }
             // Videos only: music and pictures have no thumbnails to get ready. (Not a
-            // heavy one, see heavy.rs: opened when the seek bar is hovered.)
-            if matches!(media_kind(&self.current_file), Some(MediaKind::Video)) && !self.link.opening().heavy(&self.current_file) {
+            // heavy one, see heavy.rs: opened when the seek bar is hovered. Nor one that
+            // hasn't opened yet.)
+            if matches!(media_kind(&self.current_file), Some(MediaKind::Video)) && self.link.opening().light(&self.current_file) {
                 self.thumbs.warm(ctx, self.time_pos);
             }
         }
