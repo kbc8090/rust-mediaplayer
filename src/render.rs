@@ -138,6 +138,7 @@ pub fn small_dither(init: &MpvInitializer) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
 
     /// mpv takes the smaller pattern under that name (a name it doesn't know is refused
     /// without a word), and still dithers
@@ -152,6 +153,67 @@ mod tests {
         assert_eq!((get("dither-size-fruit"), get("dither"), get("dither-depth")), ("5".into(), "fruit".into(), "auto".into()));
     }
 
+    /// The real mpv, drawing into memory. (Never closed: with a renderer still there mpv
+    /// ends the whole process.)
+    fn in_memory() -> (Arc<Mutex<Mpv>>, Renderer) {
+        let m = Mpv::with_initializer(|init| {
+            for (k, v) in [("vo", "libmpv"), ("ao", "null"), ("load-scripts", "no"), ("ytdl", "no"), ("idle", "yes")] {
+                init.set_property(k, v)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let mut ctx = std::ptr::null_mut();
+        let mut params = [Param { kind: API_TYPE, data: c"sw".as_ptr().cast_mut().cast() }, Param::END];
+        assert!(unsafe { mpv_render_context_create(&mut ctx, m.ctx.as_ptr().cast(), params.as_mut_ptr()) } >= 0);
+        let m = Arc::new(Mutex::new(m));
+        std::mem::forget(m.clone());
+        (m, Renderer { ctx })
+    }
+
+    /// mpv only says how big a picture is once it's been picked up. That's waited for, so
+    /// it's drawn in the same redraw, not the one after. (The real mpv.)
+    #[test]
+    fn a_picture_picked_up_is_known_by_its_size() {
+        use crate::mpv_link::{MpvLink, RESTART};
+        // (48 x 32, grey, uncompressed)
+        let mut bmp = b"BM\x36\x12\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0\x30\0\0\0\x20\0\0\0\x01\0\x18\0".to_vec();
+        bmp.resize(54, 0);
+        bmp.resize(54 + 48 * 3 * 32, 0x80);
+        let file = std::env::temp_dir().join(format!("rmp-pick-{}.bmp", std::process::id()));
+        std::fs::write(&file, bmp).unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let (m, r) = in_memory();
+        let link = MpvLink::start(m);
+        // (more than once: after the first time it has been said about this very file before.
+        // Not every time: the other tests' mpvs are heard here too, and end the wait.)
+        let known = (0..5).filter(|_| {
+            RESTART.lock().unwrap().1 = 0;
+            link.command("loadfile", &[&path, "replace", "-1", crate::picture_options(&path)]);
+            let since = std::time::Instant::now();
+            while !crate::pick_up(&r) {
+                assert!(since.elapsed().as_secs() < 5, "it never came");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            *RESTART.lock().unwrap() == (path.clone(), 48, 32, 0)
+        });
+        assert!(known.count() >= 3);
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// Waiting for mpv to say that a picture is showing ends once it says so of any (going
+    /// through quickly, it can be the one before), and isn't for long if it never does
+    #[test]
+    fn a_picture_is_not_waited_for_in_vain() {
+        use crate::mpv_link::{wait_till_told, PLAYBACK_RESTARTS};
+        let told = PLAYBACK_RESTARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let since = std::time::Instant::now();
+        wait_till_told(told);
+        assert!(since.elapsed().as_millis() < 10);
+        wait_till_told(u64::MAX);
+        assert!((15..100).contains(&since.elapsed().as_millis()));
+    }
+
     /// The previous video's last picture, which mpv wants drawn again as it closes that one,
     /// can be told from the new one's first. (The real mpv, drawing into memory.)
     #[test]
@@ -160,20 +222,8 @@ mod tests {
         const SW_FORMAT: c_int = 18;
         const SW_STRIDE: c_int = 19;
         const SW_POINTER: c_int = 20;
-        // (never closed: with a renderer still there mpv ends the whole process)
-        let m = std::mem::ManuallyDrop::new(
-            Mpv::with_initializer(|init| {
-                for (k, v) in [("vo", "libmpv"), ("ao", "null"), ("load-scripts", "no"), ("ytdl", "no"), ("idle", "yes")] {
-                    init.set_property(k, v)?;
-                }
-                Ok(())
-            })
-            .unwrap(),
-        );
-        let mut ctx = std::ptr::null_mut();
-        let mut params = [Param { kind: API_TYPE, data: c"sw".as_ptr().cast_mut().cast() }, Param::END];
-        assert!(unsafe { mpv_render_context_create(&mut ctx, m.ctx.as_ptr().cast(), params.as_mut_ptr()) } >= 0);
-        let r = Renderer { ctx };
+        let (m, r) = in_memory();
+        let m = m.lock().unwrap();
         // Whether each picture drawn in the next moment is red (or blue), and `again`
         let watch = || {
             let mut seen = Vec::new();

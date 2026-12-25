@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// The player state as last seen by the worker
@@ -184,6 +184,19 @@ pub static PLAYBACK_RESTARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// ones when mpv says it's showing it again.)
 pub static RESTART: Mutex<(String, i64, i64, i64)> = Mutex::new((String::new(), 0, 0, 0));
 
+/// Signalled each time those two change
+static RESTARTED: Condvar = Condvar::new();
+
+/// Wait for mpv to say that a file is showing, `told` being how many times it had: it does
+/// about a ms after its picture was picked up (see `pick_up`). Not long: should it not say
+/// so, the redraws after this one see to it. (It can be the picture before the one wanted,
+/// going through them quickly: that one is no reason to wait on either.)
+pub fn wait_till_told(told: u64) {
+    let not_yet = |_: &mut _| PLAYBACK_RESTARTS.load(Ordering::Relaxed) <= told;
+    let last = RESTART.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = RESTARTED.wait_timeout_while(last, Duration::from_millis(20), not_yet);
+}
+
 /// That the file or link opened last didn't open, and what yt-dlp said about it (""
 /// for a file): kept by `a_file_failed`, taken by the mpv thread
 type FailedToOpen = Arc<Mutex<Option<String>>>;
@@ -303,10 +316,15 @@ impl MpvLink {
                         // (stepping quickly): its name with this one's size would
                         // be wrong, so nothing is stored; its own restart follows)
                         let same = events.get_property::<String>("path").is_ok_and(|p| p == path);
-                        if same {
-                            *RESTART.lock().unwrap_or_else(|e| e.into_inner()) = (path.clone(), w, h, rotate);
+                        {
+                            let mut last = RESTART.lock().unwrap_or_else(|e| e.into_inner());
+                            if same {
+                                *last = (path.clone(), w, h, rotate);
+                            }
+                            // (counted under the lock, or `wait_till_told` could miss it)
+                            PLAYBACK_RESTARTS.fetch_add(1, Ordering::Relaxed);
                         }
-                        PLAYBACK_RESTARTS.fetch_add(1, Ordering::Relaxed);
+                        RESTARTED.notify_all();
                         start.ready(events, path, w);
                         // (the position now, for the seek bar)
                         let _ = wake.send(Job::Wake);

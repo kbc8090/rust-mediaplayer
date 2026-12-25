@@ -82,6 +82,13 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   no gain: threads, `vd-lavc-fast`, direct rendering, reading the file in one go;
   JPEGs at half size (`lowres`): 5%. What's left is mpv's decoding itself. Timing
   steps under Wine: open files by their full path (a short one waits 1.5 s).
+- **Pictures opened slower than videos (Dec 2026, Kyle noticed):** true: mpv says how big a
+  picture is only after the player has picked it up, and that was done while drawing, so it was
+  drawn a redraw later (videos are drawn at once). Now it's picked up at the start of the redraw
+  (`pick_up`; mpv answers in about 1 ms) and drawn in that one. Until drawing starts, under
+  Wine: from Explorer 118 -> 80 ms (1920 x 1280), 141 -> 122 (12 MP; a small video: 89),
+  next / previous 10-40 ms sooner; still one drawing each. Not mpv's `video-latency-hacks`,
+  which gives the same: a WebP then ends at once and, as it loops, is opened over and over.
 - **A picture at rest costs nothing (Dec 2026):** Kyle saw 15% CPU / 13% GPU on a small
   JPEG. A JPEG has `frames=1`; Denoise came on once its size was known, mpv drew it
   again, took that for the file's end and, with Repeat, opened it over and over (160

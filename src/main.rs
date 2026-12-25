@@ -136,8 +136,7 @@ unsafe fn paint_video(gl: &glow::Context, rc: &Renderer, x: i32, y: i32, w: i32,
     // new one is drawn into its own texture). Taken without drawing them, for speed.
     if matches!(frame, PicFrame::Keep(true) | PicFrame::Blank) {
         if new_frame {
-            rc.take();
-            WIN_MISSED.with(|m| m.set(true));
+            take_unseen(rc);
         }
         if (matches!(frame, PicFrame::Keep(_)) || WIN_STALE.with(|s| s.get())) && draw_last_picture(gl, (x, y, w, h)) {
             return false;
@@ -501,6 +500,26 @@ fn redraw_for_mpv(ctx: &egui::Context, video_plays: bool) {
     } else {
         ctx.request_repaint();
     }
+}
+
+/// Pick up the picture being opened, if mpv has it, and wait for the ms or so until mpv
+/// says how big it is: it only does once the picture has been picked up. Whether there
+/// was one.
+fn pick_up(rc: &Renderer) -> bool {
+    let told = mpv_link::PLAYBACK_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+    let new = rc.new_frame() && !rc.again();
+    if new {
+        take_unseen(rc);
+        mpv_link::wait_till_told(told);
+    }
+    new
+}
+
+/// Take mpv's new frame without drawing it; what draws next draws it
+fn take_unseen(rc: &Renderer) {
+    rc.take();
+    PIC_NEW.with(|p| p.set(true));
+    WIN_MISSED.with(|m| m.set(true));
 }
 
 /// Draw the picture for a wallpaper, if one was asked for (see WallpaperGrab).
@@ -3838,6 +3857,11 @@ impl FluentMediaPlayer {
         // The picture just left (see PicFrame::Keep) gives way once mpv has the
         // next file showing (it says so: playback started) and has drawn a frame
         // since, or a moment after (the frame drawn already). In any case after 1.5 s.
+        // (A picture that's here is picked up now: it's drawn in this very redraw then.
+        // Left to paint_video, its size was only known for the next one, 15-40 ms later.)
+        if self.is_picture() && self.preload.is_none() && (self.hold.is_some() || !self.restarted_here()) {
+            TLS_RENDER_CTX.with(|c| c.borrow().as_ref().is_some_and(pick_up));
+        }
         // A picture's size as mpv said it when it showed it (see mpv_link::RESTART):
         // the size and the file together, never another picture's size for a
         // moment as the regular readings can have it
