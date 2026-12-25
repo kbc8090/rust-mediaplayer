@@ -265,7 +265,8 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   second meanwhile). New: from 0.2 s behind `framedrop=decoder`: H.264 / HEVC skip pictures
   (far too heavy HEVC: 0.5 s behind instead of 1.1, 28 shown a second instead of 35). VP9 and
   AV1 can't, so there a PC far too slow gets ever later; jumping doesn't help either (mpv
-  starts from an *earlier* key frame). Only a lower quality would: not built, Kyle's choice.
+  starts from an *earlier* key frame). Only a lower quality would: Kyle saw mockups (a dot
+  on the quality button, a small question, changing by itself) and wants none of them.
   Measuring: no builds at the same time (one made a run look like a bug).
 - **Every picture of a video drew the window twice (Dec 2026; the same link, "still pretty
   bad", worse with Tab open):** egui does two redraws for each `request_repaint()`, and the
