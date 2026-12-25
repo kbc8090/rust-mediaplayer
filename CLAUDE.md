@@ -179,6 +179,11 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   kind / size on the right in an accent tag like a song's "MP3" (Kyle didn't
   like it). Open, Kyle living with it first: no top fade for pictures, with
   the window buttons glowing too (mocked up; he leaned "leave it").
+- **Title bar over a picture (Dec 2026, Kyle marked it in a screenshot):** it moves the window
+  (usual cursor) only in a strip as high as the window's buttons, right across, and on the
+  size line under the name; in full screen only on the name and that line. The rest of the
+  64 px shade is the picture's: hand, dragging it (`title_bar_parts`). egui lets nothing
+  through what an area takes up, a hover-only `allocate_rect` too. Videos: the whole bar.
 - **Asking mpv for its state (Dec 2026, Kyle: not more often than needed):** ten times
   a second while playing (0.2 ms each, 0.2% of a core), twice a second while paused,
   on a still picture or with nothing open; a click, key or mpv's "playing again" is

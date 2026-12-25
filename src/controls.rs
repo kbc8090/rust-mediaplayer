@@ -726,6 +726,25 @@ pub(crate) fn ink_centred(galley: &egui::Galley, c: Pos2) -> Pos2 {
     pos2(c.x - galley.size().x / 2.0, c.y - ink_mid)
 }
 
+/// The parts of the title bar that are its own to the mouse (moving the window, the usual
+/// cursor). Over a picture only what looks like a title bar: a strip as high as the
+/// window's buttons, and the second line under the name (`details_w` wide). In full screen
+/// there's no window to move: only the name (`name_w`) and that line. The rest of the
+/// shade belongs to the picture under it, which is dragged there too.
+fn title_bar_parts(bar: Rect, picture: bool, fullscreen: bool, name_w: f32, details_w: f32) -> Vec<Rect> {
+    if !picture {
+        return vec![bar];
+    }
+    let part = |right: f32, h: f32| Rect::from_min_size(bar.min, vec2(right.min(bar.width()), h));
+    let strip = if fullscreen { TITLE_X + name_w + 8.0 } else { bar.width() };
+    vec![part(strip, WIN_BTN_H), part(TITLE_X + details_w + 8.0, DETAILS_Y + 11.0)]
+}
+
+/// Where the title bar's texts are centred: the name (its line box sits a little low next
+/// to the menu button), and a picture's size under it
+const TITLE_Y: f32 = MENU_Y - 1.0;
+const DETAILS_Y: f32 = TITLE_Y + 20.0;
+
 // ── Title bar (overlaid on the video) ─────────────────────────────────────────
 pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: f32) {
     let screen = ctx.viewport_rect();
@@ -739,28 +758,46 @@ pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: 
         .order(egui::Order::Foreground)
         .fixed_pos(bar.min)
         .show(ctx, |ui| {
-            ui.allocate_rect(bar, Sense::hover());
             let p = ui.painter().clone();
             eased_shade(&p, bar, TOP_SHADE * t, true);
 
-            // Fullscreen: the bar covers the top edge of the screen, so it must
-            // handle the double-click itself (the video underneath can't see it)
-            if fullscreen {
-                let bg = ui.interact(bar, ui.scope_id().with("fs_bg"), Sense::click());
-                if bg.hovered() {
-                    app.blank_hover = true;
+            // A picture's size and its file's ("2560 × 1440 · 2.4 MB"), under its name
+            let details = app.picture_size().filter(|_| app.is_picture()).map(|(w, h)| {
+                let mut size = format!("{w:.0} \u{d7} {h:.0}");
+                if let Some(len) = app.picture_bytes() {
+                    size += &format!("  \u{b7}  {}", crate::file_size_text(len));
                 }
-                if bg.double_clicked() && !app.is_picture() {
-                    app.toggle_fullscreen(ctx);
-                }
+                size
+            });
+            let title_font = FontId::new(14.5, FontFamily::Name("semibold".into()));
+            let details_font = FontId::proportional(12.5);
+            let width = |text: &str, font: &FontId| p.layout_no_wrap(text.to_owned(), font.clone(), white).size().x;
+            let parts = title_bar_parts(bar, app.is_picture(), fullscreen, width(&title, &title_font), details.as_ref().map_or(0.0, |d| width(d, &details_font)));
+            // (what the area takes up hides what's behind it from the mouse, the picture
+            // too: nothing but these parts then)
+            if !app.is_picture() {
+                ui.allocate_rect(bar, Sense::hover());
             }
 
-            // Drag region: move the window; double-click goes fullscreen (not
-            // for a picture: there only the full screen button does)
-            // (The whole strip, not just its top part: the strip covers the video,
-            // so any part of it that doesn't drag is a dead spot.)
-            if !fullscreen {
-                let drag = ui.interact(bar, ui.scope_id().with("drag"), Sense::click_and_drag());
+            for (i, part) in parts.into_iter().enumerate() {
+                // Fullscreen: the bar covers the top edge of the screen, so it must
+                // handle the double-click itself (the video underneath can't see it)
+                if fullscreen {
+                    let bg = ui.interact(part, ui.scope_id().with(("fs_bg", i)), Sense::click());
+                    if bg.hovered() {
+                        app.blank_hover = true;
+                    }
+                    if bg.double_clicked() && !app.is_picture() {
+                        app.toggle_fullscreen(ctx);
+                    }
+                    continue;
+                }
+
+                // Drag region: move the window; double-click goes fullscreen (not
+                // for a picture: there only the full screen button does)
+                // (Over a video the whole strip, not just its top part: the strip covers
+                // the video, so any part of it that doesn't drag is a dead spot.)
+                let drag = ui.interact(part, ui.scope_id().with(("drag", i)), Sense::click_and_drag());
                 if drag.hovered() {
                     app.blank_hover = true;
                 }
@@ -774,10 +811,10 @@ pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: 
                 // and dragging to the top of the screen still maximise. A picture:
                 // maximised and back, like most windows' title bars.)
                 if drag.double_clicked() {
-                    if !app.is_picture() {
-                        app.toggle_fullscreen(ctx);
-                    } else if !fullscreen {
+                    if app.is_picture() {
                         app.toggle_maximize(ctx);
+                    } else {
+                        app.toggle_fullscreen(ctx);
                     }
                 }
             }
@@ -811,8 +848,7 @@ pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: 
                 app.menu_at = None;
             }
 
-            // (text centred on its line box sits a little low next to the icon)
-            let y = MENU_Y - 1.0;
+            let y = TITLE_Y;
             let mut right_limit = if fullscreen { screen.right() - 20.0 } else { screen.right() - WIN_BTN_W * 3.0 - 10.0 };
             let tx = TITLE_X;
 
@@ -850,19 +886,13 @@ pub(crate) fn draw_top_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, t: 
                 }
             }
             let clip = p.with_clip_rect(Rect::from_min_max(pos2(tx, 0.0), pos2(right_limit, TOP_H)));
-            let font = FontId::new(14.5, FontFamily::Name("semibold".into()));
             // (the name with the same soft glow as a picture's details under it)
-            glow_text(&clip, pos2(tx, y), &title, font, Color32::WHITE, t);
-            // A picture: its size and its file's ("2560 × 1440 · 2.4 MB") on a line
-            // of their own under the name, starting where it starts. Near-white with
-            // a soft dark glow round the letters, so they read on a pale picture
-            // (a white wall, a sky) as well as on a dark one.
-            if let Some((w, h)) = app.picture_size().filter(|_| app.is_picture()) {
-                let mut size = format!("{w:.0} \u{d7} {h:.0}");
-                if let Some(len) = app.picture_bytes() {
-                    size += &format!("  \u{b7}  {}", crate::file_size_text(len));
-                }
-                glow_text(&clip, pos2(tx, y + 20.0), &size, FontId::proportional(12.5), Color32::from_rgb(241, 241, 244), t);
+            glow_text(&clip, pos2(tx, y), &title, title_font, Color32::WHITE, t);
+            // A picture: its details on a line of their own under the name, starting
+            // where it starts. Near-white with a soft dark glow round the letters, so
+            // they read on a pale picture (a white wall, a sky) as well as on a dark one.
+            if let Some(details) = details {
+                glow_text(&clip, pos2(tx, DETAILS_Y), &details, details_font, Color32::from_rgb(241, 241, 244), t);
             }
 
             // Right: window buttons (not shown in fullscreen)
@@ -2467,6 +2497,26 @@ pub(crate) fn draw_picture_arrows(app: &mut FluentMediaPlayer, ctx: &egui::Conte
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Over a picture the title bar is as low as the window's buttons, and the name's
+    /// second line; under it, and in full screen beside the name, the picture is dragged
+    #[test]
+    fn the_title_bar_leaves_the_picture_free() {
+        let bar = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, TOP_H));
+        let on = |picture, fullscreen, x, y| title_bar_parts(bar, picture, fullscreen, 680.0, 130.0).iter().any(|r| r.contains(pos2(x, y)));
+        for fullscreen in [false, true] {
+            assert!(on(true, fullscreen, 300.0, 20.0), "the name");
+            assert!(on(true, fullscreen, 100.0, 42.0), "its second line");
+            assert!(on(true, fullscreen, 20.0, 0.0), "over the menu button");
+            assert!(!on(true, fullscreen, 300.0, 45.0), "under the name");
+            assert!(!on(true, fullscreen, 1000.0, 45.0), "under the strip");
+            assert!(!on(true, fullscreen, 100.0, 60.0), "under the second line");
+            // (what's under the bar of a video does the same as the bar)
+            assert!(on(false, fullscreen, 1000.0, 60.0), "a video");
+        }
+        assert!(on(true, false, 1000.0, 20.0), "the window is moved by the whole strip");
+        assert!(!on(true, true, 1000.0, 20.0), "in full screen there's none to move");
+    }
 
     /// At every window width: nothing in the row overlaps, and the quality button
     /// has the same gap to its neighbours as the others
