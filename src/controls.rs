@@ -2229,7 +2229,7 @@ pub(crate) fn draw_picture_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context,
         .or_else(|| ctx.data(|d| d.get_temp::<f64>(shown_id)))
         .map_or_else(|| "\u{2013}".to_owned(), |z| format!("{z:.0}%"));
 
-    // Laid out left to right: (play / pause |) ‹ › | − 62% + | fit 1:1 | rotate mirror wallpaper | full screen
+    // Laid out left to right: (play / pause |) ‹ › | − 62% + | fit 1:1 | rotate mirror | wallpaper | full screen
     const PAD: f32 = 8.0;
     const SEP: f32 = 17.0;
     const ZOOM_W: f32 = 50.0;
@@ -2258,7 +2258,7 @@ pub(crate) fn draw_picture_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context,
     let full = BTN_STEP + SEP;
     let extra = full * k;
     let width = |wallpaper: bool| {
-        PAD * 2.0 + BTN_STEP * 2.0 + SEP + BTN_STEP * 2.0 + ZOOM_W + SEP + BTN_STEP * 2.0 + SEP + BTN_STEP * if wallpaper { 3.0 } else { 2.0 } + SEP + BTN_STEP
+        PAD * 2.0 + BTN_STEP * 2.0 + SEP + BTN_STEP * 2.0 + ZOOM_W + SEP + BTN_STEP * 2.0 + SEP + BTN_STEP * 2.0 + if wallpaper { SEP + BTN_STEP } else { 0.0 } + SEP + BTN_STEP
     };
     // (an animated picture in the narrowest window: no room for everything, so
     // the wallpaper button is left out there)
@@ -2391,6 +2391,8 @@ pub(crate) fn draw_picture_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context,
             app.toggle_mirror();
         }
         if wallpaper {
+            sep(&p, x + SEP / 2.0);
+            x += SEP;
             let (go, c) = button(ui, &mut x, "wallpaper", "Set as wallpaper");
             icon_wallpaper(&p, c, white);
             if go {
