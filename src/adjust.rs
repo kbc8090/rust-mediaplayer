@@ -267,7 +267,7 @@ impl Adjust {
     /// another size). Without it, it's drawn as a JPEG's colours are. The
     /// picture is unchanged (where it's solid, to the bit); see-through parts
     /// show the grey around them, as they did. (It takes a while on the processor, 0.08 s
-    /// for 12 million pixels, so only where needed, see `needs_flatten`. In "gbrp", where
+    /// for 12 million pixels, so only where needed, see `files::Look`. In "gbrp", where
     /// each colour is kept apart, it took 0.05 s more, to change the picture there and back.)
     /// `turn`: degrees clockwise to turn it here, after mirroring (only a HEIC /
     /// AVIF grid photo, see files::heif_grid_turn; everything else is turned by

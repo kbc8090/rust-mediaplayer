@@ -713,15 +713,6 @@ pub(crate) fn file_size_text(len: u64) -> String {
 const PICTURE_BACKDROP: &str = "#2B2C30";
 pub(crate) const PICTURE_GREY: (u8, u8, u8) = (0x2B, 0x2C, 0x30);
 
-/// A picture with a transparency channel, laid onto the backdrop's grey before
-/// mpv draws it (see AdjustState::vf_chain): file types that can have one,
-/// unless the file says it won't (its first bytes, see may_have_alpha: the filter
-/// can take longer than opening the picture, for nothing when it reaches mpv
-/// without the channel). (JPEG has none; HEIC and AVIF are stored like JPEG's
-/// colours, and rarely see-through.)
-fn needs_flatten(path: &str) -> bool {
-    media_kind(path) == Some(MediaKind::Image) && has_ext(path, &["png", "webp", "gif", "tif", "tiff", "bmp", "jxl"]) && may_have_alpha(path)
-}
 /// A picture's own settings as it's opened: taken for what its first bytes say.
 /// (mpv's check of a file's format wants more certainty than a JPEG gives it, so
 /// it read on and checked again, 2 KB, 4 KB, 8 KB... up to the whole file: half a
@@ -739,40 +730,39 @@ fn needs_flatten(path: &str) -> bool {
 /// through, and for most kinds decodes it, only to do it all again to show it. Not for
 /// a WebP or PNG that moves: it's how mpv knows how many frames they have, and the
 /// player that they move (see `pic_animated`).
-fn picture_options(path: &str) -> &'static str {
-    let jpeg = has_ext(path, &JPEG_EXTS)
-        && std::fs::File::open(path)
-            .and_then(|mut f| {
-                let mut b = [0u8; 2];
-                std::io::Read::read_exact(&mut f, &mut b).map(|_| b)
-            })
-            .is_ok_and(|b| b == [0xFF, 0xD8]);
-    if jpeg {
+fn picture_options(look: &files::Look) -> &'static str {
+    if look.format == Format::Jpeg && look.sure {
         "demuxer-lavf-format=jpeg_pipe,frames=1,demuxer-lavf-probe-info=no"
-    } else if files::may_move(path) {
+    } else if look.moves {
         "demuxer-lavf-probescore=25"
     } else {
         "demuxer-lavf-probescore=25,demuxer-lavf-probe-info=no"
     }
 }
 
-/// Whether the file at `path` starts over at its end: Repeat is on, or it's a GIF or
-/// WebP (animated ones always loop, like in a browser; a still one never ends anyway).
+/// Whether the file starts over at its end (`look`: what it is, if it's a picture):
+/// Repeat is on, or it's a GIF or WebP (animated ones always loop, like in a browser; a
+/// still one never ends anyway).
 /// Not in a playlist: that plays on (its button is the Playlist button then).
 /// Never a JPEG: only its first frame may show (see `picture_options`), and when mpv
 /// has to draw it again (a filter changed), it takes that for the file's end. Told to
 /// repeat, it then opened the picture over and over, a hundred times a second.
-fn wants_loop(path: &str, repeat: bool, playlist: bool) -> bool {
-    (repeat && !playlist && !has_ext(path, &JPEG_EXTS)) || has_ext(path, &["gif", "webp"])
+fn wants_loop(look: &files::Look, repeat: bool, playlist: bool) -> bool {
+    (repeat && !playlist && look.format != Format::Jpeg) || gif_like(look)
 }
 
-/// Whether the picture at `path`, which `snap` is about, is animated: it has more than
+/// A GIF or WebP: made to move, over and over
+pub(crate) fn gif_like(look: &files::Look) -> bool {
+    matches!(look.format, Format::Gif | Format::WebP)
+}
+
+/// Whether the picture `look` and `snap` are about is animated: it has more than
 /// one frame, or it's a GIF / WebP that mpv doesn't take for a still picture (it gives no
 /// number of frames for a very short one). None: not known yet.
-fn picture_moves(path: &str, snap: &mpv_link::Snapshot) -> Option<bool> {
+fn picture_moves(look: &files::Look, snap: &mpv_link::Snapshot) -> Option<bool> {
     match snap.image {
         _ if snap.frames > 1 => Some(true),
-        Some(false) if has_ext(path, &["gif", "webp"]) => Some(true),
+        Some(false) if gif_like(look) => Some(true),
         Some(true) => Some(false),
         _ => None,
     }
@@ -1007,6 +997,8 @@ struct FluentMediaPlayer {
     /// What the files being dragged over the window were worked out to be, kept
     /// while the same files are dragged (a folder is looked through on disk)
     pub(crate) drop_cache: Option<(Vec<String>, Option<controls::DropPreview>)>,
+    /// The files being dragged over it, and whether a folder is among them
+    pub(crate) drag_folder: RefCell<(Vec<String>, bool)>,
     /// A folder being dragged over it, looked through on another thread: which,
     /// since when, and what comes of it
     pub(crate) folder_peek: Option<(String, std::time::Instant, std::sync::mpsc::Receiver<controls::DropPreview>)>,
@@ -1255,7 +1247,7 @@ struct FluentMediaPlayer {
     /// path, contents); one being dragged over the window (path, contents); a
     /// file Explorer copied out of a zip, with that folder of the zip as a
     /// playlist (number, the copy, the zip's name, files, where the copy is)
-    archive_gen: u64,
+    archive_gen: Arc<std::sync::atomic::AtomicU64>,
     /// A playlist or folder being read to be opened (counted by `archive_gen` too:
     /// opening anything else calls it off)
     list_opening: Option<(u64, std::sync::mpsc::Receiver<FoundList>)>,
@@ -1288,6 +1280,9 @@ struct FluentMediaPlayer {
     /// mirroring it asks for. Its turning and mirroring, the file's and the
     /// player's, are done in the video filters (see files::heif_grid_turn).
     heif: Option<(String, GridView)>,
+    /// What the picture that's open (or opening ahead, see `step_press`) is, by its
+    /// first bytes; nothing for a video or song
+    pub(crate) look: files::Look,
     /// When this file was opened
     pic_since: std::time::Instant,
     /// A picture's file size in bytes (a file on disk only), for the top bar
@@ -1366,7 +1361,7 @@ struct FluentMediaPlayer {
     /// The current video is small enough for Denoise (1080p or less); false while
     /// its size isn't known yet, so a 4K video never starts out denoised
     denoise_ok: bool,
-    /// The file is a picture laid onto grey first (see needs_flatten)
+    /// The file is a picture laid onto grey first (see `prepare_filters`)
     flatten: bool,
     last_af: Option<String>,
     /// High-quality upscaling (menu)
@@ -1570,6 +1565,7 @@ impl FluentMediaPlayer {
             start_at: None,
             drop_seen: None,
             drop_cache: None,
+            drag_folder: RefCell::default(),
             folder_peek: None,
             drop_anim: None,
             bar_on: String::new(),
@@ -1698,7 +1694,7 @@ impl FluentMediaPlayer {
             last_tick: std::time::Instant::now(),
             scan_gen: 0,
             scan_result: Arc::new(Mutex::new(None)),
-            archive_gen: 0,
+            archive_gen: Arc::default(),
             list_opening: None,
             archive_result: Arc::new(Mutex::new(None)),
             archive_peek: Arc::new(Mutex::new(None)),
@@ -1715,6 +1711,7 @@ impl FluentMediaPlayer {
             pic_size: (0.0, 0.0),
             pic_turn: 0,
             heif: None,
+            look: files::Look::default(),
             pic_since: std::time::Instant::now(),
             pic_bytes: None,
             pic_animated: false,
@@ -1824,9 +1821,10 @@ impl FluentMediaPlayer {
             // at once, and previous / next go through the rest of that folder of
             // the zip as soon as it's been found (Explorer is asked which zip)
             if temp_copy_name(path).is_some() {
-                let (gen, slot, ctx, copy) = (self.archive_gen, self.zip_found.clone(), self.egui_ctx.clone(), path.to_owned());
+                let (wanted, slot, ctx, copy) = (self.archive_wanted(), self.zip_found.clone(), self.egui_ctx.clone(), path.to_owned());
+                let gen = self.archive_now();
                 let _ = std::thread::Builder::new().name("zip".into()).spawn(move || {
-                    if let Ok((_, files, at)) = explorer_zip_playlist(&copy) {
+                    if let Ok((_, files, at)) = explorer_zip_playlist(&copy, wanted) {
                         if let Ok(mut s) = slot.lock() {
                             *s = Some(ZipFound { gen, copy, files, at });
                         }
@@ -1842,7 +1840,7 @@ impl FluentMediaPlayer {
     /// Read on another thread: a long playlist asks the disk about each of its files,
     /// and the video playing meanwhile stood still until the disk had answered.
     fn open_list(&mut self, path: &Path) {
-        self.archive_gen += 1; // (anything else still being read to be opened: not wanted now)
+        self.ask_archive(); // (anything else still being read to be opened: not wanted now)
         let (tx, rx) = std::sync::mpsc::channel();
         let (path, by, desc, ctx) = (path.to_path_buf(), self.sort_by, self.sort_desc, self.egui_ctx.clone());
         let _ = std::thread::Builder::new().name("list".into()).spawn(move || {
@@ -1854,16 +1852,35 @@ impl FluentMediaPlayer {
         let wait = if self.has_file { 0 } else { 400 };
         match rx.recv_timeout(std::time::Duration::from_millis(wait)) {
             Ok(found) => self.list_read(found),
-            Err(_) => self.list_opening = Some((self.archive_gen, rx)),
+            Err(_) => self.list_opening = Some((self.archive_now(), rx)),
         }
     }
 
     /// The playlist or folder being opened has been read: it plays
     fn list_read(&mut self, (name, entries): FoundList) {
-        if !entries.is_empty() {
-            self.zip_folder = false;
-            self.start_playlist(name, entries, false);
+        self.zip_folder = false;
+        match &entries[..] {
+            [] => {
+                let called = name.file_name().unwrap_or(name.as_os_str()).to_string_lossy().into_owned();
+                let why = if is_playlist_file(&called) { "None of its files are there any more." } else { "There's nothing in it that the player plays." };
+                self.show_link_error("Nothing to play", format!("{called}: {why}"));
+            }
+            // (an .m3u8 that's one video in pieces, not a list: see read_playlist)
+            [one] if one.path == name => {
+                self.window_for(Some(MediaKind::Video));
+                self.play_alone(&name.to_string_lossy());
+            }
+            _ => self.start_playlist(name, entries, false),
         }
+    }
+
+    /// Play a file with no others around it to go to
+    fn play_alone(&mut self, file: &str) {
+        self.drop_playlist();
+        self.scan_gen += 1;
+        self.folder_files = vec![PathBuf::from(file)];
+        self.folder_index = Some(0);
+        self.load_entry(file);
     }
 
     /// No playlist any more: a file by itself, or a link
@@ -1876,6 +1893,23 @@ impl FluentMediaPlayer {
         self.playlist_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Something else is being opened: an archive, playlist or folder still being read to
+    /// be opened isn't wanted any more
+    fn ask_archive(&self) {
+        self.archive_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The number of what's being opened now
+    fn archive_now(&self) -> u64 {
+        self.archive_gen.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// For the thread that reads it: whether that's still what is being opened
+    fn archive_wanted(&self) -> impl Fn() -> bool + Send + use<> {
+        let (gen, now) = (self.archive_gen.clone(), self.archive_now());
+        move || gen.load(std::sync::atomic::Ordering::SeqCst) == now
+    }
+
     /// Open an archive: what's in it plays as a playlist (one file: just that)
     fn open_archive(&mut self, path: &str) {
         // (looked inside already, while it was dragged over the window; read
@@ -1885,10 +1919,11 @@ impl FluentMediaPlayer {
             self.archive_opened(path, inside);
             return;
         }
-        self.archive_gen += 1;
-        let (gen, slot, ctx, path) = (self.archive_gen, self.archive_result.clone(), self.egui_ctx.clone(), path.to_owned());
+        self.ask_archive();
+        let (gen, wanted) = (self.archive_now(), self.archive_wanted());
+        let (slot, ctx, path) = (self.archive_result.clone(), self.egui_ctx.clone(), path.to_owned());
         let _ = std::thread::Builder::new().name("archive".into()).spawn(move || {
-            let inside = archive_media(&path);
+            let inside = archive_media(&path, wanted);
             if let Ok(mut s) = slot.lock() {
                 *s = Some((gen, path, inside));
             }
@@ -1919,11 +1954,17 @@ impl FluentMediaPlayer {
             let entries = files.into_iter().map(|f| PlaylistEntry { path: PathBuf::from(f), title: None, secs: None }).collect();
             self.start_playlist(PathBuf::from(path), entries, false);
         } else if let Some(file) = files.first() {
-            self.drop_playlist();
-            self.scan_gen += 1;
-            self.folder_files = vec![PathBuf::from(file)];
-            self.folder_index = Some(0);
-            self.load_entry(file);
+            self.play_alone(file);
+        }
+    }
+
+    /// Nothing is dragged over the window any more: an archive that was, and is still being
+    /// read, needn't be
+    pub(crate) fn forget_peek(&self) {
+        if let Ok(mut slot) = self.archive_peek.lock() {
+            if matches!(*slot, Some((_, Inside::Looking))) {
+                *slot = None;
+            }
         }
     }
 
@@ -1939,7 +1980,9 @@ impl FluentMediaPlayer {
         *slot = Some((path.to_owned(), Inside::Looking));
         let (peek, ctx, path) = (self.archive_peek.clone(), self.egui_ctx.clone(), path.to_owned());
         let _ = std::thread::Builder::new().name("archive peek".into()).spawn(move || {
-            let inside = archive_media(&path);
+            // (until something else is dragged over it, or that's dropped)
+            let wanted = || peek.lock().is_ok_and(|s| s.as_ref().is_some_and(|(p, _)| *p == path));
+            let inside = archive_media(&path, wanted);
             if let Ok(mut s) = peek.lock() {
                 if s.as_ref().is_some_and(|(p, _)| *p == path) {
                     *s = Some((path, inside));
@@ -1993,7 +2036,7 @@ impl FluentMediaPlayer {
             .map(|e| adjust::PlaylistRow {
                 title: e.title.clone().unwrap_or_else(|| {
                     let p = e.path.to_string_lossy();
-                    if is_url(&p) { p.into_owned() } else { e.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default() }
+                    if is_address(&p) { p.into_owned() } else { e.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default() }
                 }),
                 secs: e.secs,
                 picture: media_kind(&e.path.to_string_lossy()) == Some(MediaKind::Image),
@@ -2021,8 +2064,8 @@ impl FluentMediaPlayer {
                     return; // (something else was opened)
                 }
                 let kind = media_kind(p);
-                // (links: not looked into; pictures: no length)
-                if is_url(p) || kind == Some(MediaKind::Image) {
+                // (links and streams: not looked into; pictures: no length)
+                if is_address(p) || kind == Some(MediaKind::Image) {
                     continue;
                 }
                 // Songs on disk: Symphonia (quick, and the tags as the visualizer
@@ -2081,7 +2124,7 @@ impl FluentMediaPlayer {
 
     /// Start playing `path` (keeps the current previous / next list)
     fn load_entry(&mut self, path: &str) {
-        self.archive_gen += 1; // (an archive still being read for another file: not wanted now)
+        self.ask_archive(); // (an archive still being read for another file: not wanted now)
         self.archive_choice = None;
         let from_picture = self.is_picture();
         // Leaving a picture: it stays on screen as it is until the next file
@@ -2135,10 +2178,10 @@ impl FluentMediaPlayer {
         // Back to "subtitles off" for every new file, even if they were switched on
         // for the previous one
         self.link.set("sid", "no");
-        self.link.set("loop-file", if self.wants_loop() { "inf" } else { "no" });
         self.prepare_filters(path);
+        self.link.set("loop-file", if self.wants_loop() { "inf" } else { "no" });
         // (these apply to the file opened next)
-        for (k, v) in read_ahead(is_url(path)) {
+        for (k, v) in read_ahead(is_address(path) || is_playlist_file(path)) {
             self.link.set(k, v);
         }
         // A picture kept from something that wasn't a video (a song's cover) mustn't
@@ -2154,7 +2197,7 @@ impl FluentMediaPlayer {
         // Started part way through if right-clicked along its row in the playlist
         let mut options = Vec::new();
         if picture {
-            options.push(picture_options(path).to_owned());
+            options.push(picture_options(&self.look).to_owned());
         }
         if let Some(f) = self.start_at.take() {
             options.push(format!("start={:.2}%", f * 100.0));
@@ -2835,7 +2878,7 @@ impl FluentMediaPlayer {
         // that's saved as a JPEG for Windows. (A 12-megapixel photo as a PNG is
         // over 20 MB, and Windows 10 shows a PNG that big as a black wallpaper; as
         // a JPEG it takes it. It saves every wallpaper as a JPEG of its own anyway.)
-        let as_is = has_ext(&path, &["jpg", "jpeg", "jfif"]) && self.rotation == 0 && !self.mirror && file_turn == 0 && !adjusted;
+        let as_is = has_ext(&path, &JPEG_EXTS) && self.look.format == Format::Jpeg && self.rotation == 0 && !self.mirror && file_turn == 0 && !adjusted;
         let (slot, ctx) = (self.wallpaper_result.clone(), self.egui_ctx.clone());
         let grab = (!as_is).then(|| {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -2926,7 +2969,7 @@ impl FluentMediaPlayer {
         // A JPEG shows only its first frame (see picture_options), which rules out
         // decoding it again: it's opened again instead
         let path = self.current_file.clone();
-        let options = picture_options(&path);
+        let options = picture_options(&self.look);
         if options.contains("frames=1") {
             self.link.command("loadfile", &[&path, "replace", "-1", options]);
         }
@@ -3341,7 +3384,7 @@ impl FluentMediaPlayer {
         rows.push(InfoRow::Item("Name", name));
         let ext = Path::new(&path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let format = match ext.as_str() {
-            "jpg" | "jpeg" | "jfif" => "JPEG".to_owned(),
+            "jpg" | "jpeg" | "jfif" | "jpe" => "JPEG".to_owned(),
             "webp" => "WebP".to_owned(),
             "jxl" => "JPEG XL".to_owned(),
             "tif" | "tiff" => "TIFF".to_owned(),
@@ -3394,7 +3437,7 @@ impl FluentMediaPlayer {
     }
 
     fn wants_loop(&self) -> bool {
-        wants_loop(&self.current_file, self.repeat, self.playlist.is_some())
+        wants_loop(&self.look, self.repeat, self.playlist.is_some())
     }
 
     /// The subtitles / quality button: opens / closes its list
@@ -3483,7 +3526,15 @@ impl FluentMediaPlayer {
         }
         self.failures_seen = *count;
         let gone = on_disk(path) && !Path::new(path).exists();
-        let why = if gone { "It isn't there any more." } else { "It may be damaged, or of a kind the player can't read." };
+        let why = if gone {
+            "It isn't there any more."
+        } else if is_archive_entry(path) {
+            "It may be damaged, or the archive has a password."
+        } else if is_address(path) {
+            "Nothing answered there, or it's of a kind the player can't read."
+        } else {
+            "It may be damaged, or of a kind the player can't read."
+        };
         let note = format!("{}: {why}", self.file_name());
         if !((self.playlist.is_some() || self.by_itself) && self.skip_dead()) {
             self.hold = None;
@@ -3562,18 +3613,21 @@ impl FluentMediaPlayer {
 
     /// The video filters as the file at `path` will have them, set before it's
     /// opened so its first drawing is already right: denoise off until its size is
-    /// known (see update), a picture that may be see-through laid onto grey (see
-    /// needs_flatten), a HEIC / AVIF grid photo turned (see heif_grid_turn)
+    /// known (see update), a HEIC / AVIF grid photo turned, and a picture with a
+    /// transparency channel laid onto the backdrop's grey (not one that says it has none:
+    /// the filter can take longer than opening the picture; HEIC and AVIF are stored like
+    /// JPEG's colours, and rarely see-through). The picture is looked at here, once.
     fn prepare_filters(&mut self, path: &str) {
         self.denoise_ok = false;
-        self.flatten = needs_flatten(path);
-        self.heif = heif_grid_turn(path).map(|t| (path.to_owned(), t));
+        self.look = if media_kind(path) == Some(MediaKind::Image) { files::look_at(path) } else { files::Look::default() };
+        self.flatten = self.look.alpha;
+        self.heif = self.look.grid.map(|t| (path.to_owned(), t));
         self.apply_vf();
     }
 
-    /// Open the picture at `path` in mpv, in place of what it has
+    /// Open the picture at `path` in mpv, in place of what it has (after `prepare_filters`)
     fn load_picture(&self, path: &str) {
-        self.link.command("loadfile", &[path, "replace", "-1", picture_options(path)]);
+        self.link.command("loadfile", &[path, "replace", "-1", picture_options(&self.look)]);
     }
 
     /// Skip with the keys / taskbar buttons, and show "+5 sec" (adding up quick repeats
@@ -3958,7 +4012,7 @@ impl FluentMediaPlayer {
         // ── Playlists, folders and archives read in the background ────────────
         if let Some((gen, rx)) = &self.list_opening {
             use std::sync::mpsc::TryRecvError;
-            let (wanted, got) = (*gen == self.archive_gen, rx.try_recv());
+            let (wanted, got) = (*gen == self.archive_now(), rx.try_recv());
             if !matches!(got, Err(TryRecvError::Empty)) {
                 self.list_opening = None;
             }
@@ -3968,7 +4022,7 @@ impl FluentMediaPlayer {
         }
         let opened = self.archive_result.lock().ok().and_then(|mut s| s.take());
         if let Some((gen, path, inside)) = opened {
-            if gen == self.archive_gen {
+            if gen == self.archive_now() {
                 self.archive_opened(&path, inside);
             }
         }
@@ -3976,7 +4030,7 @@ impl FluentMediaPlayer {
         if let Some(z) = zip {
             // (still on the file Explorer copied out, and nothing else opened since)
             // Like a folder, not a playlist: previous / next go through it
-            if z.gen == self.archive_gen && self.current_file == z.copy && self.playlist.is_none() {
+            if z.gen == self.archive_now() && self.current_file == z.copy && self.playlist.is_none() {
                 self.scan_gen += 1; // (the temporary folder's own scan: not wanted)
                 self.folder_files = z.files.into_iter().map(PathBuf::from).collect();
                 self.folder_index = Some(z.at);
@@ -3988,9 +4042,11 @@ impl FluentMediaPlayer {
         let scanned = self.scan_result.lock().ok().and_then(|mut s| s.take());
         if let Some((gen, files)) = scanned {
             if gen == self.scan_gen && self.playlist.is_none() {
-                let current = PathBuf::from(&self.current_file);
-                self.folder_index = files.iter().position(|p| *p == current);
-                self.folder_files = files;
+                // (not among them, e.g. of a kind the player doesn't list: it stays by itself)
+                if let Some(at) = files::place_of(&files, &self.current_file) {
+                    self.folder_index = Some(at);
+                    self.folder_files = files;
+                }
             }
         }
 
@@ -4041,7 +4097,7 @@ impl FluentMediaPlayer {
             self.video_fps = snap.fps;
             self.video_heavy = heavy::is_heavy(snap.width, snap.height, snap.fps);
             if self.is_picture() && snap.path == self.current_file {
-                if let Some(moves) = picture_moves(&self.current_file, &snap) {
+                if let Some(moves) = picture_moves(&self.look, &snap) {
                     (self.pic_animated, self.pic_animated_known) = (moves, true);
                 }
             }
@@ -4264,7 +4320,7 @@ impl FluentMediaPlayer {
         let media: Vec<&String> = picked.iter().filter(|s| is_media_file(s)).collect();
         if media.len() > 1 {
             let mut files: Vec<PathBuf> = media.iter().map(PathBuf::from).collect();
-            files.sort_by(|a, b| natural_cmp(&a.file_name().unwrap_or_default().to_string_lossy(), &b.file_name().unwrap_or_default().to_string_lossy()));
+            files = sort_by_name(files);
             let entries: Vec<PlaylistEntry> = files.into_iter().map(|path| PlaylistEntry { path, title: None, secs: None }).collect();
             self.start_playlist(PathBuf::from("Selected files"), entries, true);
         } else if let Some(path) = media.first().map(|s| (*s).clone()).or_else(|| picked.into_iter().next()) {
@@ -4311,7 +4367,7 @@ impl FluentMediaPlayer {
                     }
                 }
                 if !planned_ok && files.len() > 1 {
-                    files.sort_by(|a, b| natural_cmp(&a.file_name().unwrap_or_default().to_string_lossy(), &b.file_name().unwrap_or_default().to_string_lossy()));
+                    files = sort_by_name(files);
                     // (in the order the Explorer window shows them, when it can tell us)
                     taskbar::sort_like_explorer(&mut files);
                     let entries: Vec<PlaylistEntry> = files.into_iter().map(|path| PlaylistEntry { path, title: None, secs: None }).collect();
@@ -4645,19 +4701,23 @@ impl FluentMediaPlayer {
         // ── Actions ───────────────────────────────────────────────────────────
         // Several files dropped at once: a playlist of them, in the order the
         // Explorer window they came from shows them (else by name)
-        let media: Vec<&String> = inp.dropped.iter().filter(|s| is_media_file(s)).collect();
+        // (a folder can be called "Film.2019.mp4": its video played, but as something the
+        // player hadn't opened)
+        let media: Vec<&String> = inp.dropped.iter().filter(|s| is_media_file(s) && !is_folder(s)).collect();
         if media.len() > 1 {
             let mut files: Vec<PathBuf> = media.iter().map(PathBuf::from).collect();
-            files.sort_by(|a, b| natural_cmp(&a.file_name().unwrap_or_default().to_string_lossy(), &b.file_name().unwrap_or_default().to_string_lossy()));
+            files = sort_by_name(files);
             taskbar::sort_like_explorer(&mut files);
             let entries: Vec<PlaylistEntry> = files.into_iter().map(|path| PlaylistEntry { path, title: None, secs: None }).collect();
             self.start_playlist(PathBuf::from("Dropped files"), entries, true);
         } else {
             for s in &inp.dropped {
-                if is_media_file(s) || is_playlist_file(s) || is_archive_file(s) {
+                if is_folder(s) {
+                    if media.is_empty() {
+                        self.open_list(Path::new(s));
+                    }
+                } else if is_media_file(s) || is_playlist_file(s) || is_archive_file(s) {
                     self.open_file(s);
-                } else if media.is_empty() && Path::new(s).is_dir() {
-                    self.open_list(Path::new(s));
                 }
             }
         }
@@ -5775,6 +5835,7 @@ pub(crate) static TEST_FOLDER: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 mod tests {
     use eframe::egui;
+    use super::files::look_at;
     use super::{bar_time, denoise_suits, files_given, just_ended, next_wake, mpv_link, picture_options, read_ahead, still_wake, wants_loop, zoom_after, Latest, Playhead, Step};
 
     /// Each picture of a video playing has the window drawn once, not egui's usual twice
@@ -5832,7 +5893,7 @@ mod tests {
             ("a.mp4", false, false, false),
             ("a.mp4", true, true, false),
         ] {
-            assert_eq!(wants_loop(file, repeat, playlist), want, "{file} {repeat} {playlist}");
+            assert_eq!(wants_loop(&look_at(file), repeat, playlist), want, "{file} {repeat} {playlist}");
         }
     }
 
@@ -5975,7 +6036,7 @@ mod tests {
         let looks = |name: &str, bytes: &[u8]| {
             let p = dir.join(name);
             std::fs::write(&p, bytes).unwrap();
-            !picture_options(&p.to_string_lossy()).contains("demuxer-lavf-probe-info=no")
+            !picture_options(&look_at(&p.to_string_lossy())).contains("demuxer-lavf-probe-info=no")
         };
         // (a PNG: its header, and after it `more`)
         let png = |more: &[&[u8; 4]]| {
@@ -5996,7 +6057,7 @@ mod tests {
         assert!(!looks("a.webp", b"RIFF\x20\0\0\0WEBPVP8 \x0a\0\0\0"));
         assert!(!looks("b.webp", b"RIFF\x20\0\0\0WEBPVP8X\x0a\0\0\0\x10\0\0\0\0\0\0\0\0\0"));
         assert!(looks("c.webp", b"RIFF\x20\0\0\0WEBPVP8X\x0a\0\0\0\x12\0\0\0\0\0\0\0\0\0"));
-        assert!(!picture_options("archive://C%3A/a.zip|/a.png").contains("probe-info"));
+        assert!(!picture_options(&look_at("archive://C%3A/a.zip|/a.png")).contains("probe-info"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

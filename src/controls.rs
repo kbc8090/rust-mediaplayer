@@ -1794,7 +1794,7 @@ fn drop_preview(paths: &[String], inside: Option<&Inside>) -> Option<DropPreview
             Inside::Unreadable => DropPreview { icon: DropIcon::Unknown, big, detail, action: "Can't open this archive", playable: false, choose: false },
         });
     }
-    let media: Vec<&String> = paths.iter().filter(|p| is_media_file(p)).collect();
+    let media: Vec<&String> = paths.iter().filter(|p| is_media_file(p) && !is_folder(p)).collect();
     // One thing to play: that file (or a playlist file on its own)
     let single = match (paths.len(), media.len()) {
         (_, 1) => Some(media[0].as_str()),
@@ -1939,7 +1939,7 @@ pub(crate) fn draw_drop_overlay(app: &mut FluentMediaPlayer, ctx: &egui::Context
         return;
     }
     let inside = match paths.as_slice() {
-        [p] if is_archive_file(p) => Some(app.peek_archive(p)),
+        [p] if is_archive_file(p) && !app.drags_folder(&paths) => Some(app.peek_archive(p)),
         _ => None,
     };
     // (worked out once per set of files dragged, not every frame: a folder's is
@@ -1948,6 +1948,7 @@ pub(crate) fn draw_drop_overlay(app: &mut FluentMediaPlayer, ctx: &egui::Context
     if paths.is_empty() {
         app.drop_cache = None;
         app.folder_peek = None;
+        app.forget_peek();
     }
     let preview = if inside.is_some() {
         drop_preview(&paths, inside.as_ref())
@@ -1993,6 +1994,18 @@ pub(crate) fn draw_drop_overlay(app: &mut FluentMediaPlayer, ctx: &egui::Context
     }
 }
 
+impl FluentMediaPlayer {
+    /// Whether a folder is among the `paths` dragged over the window (it may be called
+    /// "Film.2019.mp4"). The disk is asked once per set of them, not every frame.
+    fn drags_folder(&self, paths: &[String]) -> bool {
+        let mut known = self.drag_folder.borrow_mut();
+        if known.0 != paths {
+            *known = (paths.to_vec(), paths.iter().any(|p| is_folder(p)));
+        }
+        known.1
+    }
+}
+
 /// Videos of the same kind as the video that's open (playing or paused) being
 /// dragged over it: no overlay (they just play when dropped)
 pub(crate) fn quiet_drop(app: &FluentMediaPlayer, paths: &[String]) -> bool {
@@ -2004,6 +2017,7 @@ pub(crate) fn quiet_drop(app: &FluentMediaPlayer, paths: &[String]) -> bool {
         && open_ext.is_some()
         && media.peek().is_some()
         && media.all(|p| matches!(media_kind(p), Some(MediaKind::Video)) && ext(p) == open_ext)
+        && !app.drags_folder(paths)
 }
 
 /// How long the send-off after a drop takes
@@ -2244,7 +2258,7 @@ pub(crate) fn draw_picture_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context,
     // be animated: it closes at once.)
     let open_id = egui::Id::unique("pic_play_open");
     let was_open = ctx.data(|d| d.get_temp::<bool>(open_id));
-    let may_move = has_ext(&app.current_file, &["gif", "webp"]);
+    let may_move = crate::gif_like(&app.look);
     let decided = app.pic_animated_known || !may_move || app.pic_since.elapsed().as_secs_f32() > 1.5;
     let open = if decided { app.pic_animated } else { was_open.unwrap_or(app.pic_animated) };
     ctx.data_mut(|d| d.insert_temp(open_id, open));

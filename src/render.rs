@@ -189,7 +189,7 @@ mod tests {
         // Not every time: the other tests' mpvs are heard here too, and end the wait.)
         let known = (0..5).filter(|_| {
             RESTART.lock().unwrap().1 = 0;
-            link.command("loadfile", &[&path, "replace", "-1", crate::picture_options(&path)]);
+            link.command("loadfile", &[&path, "replace", "-1", crate::picture_options(&crate::files::look_at(&path))]);
             let since = std::time::Instant::now();
             while !crate::pick_up(&r) {
                 assert!(since.elapsed().as_secs() < 5, "it never came");

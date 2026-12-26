@@ -21,8 +21,9 @@ pub(crate) fn scan_dir(dir: &Path, kind: Option<MediaKind>, by: SortBy, desc: bo
             rd.filter_map(|e| e.ok())
                 .filter_map(|e| {
                     let p = e.path();
-                    let k = media_kind(&p.to_string_lossy());
-                    if k.is_none() || (kind.is_some() && k != kind) {
+                    let s = p.to_string_lossy();
+                    let k = media_kind(&s);
+                    if k.is_none() || (kind.is_some() && k != kind) || a_macs_own(&s) {
                         return None;
                     }
                     let md = match e.metadata() {
@@ -38,6 +39,13 @@ pub(crate) fn scan_dir(dir: &Path, kind: Option<MediaKind>, by: SortBy, desc: bo
     sort_files(files, by, desc)
 }
 
+/// What a Mac leaves beside a file, with that file's name and ending but nothing in it
+/// that plays: "._Song.mp3" (on USB sticks and network drives), in a zip under __MACOSX
+fn a_macs_own(path: &str) -> bool {
+    let mut parts = path.rsplit(['/', '\\']);
+    parts.next().is_some_and(|name| name.starts_with("._")) || parts.any(|folder| folder == "__MACOSX")
+}
+
 /// What a folder dropped on the window plays: a playlist file in it (the first
 /// by name, if several), else its songs, else whatever in it plays (videos,
 /// pictures), in the order previous / next go (`by`, `desc`). Not its subfolders.
@@ -48,11 +56,11 @@ pub(crate) enum FolderPlan {
 }
 
 pub(crate) fn folder_plan(dir: &Path, by: SortBy, desc: bool) -> FolderPlan {
-    let mut lists: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| is_playlist_file(&p.to_string_lossy()) && p.is_file()).collect())
+    let is_list = |p: &Path| is_playlist_file(&p.to_string_lossy()) && !a_macs_own(&p.to_string_lossy());
+    let lists: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| is_list(p) && p.is_file()).collect())
         .unwrap_or_default();
-    lists.sort_by(|a, b| natural_cmp(&a.file_name().unwrap_or_default().to_string_lossy(), &b.file_name().unwrap_or_default().to_string_lossy()));
-    if let Some(list) = lists.into_iter().next() {
+    if let Some(list) = sort_by_name(lists).into_iter().next() {
         return FolderPlan::Playlist(list);
     }
     let files = folder_files(dir, by, desc);
@@ -84,10 +92,36 @@ pub(crate) fn read_list(path: &Path, by: SortBy, desc: bool) -> FoundList {
     (path.to_path_buf(), files.into_iter().map(|path| PlaylistEntry { path, title: None, secs: None }).collect())
 }
 
+/// Up to this many pictures next to songs or videos are covers, posters and scans
+/// (cover.jpg, back.jpg…), not something to play
+const COVERS: usize = 5;
+
 /// A folder's songs, else whatever in it plays
 fn folder_files(dir: &Path, by: SortBy, desc: bool) -> Vec<PathBuf> {
     let songs = scan_dir(dir, Some(MediaKind::Music), by, desc);
-    if songs.is_empty() { scan_dir(dir, None, by, desc) } else { songs }
+    if !songs.is_empty() {
+        return songs;
+    }
+    let mut files = scan_dir(dir, None, by, desc);
+    // (a picture never ends: the videos after a poster never came)
+    let picture = |p: &PathBuf| media_kind(&p.to_string_lossy()) == Some(MediaKind::Image);
+    let pictures = files.iter().filter(|p| picture(p)).count();
+    if pictures <= COVERS && pictures < files.len() {
+        files.retain(|p| !picture(p));
+    }
+    files
+}
+
+/// Where the file that's open (`path`) is among its folder's `files`. Windows opens a
+/// file whatever capitals its name is given in (typed, or by another program): then
+/// it's not the same name letter for letter, and previous / next were gone.
+pub(crate) fn place_of(files: &[PathBuf], path: &str) -> Option<usize> {
+    let open = Path::new(path);
+    files.iter().position(|p| p == open).or_else(|| {
+        let plain = |p: &str| p.replace('/', "\\").to_lowercase();
+        let open = plain(path);
+        files.iter().position(|p| plain(&p.to_string_lossy()) == open)
+    })
 }
 
 /// Sort like Explorer: by name (natural order), date or size; ties go by name
@@ -106,19 +140,48 @@ fn sort_files(files: Vec<(PathBuf, std::fs::Metadata)>, by: SortBy, desc: bool) 
             SortBy::Size => md.len() as u128,
         }
     };
-    // (each name worked out once, not again on every comparison)
-    let mut keyed: Vec<(u128, String, PathBuf)> = files.into_iter().map(|(p, md)| (key(&md), name(&p), p)).collect();
-    keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| natural_cmp(&a.1, &b.1)));
-    let mut out: Vec<PathBuf> = keyed.into_iter().map(|(_, _, p)| p).collect();
+    let mut out: Vec<PathBuf> = in_order(files, |(p, md)| (key(md), name(p))).into_iter().map(|(p, _)| p).collect();
     if desc {
         out.reverse();
     }
     out
 }
 
+/// Files in the order Explorer shows their names in
+pub(crate) fn sort_by_name(files: Vec<PathBuf>) -> Vec<PathBuf> {
+    in_order(files, |p| (0, p.file_name().unwrap_or_default().to_string_lossy().into_owned()))
+}
+
+/// `items` in Explorer's order: by the number `key` gives (a date, a size; the same one
+/// for all: none), then by the name. By Windows' own comparison, which knows where
+/// "_" and "é" go. (Kept from closing the player: Rust's sorting panics if a comparison
+/// contradicts itself, and Windows' has been known to, with hyphens. Then by ours.)
+fn in_order<T>(items: impl IntoIterator<Item = T>, key: impl Fn(&T) -> (u128, String)) -> Vec<T> {
+    // (each name worked out once, not again on every comparison)
+    let mut keyed: Vec<(u128, String, Vec<u16>, T)> = items
+        .into_iter()
+        .map(|t| {
+            let (number, name) = key(&t);
+            let wide = taskbar::wide(&name);
+            (number, name, wide, t)
+        })
+        .collect();
+    let windows = |a: &[u16], b: &[u16]| unsafe { StrCmpLogicalW(a.as_ptr(), b.as_ptr()) }.cmp(&0);
+    let sorted = visualizer::guarded(|| keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| windows(&a.2, &b.2))));
+    if sorted.is_none() {
+        keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| natural_cmp(&a.1, &b.1)));
+    }
+    keyed.into_iter().map(|(_, _, _, t)| t).collect()
+}
+
+#[link(name = "shlwapi")]
+unsafe extern "system" {
+    fn StrCmpLogicalW(a: *const u16, b: *const u16) -> i32;
+}
+
 /// Case-insensitive compare where digit runs compare by value ("2" < "10"),
-/// like Windows Explorer
-pub(crate) fn natural_cmp(sa: &str, sb: &str) -> Ordering {
+/// nearly like Windows Explorer (see `in_order`)
+fn natural_cmp(sa: &str, sb: &str) -> Ordering {
     let (a, b) = (sa.as_bytes(), sb.as_bytes());
     let (mut i, mut j) = (0, 0);
     while i < a.len() && j < b.len() {
@@ -171,7 +234,7 @@ pub(crate) const MUSIC_EXTS: &[&str] = &[
 ];
 
 pub(crate) const IMAGE_EXTS: &[&str] = &[
-    "jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "tif", "tiff", "jxl", "heic", "heif",
+    "jpg", "jpeg", "jfif", "jpe", "png", "gif", "webp", "avif", "bmp", "tif", "tiff", "jxl", "heic", "heif", "hif",
 ];
 
 pub(crate) const PLAYLIST_EXTS: &[&str] = &["m3u", "m3u8"];
@@ -201,13 +264,24 @@ pub(crate) fn is_playlist_file(path: &str) -> bool {
 
 /// The entries of an .m3u / .m3u8 playlist that exist (or are web addresses),
 /// in order. Relative paths are relative to the playlist's folder.
+/// An .m3u8 can also be one video in pieces of a few seconds, or in several qualities
+/// (HLS): mpv plays that by itself, so the file is its own only entry.
 pub(crate) fn read_playlist(path: &Path) -> Vec<PlaylistEntry> {
     let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
+    let text = playlist_text(&bytes);
+    if text.lines().any(|l| l.starts_with("#EXT-X-TARGETDURATION") || l.starts_with("#EXT-X-STREAM-INF")) {
+        return vec![PlaylistEntry { path: path.to_path_buf(), title: None, secs: None }];
+    }
     let base = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    // (a file that's there, from the playlist's folder)
+    let there = |name: &str| {
+        let p = base.join(name.replace('/', "\\"));
+        (p.is_file() && !is_playlist_file(name)).then_some(p)
+    };
     let mut out = Vec::new();
     // "#EXTINF:243,Artist - Title" describes the entry on the next line
     let mut info: (Option<f64>, Option<String>) = (None, None);
-    for line in playlist_text(&bytes).lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if let Some(rest) = line.strip_prefix("#EXTINF:") {
             let (secs, title) = rest.split_once(',').unwrap_or((rest, ""));
             let secs = secs.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()).filter(|s| *s > 0.0);
@@ -215,27 +289,40 @@ pub(crate) fn read_playlist(path: &Path) -> Vec<PlaylistEntry> {
             info = (secs, (!title.is_empty()).then(|| title.to_owned()));
             continue;
         }
-        if line.starts_with('#') {
-            continue;
-        }
-        let (secs, title) = std::mem::take(&mut info);
-        let p = if line.contains("://") && !line.starts_with("file://") {
-            PathBuf::from(line) // web address: mpv streams it
-        } else {
-            let line = match line.strip_prefix("file:///").or_else(|| line.strip_prefix("file://")) {
-                Some(rest) => percent_decode(rest),
-                None => line.to_owned(),
-            };
-            let p = PathBuf::from(line.replace('/', "\\"));
-            let p = if p.is_absolute() { p } else { base.join(p) };
-            if !p.is_file() || is_playlist_file(&p.to_string_lossy()) {
-                continue;
+        let found = if line.starts_with('#') {
+            // (a comment, unless it's a song called that: "#41.mp3")
+            match is_media_file(line).then(|| there(line)).flatten() {
+                Some(song) => Some(song),
+                None => continue,
             }
-            p
+        } else if let Some(file) = file_address(line) {
+            there(&file)
+        } else if line.contains("://") {
+            Some(PathBuf::from(line)) // web address: mpv streams it
+        } else {
+            // (VLC writes names as in an address: "My%20Song.mp3")
+            there(line).or_else(|| line.contains('%').then(|| there(&percent_decode(line))).flatten())
         };
-        out.push(PlaylistEntry { path: p, title, secs });
+        let (secs, title) = std::mem::take(&mut info);
+        out.extend(found.map(|path| PlaylistEntry { path, title, secs }));
     }
     out
+}
+
+/// The file a "file://" address is about: on this PC ("file:///C:/a.mp3", also with
+/// "localhost" before the third slash), or on another one ("file://nas/music/a.mp3",
+/// or with that after more slashes: "\\nas\music\a.mp3"). None: not such an address.
+fn file_address(line: &str) -> Option<String> {
+    let rest = line.get(..7).filter(|s| s.eq_ignore_ascii_case("file://")).map(|_| &line[7..])?;
+    let rest = match rest.get(..10) {
+        Some(host) if host.eq_ignore_ascii_case("localhost/") => &rest[9..],
+        _ => rest,
+    };
+    let path = rest.trim_start_matches('/');
+    // (one slash more: this PC. A drive's letter straight away: that too)
+    let here = rest.len() - path.len() == 1 || path.as_bytes().get(1) == Some(&b':');
+    let path = percent_decode(path).replace('/', "\\");
+    Some(if here { path } else { format!("\\\\{path}") })
 }
 
 /// An entry of a playlist, with what the playlist says about it
@@ -247,8 +334,14 @@ pub(crate) struct PlaylistEntry {
 }
 
 /// .m3u8 (and modern .m3u) files are UTF-8; older .m3u files use the Windows
-/// language's code page
+/// language's code page. (Notepad's "Unicode" is UTF-16, which says so itself.)
 pub(crate) fn playlist_text(bytes: &[u8]) -> String {
+    let utf_16 = |two: fn([u8; 2]) -> u16| String::from_utf16_lossy(&bytes[2..].chunks_exact(2).map(|b| two([b[0], b[1]])).collect::<Vec<_>>());
+    match bytes {
+        [0xFF, 0xFE, ..] => return utf_16(u16::from_le_bytes),
+        [0xFE, 0xFF, ..] => return utf_16(u16::from_be_bytes),
+        _ => {}
+    }
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     if let Ok(s) = std::str::from_utf8(bytes) {
         return s.to_owned();
@@ -308,16 +401,17 @@ pub(crate) struct GridView {
 /// reach it: that turns each tile, and the step joining them drops it. So for
 /// these the player turns the joined picture in the video filters (see
 /// Adjust::vf_chain), like mirroring.
-pub(crate) fn heif_grid_turn(path: &str) -> Option<GridView> {
+fn heif_grid_turn(f: &mut std::fs::File) -> Option<GridView> {
+    heif_meta_grid_turn(&heif_meta(f)?)
+}
+
+/// The top-level boxes of an MP4-like file (HEIC, AVIF, JPEG XL): the first one called
+/// `name`, where its contents start and how long they are
+fn find_box(f: &mut std::fs::File, name: &[u8; 4]) -> Option<(u64, u64)> {
     use std::io::{Read, Seek, SeekFrom};
-    if !has_ext(path, &["heic", "heif", "hif", "avif"]) || !on_disk(path) {
-        return None;
-    }
-    let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
-    // The top-level boxes, to the "meta" box (at the start in phone photos)
     let mut at = 0u64;
-    let meta = loop {
+    loop {
         if at + 8 > len {
             return None;
         }
@@ -336,44 +430,70 @@ pub(crate) fn heif_grid_turn(path: &str) -> Option<GridView> {
         if size < head || size > len - at {
             return None;
         }
-        if &h[4..8] == b"meta" {
-            // (a few kB in practice; anything huge isn't what's wanted)
-            if size > 4 << 20 {
-                return None;
-            }
-            let mut body = vec![0u8; (size - head) as usize];
-            f.read_exact(&mut body).ok()?;
-            break body;
+        if &h[4..8] == name {
+            return Some((at + head, size - head));
         }
         at += size;
+    }
+}
+
+/// A HEIC's or AVIF's "meta" box: what's in the file (at its start in phone photos; a
+/// few kB in practice, anything huge isn't what's wanted)
+fn heif_meta(f: &mut std::fs::File) -> Option<Vec<u8>> {
+    let (at, len) = find_box(f, b"meta")?;
+    if len > 4 << 20 {
+        return None;
+    }
+    read_at(f, at, len as usize)
+}
+
+/// `len` bytes of the file from `at` on
+fn read_at(f: &mut std::fs::File, at: u64, len: usize) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    f.seek(SeekFrom::Start(at)).ok()?;
+    let mut b = vec![0u8; len];
+    f.read_exact(&mut b).ok()?;
+    Some(b)
+}
+
+type Boxes = Vec<([u8; 4], std::ops::Range<usize>)>;
+
+/// The boxes in `b` (each: type, where its contents are)
+fn boxes(b: &[u8]) -> Boxes {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 8 <= b.len() {
+        let size = u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]) as usize;
+        if size < 8 || i + size > b.len() {
+            break;
+        }
+        out.push(([b[i + 4], b[i + 5], b[i + 6], b[i + 7]], i + 8..i + size));
+        i += size;
+    }
+    out
+}
+
+/// The items a "meta" box lists: each one's number and type
+fn heif_items(iinf: &[u8]) -> Option<Vec<(u32, [u8; 4])>> {
+    let list = iinf.get(if iinf.first()? == &0 { 6 } else { 8 }..)?;
+    let item = |e: &[u8]| {
+        let (id, ty_at) = match e.first()? {
+            2 => (u16::from_be_bytes(e.get(4..6)?.try_into().ok()?) as u32, 8),
+            3 => (u32::from_be_bytes(e.get(4..8)?.try_into().ok()?), 10),
+            _ => return None,
+        };
+        Some((id, e.get(ty_at..ty_at + 4)?.try_into().ok()?))
     };
-    heif_meta_grid_turn(&meta)
+    Some(boxes(list).into_iter().filter(|(t, _)| t == b"infe").filter_map(|(_, r)| item(&list[r])).collect())
 }
 
 /// heif_grid_turn, from the "meta" box's contents
 fn heif_meta_grid_turn(meta: &[u8]) -> Option<GridView> {
     let be16 = |b: &[u8], i: usize| -> Option<u32> { Some(u16::from_be_bytes(b.get(i..i + 2)?.try_into().ok()?) as u32) };
     let be32 = |b: &[u8], i: usize| -> Option<u32> { Some(u32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?)) };
-    // The boxes in `b` (each: type, contents)
-    let boxes = |b: &'_ [u8]| -> Vec<([u8; 4], std::ops::Range<usize>)> {
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i + 8 <= b.len() {
-            let Some(size) = be32(b, i) else { break };
-            let size = size as usize;
-            if size < 8 || i + size > b.len() {
-                break;
-            }
-            let mut t = [0u8; 4];
-            t.copy_from_slice(&b[i + 4..i + 8]);
-            out.push((t, i + 8..i + size));
-            i += size;
-        }
-        out
-    };
     // (meta is a "full box": 4 bytes of version and flags first)
     let top = boxes(meta.get(4..)?);
-    let find = |list: &[([u8; 4], std::ops::Range<usize>)], name: &[u8; 4]| list.iter().find(|(t, _)| t == name).map(|(_, r)| r.clone());
+    let find = |list: &Boxes, name: &[u8; 4]| list.iter().find(|(t, _)| t == name).map(|(_, r)| r.clone());
     let off = |r: std::ops::Range<usize>| r.start + 4..r.end + 4;
 
     // The main picture's item number
@@ -381,26 +501,9 @@ fn heif_meta_grid_turn(meta: &[u8]) -> Option<GridView> {
     let primary = if pitm.first()? == &0 { be16(pitm, 4)? } else { be32(pitm, 4)? };
 
     // Its type, from the item list: a grid (or overlay) of tiles?
-    let iinf = &meta[off(find(&top, b"iinf")?)];
-    let entries_at = if iinf.first()? == &0 { 6 } else { 8 };
-    let mut kind = None;
-    for (t, r) in boxes(iinf.get(entries_at..)?) {
-        if &t != b"infe" {
-            continue;
-        }
-        let e = &iinf[entries_at..][r];
-        match e.first()? {
-            2 | 3 => {
-                let (id, ty_at) = if *e.first()? == 2 { (be16(e, 4)?, 8) } else { (be32(e, 4)?, 10) };
-                if id == primary {
-                    kind = e.get(ty_at..ty_at + 4).map(|k| k.to_vec());
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    if !matches!(kind.as_deref(), Some(b"grid") | Some(b"iovl")) {
+    let items = heif_items(&meta[off(find(&top, b"iinf")?)])?;
+    let kind = items.iter().find(|(id, _)| *id == primary).map(|(_, kind)| kind);
+    if !matches!(kind, Some(b"grid" | b"iovl")) {
         return None;
     }
 
@@ -450,51 +553,103 @@ fn heif_meta_grid_turn(meta: &[u8]) -> Option<GridView> {
     Some(view)
 }
 
-/// Whether a picture reaches mpv's drawing with a transparency channel, as far
-/// as its first bytes tell (the header of a PNG, WebP, JPEG XL, TIFF or BMP). Not
-/// whether it looks see-through: an all-solid RGBA PNG has the channel all the same,
-/// and mpv turns palette pictures and lossless WebPs into a format with one. Any
-/// other type (a GIF always has it), a file inside an archive or online, or one that
-/// can't be read or understood: it may.
-pub(crate) fn may_have_alpha(path: &str) -> bool {
-    if !on_disk(path) {
-        return true;
-    }
-    let head = |says: fn(&[u8]) -> Option<bool>| head_of(path).and_then(|b| says(&b));
-    let says = if has_ext(path, &["png"]) {
-        head(png_alpha)
-    } else if has_ext(path, &["webp"]) {
-        head(webp_alpha)
-    } else if has_ext(path, &["jxl"]) {
-        head(jxl_alpha)
-    } else if has_ext(path, &["bmp"]) {
-        head(bmp_alpha)
-    } else if has_ext(path, &["tif", "tiff"]) {
-        tiff_alpha(path)
-    } else {
-        None
+/// What a picture is
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub(crate) enum Format {
+    Jpeg,
+    Png,
+    WebP,
+    Gif,
+    Bmp,
+    Tiff,
+    Jxl,
+    /// HEIC, AVIF, or not known
+    #[default]
+    Other,
+}
+
+/// What the player goes by when it opens a picture (see `look_at`)
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub(crate) struct Look {
+    /// By its first bytes, not its name: a picture from the web is often something else
+    /// than its name says, and a WebP called ".jpg" stood still, a see-through PNG
+    /// called that wasn't laid onto grey
+    pub(crate) format: Format,
+    /// Those bytes said so (else it's only its name's ending)
+    pub(crate) sure: bool,
+    /// Whether it reaches mpv's drawing with a transparency channel. Not whether it looks
+    /// see-through: an all-solid RGBA PNG has the channel all the same, and mpv turns
+    /// palette pictures and lossless WebPs into a format with one. In doubt: it may.
+    pub(crate) alpha: bool,
+    /// A moving WebP or PNG; in doubt: it may be. (Not said of a GIF: mpv knows its
+    /// frames either way.)
+    pub(crate) moves: bool,
+    /// A HEIC / AVIF grid photo's turn (see `heif_grid_turn`)
+    pub(crate) grid: Option<GridView>,
+}
+
+/// Look at the picture at `path` as it's opened: its first bytes, with one reading of
+/// the file for all there is to know. (This is on the way to the first picture on
+/// screen: a JPEG costs 32 bytes, one that may be see-through or move 64 KB.) One inside
+/// an archive or online isn't read: its name says what it is.
+pub(crate) fn look_at(path: &str) -> Look {
+    let named = [
+        (Format::Jpeg, &JPEG_EXTS[..]),
+        (Format::Png, &["png"]),
+        (Format::WebP, &["webp"]),
+        (Format::Gif, &["gif"]),
+        (Format::Bmp, &["bmp"]),
+        (Format::Tiff, &["tif", "tiff"]),
+        (Format::Jxl, &["jxl"]),
+    ]
+    .into_iter()
+    .find(|(_, exts)| has_ext(path, exts))
+    .map_or(Format::Other, |(f, _)| f);
+    let by_name = Look {
+        format: named,
+        alpha: !matches!(named, Format::Jpeg | Format::Other),
+        moves: matches!(named, Format::Png | Format::WebP),
+        ..Look::default()
     };
-    says.unwrap_or(true)
+    if on_disk(path) { look_inside(path).unwrap_or(by_name) } else { by_name }
 }
 
-/// The file's first 64 KB
-fn head_of(path: &str) -> Option<Vec<u8>> {
+/// `look_at`, by the file itself. None: can't be read, or it isn't one of these.
+fn look_inside(path: &str) -> Option<Look> {
     use std::io::Read;
-    let mut head = Vec::with_capacity(64 * 1024);
-    std::fs::File::open(path).ok()?.take(64 * 1024).read_to_end(&mut head).ok()?;
-    Some(head)
-}
-
-/// Whether a picture is a moving WebP or PNG, as far as its first bytes tell; one
-/// inside an archive or online, or that can't be understood: it may be. (Not asked of
-/// a GIF: mpv knows its frames either way.)
-pub(crate) fn may_move(path: &str) -> bool {
-    let png = has_ext(path, &["png"]);
-    if !(png || has_ext(path, &["webp"])) {
-        return false;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut head = Vec::new();
+    (&mut f).take(32).read_to_end(&mut head).ok()?;
+    let mut look = Look { sure: true, ..Look::default() };
+    if head.get(4..8) == Some(b"ftyp") {
+        look.grid = heif_grid_turn(&mut f);
+        // (what its name says, if that's something else: not all of these are pictures)
+        return look.grid.map(|_| look);
     }
-    let head = if on_disk(path) { head_of(path) } else { None };
-    head.and_then(|b| if png { png_moves(&b) } else { webp_moves(&b) }).unwrap_or(true)
+    look.format = match &head[..] {
+        [0xFF, 0xD8, ..] => Format::Jpeg,
+        [b'G', b'I', b'F', b'8', ..] => Format::Gif,
+        [b'B', b'M', ..] => Format::Bmp,
+        [b'I', b'I', b'*', 0, ..] | [b'M', b'M', 0, b'*', ..] => Format::Tiff,
+        [0xFF, 0x0A, ..] | [_, _, _, _, b'J', b'X', b'L', b' ', ..] => Format::Jxl,
+        h if h.starts_with(b"\x89PNG\r\n\x1a\n") => Format::Png,
+        h if h.starts_with(b"RIFF") && h.get(8..12) == Some(b"WEBP") => Format::WebP,
+        _ => return None,
+    };
+    if matches!(look.format, Format::Png | Format::WebP | Format::Jxl) {
+        head.reserve(64 * 1024);
+        (&mut f).take(64 * 1024 - 32).read_to_end(&mut head).ok()?;
+    }
+    (look.alpha, look.moves) = match look.format {
+        Format::Jpeg | Format::Other => (false, false),
+        Format::Gif => (true, false),
+        Format::Bmp => (bmp_alpha(&head).unwrap_or(true), false),
+        Format::Tiff => (tiff_alpha(&mut f).unwrap_or(true), false),
+        Format::Jxl => (jxl_alpha(&head).unwrap_or(true), false),
+        Format::Png => (png_alpha(&head).unwrap_or(true), png_moves(&head).unwrap_or(true)),
+        Format::WebP => (webp_alpha(&head).unwrap_or(true), webp_moves(&head).unwrap_or(true)),
+    };
+    Some(look)
 }
 
 /// A moving PNG has an acTL chunk somewhere before its picture data. None: not a PNG,
@@ -586,9 +741,9 @@ fn bmp_alpha(b: &[u8]) -> Option<bool> {
 /// A TIFF's first picture, by its tags: three colours (or one grey) per dot and
 /// nothing more. They can stand anywhere in the file, often after the picture.
 /// None: not a TIFF (or a BigTIFF).
-fn tiff_alpha(path: &str) -> Option<bool> {
+fn tiff_alpha(f: &mut std::fs::File) -> Option<bool> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path).ok()?;
+    f.seek(SeekFrom::Start(0)).ok()?;
     let mut head = [0u8; 8];
     f.read_exact(&mut head).ok()?;
     let big = match &head[..4] {
@@ -707,6 +862,11 @@ pub(crate) fn is_media_file(path: &str) -> bool {
     media_kind(path).is_some()
 }
 
+/// A folder, whatever it's called ("Film.2019.mp4", as downloads often are)
+pub(crate) fn is_folder(path: &str) -> bool {
+    Path::new(path).is_dir()
+}
+
 // ── Archives (.zip, .rar, .7z) ────────────────────────────────────────────────
 // mpv plays the files inside an archive without unpacking it to disk, from
 // "archive://<the archive's path, %-escaped>|/<path inside>". Seeking is instant
@@ -722,7 +882,13 @@ pub(crate) fn is_archive_file(path: &str) -> bool {
 
 /// A file on this PC's disks: not online, nor inside an archive
 pub(crate) fn on_disk(path: &str) -> bool {
-    !is_url(path) && !is_archive_entry(path)
+    !path.contains("://")
+}
+
+/// The address of something on a network, whichever kind: also a camera's or a TV
+/// channel's (rtsp://, udp://), which `is_url` leaves to mpv
+pub(crate) fn is_address(path: &str) -> bool {
+    !on_disk(path) && !is_archive_entry(path)
 }
 
 /// The kind a file counts as when opened, for which window placement it gets:
@@ -780,13 +946,14 @@ pub(crate) enum Inside {
     Mixed(KindFiles),
     /// Nothing the player plays
     Nothing,
-    /// Not readable as an archive (damaged, password-protected, not one)
+    /// Not readable as an archive (damaged, not one, or even its files' names have a
+    /// password. Mostly only the files do: then each says so when it doesn't open)
     Unreadable,
 }
 
 /// The files in an archive that mpv plays, as mpv names them. None if mpv
-/// can't open it as an archive.
-fn archive_entries(archive: &str) -> Option<Vec<String>> {
+/// can't open it as an archive, or it's no longer `wanted` (asked now and then).
+fn archive_entries(archive: &str, wanted: impl Fn() -> bool) -> Option<Vec<String>> {
     // mpv itself lists it, so the names are exactly the ones it will look for
     // again when one is played (names that aren't plain ASCII go through a
     // character conversion in mpv that's easier asked than copied). A separate
@@ -794,27 +961,27 @@ fn archive_entries(archive: &str) -> Option<Vec<String>> {
     let mpv = quiet_mpv()?;
     mpv.command("loadfile", &[archive]).ok()?;
     // Opening an archive turns it into a list of what's in it, and that
-    // "file" ends. (A big RAR on an old hard drive can take a few seconds.)
-    // (An error instead: it didn't open as an archive.)
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    loop {
-        let left = until.saturating_duration_since(std::time::Instant::now()).as_secs_f64();
-        if left <= 0.0 {
-            return None;
-        }
-        match mpv.wait_event(left.min(0.5)) {
-            Some(Ok(libmpv2::events::Event::EndFile(_))) => break,
+    // "file" ends. (An error instead: it didn't open as an archive.)
+    // However long that takes: a RAR has no list of its files, the disk goes from one
+    // to the next, and one with thousands on an old hard drive was called damaged after
+    // 20 seconds.
+    while wanted() {
+        match mpv.wait_event(0.5) {
+            Some(Ok(libmpv2::events::Event::EndFile(_))) => return Some(listed(&mpv)),
             Some(Err(_)) | Some(Ok(libmpv2::events::Event::Shutdown)) => return None,
             _ => {}
         }
     }
+    None
+}
+
+/// The archive's files, which `mpv` has as its playlist now
+fn listed(mpv: &libmpv2::Mpv) -> Vec<String> {
     let count = mpv.get_property::<i64>("playlist-count").unwrap_or(0);
-    Some(
-        (0..count.min(100_000))
-            .filter_map(|i| mpv.get_property::<String>(&format!("playlist/{i}/filename")).ok())
-            .filter(|f| is_archive_entry(f))
-            .collect(),
-    )
+    (0..count.min(100_000))
+        .filter_map(|i| mpv.get_property::<String>(&format!("playlist/{i}/filename")).ok())
+        .filter(|f| is_archive_entry(f))
+        .collect()
 }
 
 /// A separate mpv that shows and plays nothing, for looking into files (an
@@ -871,6 +1038,25 @@ pub(crate) fn length_mpv() -> Option<libmpv2::Mpv> {
 pub(crate) fn media_length(mpv: &libmpv2::Mpv, path: &str, title: bool) -> (Option<String>, Option<f64>) {
     use crate::mpv_link::{hook_reached, leave_hook};
     use libmpv2::events::Event;
+    // One before it that took too long, and didn't stop in time either (on a drive
+    // waking up): done with first, or what mpv says about that one would be taken for
+    // this one's, and so on down the list. Still not done: this one goes without.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let idle = mpv.get_property::<bool>("idle-active").unwrap_or(false);
+        // (idle, and nothing left that it said before that)
+        match mpv.wait_event(if idle { 0.0 } else { 0.01 }) {
+            Some(Ok(event)) => {
+                if let Some((_, id)) = hook_reached(&event) {
+                    leave_hook(mpv, id);
+                }
+            }
+            Some(Err(_)) => {}
+            None if idle => break,
+            None if std::time::Instant::now() > until => return (None, None),
+            None => {}
+        }
+    }
     if mpv.command("loadfile", &[path]).is_err() {
         return (None, None);
     }
@@ -887,8 +1073,7 @@ pub(crate) fn media_length(mpv: &libmpv2::Mpv, path: &str, title: bool) -> (Opti
             if stopped {
                 break;
             }
-            // Too slow: stopped, and its "ended" waited for, else that would be taken
-            // for the next file's
+            // Too slow: stopped, and its "ended" waited for
             let _ = mpv.command("stop", &[]);
             until = std::time::Instant::now() + std::time::Duration::from_secs(2);
             stopped = true;
@@ -913,23 +1098,22 @@ pub(crate) fn media_length(mpv: &libmpv2::Mpv, path: &str, title: bool) -> (Opti
     found
 }
 
-/// What there is to play in an archive (reads it: run it on another thread)
-pub(crate) fn archive_media(archive: &str) -> Inside {
-    let Some(entries) = archive_entries(archive) else { return Inside::Unreadable };
+/// What there is to play in an archive (reads it: run it on another thread, for as
+/// long as it's `wanted`)
+pub(crate) fn archive_media(archive: &str, wanted: impl Fn() -> bool) -> Inside {
+    let Some(entries) = archive_entries(archive, wanted) else { return Inside::Unreadable };
     let mut kinds: KindFiles = [MediaKind::Video, MediaKind::Music, MediaKind::Image]
         .into_iter()
         .map(|k| {
-            let mut files: Vec<String> = entries.iter().filter(|e| media_kind(e) == Some(k)).cloned().collect();
+            let files = entries.iter().filter(|e| media_kind(e) == Some(k) && !a_macs_own(inside_of(e))).cloned();
             // (in the same order as a folder's files)
-            files.sort_by(|a, b| natural_cmp(inside_of(a), inside_of(b)));
-            (k, files)
+            (k, in_order(files, |e| (0, inside_of(e).to_owned())))
         })
         .filter(|(_, files)| !files.is_empty())
         .collect();
-    // A few pictures next to songs or videos are covers and scans (cover.jpg,
-    // back.jpg…), not something to choose to play
+    // (a few pictures next to songs or videos: not something to choose to play)
     if kinds.iter().any(|(k, _)| *k != MediaKind::Image) {
-        kinds.retain(|(k, files)| *k != MediaKind::Image || files.len() > 5);
+        kinds.retain(|(k, files)| *k != MediaKind::Image || files.len() > COVERS);
     }
     kinds.sort_by_key(|(_, files)| std::cmp::Reverse(files.len()));
     match kinds.len() {
@@ -982,7 +1166,7 @@ fn lower_chars(name: &str) -> Vec<char> {
 /// name, the copy itself (which plays at once, and seeks fastest) in its
 /// place among them. Err: why the zip or its Explorer window couldn't be
 /// found. (Asks Explorer and reads the zip: run it on another thread.)
-pub(crate) fn explorer_zip_playlist(copy: &str) -> Result<(String, Vec<String>, usize), String> {
+pub(crate) fn explorer_zip_playlist(copy: &str, wanted: impl Fn() -> bool) -> Result<(String, Vec<String>, usize), String> {
     // (only the file's name is used from the copy: how Windows names the
     // folder it copies to varies, and it may leave out the folders of the zip)
     let name = temp_copy_name(copy).ok_or_else(|| format!("not in the temporary folder: {}", path_shape(copy)))?;
@@ -997,7 +1181,7 @@ pub(crate) fn explorer_zip_playlist(copy: &str) -> Result<(String, Vec<String>, 
     let archive: String = chars[..keep].iter().collect();
     let zip = Path::new(&archive).file_name().map_or_else(|| archive.clone(), |n| n.to_string_lossy().into_owned());
     let kind = media_kind(copy).ok_or("not a media file")?;
-    let listed = archive_entries(&archive).ok_or_else(|| format!("mpv couldn't read {}", path_shape(&archive)))?;
+    let listed = archive_entries(&archive, wanted).ok_or_else(|| format!("mpv couldn't read {}", path_shape(&archive)))?;
     // (each with its name, to sort by: Explorer hands a zip's files over in the
     // zip's own order, not the one it shows)
     let mut found: Vec<(String, String)> = Vec::new();
@@ -1023,7 +1207,7 @@ pub(crate) fn explorer_zip_playlist(copy: &str) -> Result<(String, Vec<String>, 
         }
     }
     // By name, in natural order (Ep 2 before Ep 10), as a zip's files usually are
-    found.sort_by(|a, b| natural_cmp(&a.0, &b.0));
+    let found = in_order(found, |f| (0, f.0.clone()));
     let at = found.iter().position(|(_, f)| f == copy).ok_or("lost the clicked file")?;
     let files: Vec<String> = found.into_iter().map(|(_, f)| f).collect();
     if files.len() > 1 {
@@ -1060,14 +1244,33 @@ impl PhotoDetails {
     }
 }
 
-/// A photo's EXIF details: JPEG, HEIC / AVIF, WebP, PNG, TIFF (whichever keep
-/// it). Reads only as far as it's found (a JPEG's are at the start).
+/// A photo's EXIF details, a little TIFF file inside it: where that is depends on what
+/// kind of file it is. Reads only as much as it takes.
 pub(crate) fn photo_details(path: &str) -> Option<PhotoDetails> {
-    use std::io::Read;
+    use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;
+    let mut head = Vec::new();
+    (&mut f).take(12).read_to_end(&mut head).ok()?;
+    if is_tiff(&head) {
+        // (a TIFF's own, which mostly stand after the picture: where its start says)
+        return Some(parse_exif(from_file(f, 0)));
+    }
+    let boxed = match (&head[..], head.get(4..8)) {
+        ([0xFF, 0x0A, ..], _) => return None, // (a bare JPEG XL has no room for them)
+        (_, Some(b"JXL ")) => Some(find_box(&mut f, b"Exif")?),
+        (_, Some(b"ftyp")) => Some(heif_exif(&mut f)?),
+        _ => None,
+    };
+    if let Some((at, len)) = boxed {
+        // (a few bytes that say how much further the TIFF starts, sometimes "Exif\0\0")
+        let start = read_at(&mut f, at, len.min(64) as usize)?;
+        let skip = (0..start.len()).find(|&i| is_tiff(&start[i..]))?;
+        return Some(parse_exif(from_file(f, at + skip as u64)));
+    }
+    f.seek(SeekFrom::Start(0)).ok()?;
     let mut data = Vec::new();
     let mut chunk = vec![0_u8; 1 << 20];
-    // (in 1 MB steps, up to 32 MB: a phone's HEIC can keep it after the picture)
+    // (in 1 MB steps, up to 32 MB: a PNG can keep it after the picture)
     while data.len() < 32 << 20 {
         let n = f.read(&mut chunk).ok()?;
         if n == 0 {
@@ -1079,24 +1282,75 @@ pub(crate) fn photo_details(path: &str) -> Option<PhotoDetails> {
         let from = data.len().saturating_sub(16);
         data.extend_from_slice(&chunk[..n]);
         if let Some(at) = find_tiff(&data, from) {
-            // (a little more read, if the details run past what's read so far)
-            let mut more = vec![0_u8; 256 << 10];
-            if let Ok(m) = f.read(&mut more) {
-                data.extend_from_slice(&more[..m]);
-            }
-            return Some(parse_exif(&data[at..]));
+            return Some(parse_exif(from_file(f, at as u64)));
         }
     }
     None
 }
 
-/// Where the EXIF (a little TIFF file) starts: at the start of a TIFF; after
-/// "Exif\0\0" (JPEG, HEIC, AVIF); in a PNG's eXIf or a WebP's EXIF chunk
-fn find_tiff(d: &[u8], start: usize) -> Option<usize> {
-    let tiff = |at: usize| d.get(at..at + 4).is_some_and(|h| h == b"II*\0" || h == b"MM\0*");
-    if start == 0 && tiff(0) {
-        return Some(0);
+fn is_tiff(b: &[u8]) -> bool {
+    b.starts_with(b"II*\0") || b.starts_with(b"MM\0*")
+}
+
+/// Bytes of the TIFF that starts at `start` in the file, by their place in it: read
+/// 64 KB at a time (its tags stand together, seldom all in one place)
+fn from_file(mut f: std::fs::File, start: u64) -> impl FnMut(usize, usize) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    const PART: usize = 64 << 10;
+    let (mut from, mut part) = (0, Vec::new());
+    move |at, len| {
+        if len > PART {
+            return None; // (no camera's name is that long)
+        }
+        if at < from || at + len > from + part.len() {
+            (from, part) = (at, Vec::new());
+            f.seek(SeekFrom::Start(start + at as u64)).ok()?;
+            (&mut f).take(PART as u64).read_to_end(&mut part).ok()?;
+        }
+        part.get(at - from..at - from + len).map(<[u8]>::to_vec)
     }
+}
+
+/// Where a HEIC or AVIF has its photo details, and how long they are: an item of its
+/// own, in the list of where each one is ("iloc")
+fn heif_exif(f: &mut std::fs::File) -> Option<(u64, u64)> {
+    let meta = heif_meta(f)?;
+    let meta = meta.get(4..)?;
+    let top = boxes(meta);
+    let find = |name: &[u8; 4]| top.iter().find(|(t, _)| t == name).map(|(_, r)| &meta[r.clone()]);
+    let exif = heif_items(find(b"iinf")?)?.into_iter().find(|(_, kind)| kind == b"Exif")?.0;
+    let iloc = find(b"iloc")?;
+    let mut i = 4;
+    // (numbers of 0 to 8 bytes: how many, its start says)
+    let mut number = |n: usize| -> Option<u64> {
+        let b = iloc.get(i..i + n)?;
+        i += n;
+        Some(b.iter().fold(0, |v, b| v << 8 | *b as u64))
+    };
+    let version = *iloc.first()?;
+    let sizes = number(2)? as usize;
+    let (offset, length, base, index) = (sizes >> 12, sizes >> 8 & 15, sizes >> 4 & 15, if version == 0 { 0 } else { sizes & 15 });
+    for _ in 0..number(if version < 2 { 2 } else { 4 })? {
+        let id = number(if version < 2 { 2 } else { 4 })? as u32;
+        // (0: a place in the file. The other ways aren't used for these)
+        let way = if version == 0 { 0 } else { number(2)? & 15 };
+        number(2)?;
+        let start = number(base)?;
+        for part in 0..number(2)? {
+            number(index)?;
+            let (at, len) = (number(offset)?, number(length)?);
+            if id == exif && part == 0 {
+                return (way == 0).then_some((start.checked_add(at)?, len));
+            }
+        }
+    }
+    None
+}
+
+/// Where the EXIF (a little TIFF file) starts: after "Exif\0\0" (JPEG); in a PNG's
+/// eXIf or a WebP's EXIF chunk
+fn find_tiff(d: &[u8], start: usize) -> Option<usize> {
+    let tiff = |at: usize| d.get(at..).is_some_and(is_tiff);
     // (WebP's "EXIF" chunk: its 4-byte size, then the TIFF, sometimes after "Exif\0\0")
     for (marker, skip) in [(&b"Exif\0\0"[..], 0), (&b"eXIf"[..], 0), (&b"EXIF"[..], 4)] {
         let mut from = start;
@@ -1111,12 +1365,15 @@ fn find_tiff(d: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-/// The details out of EXIF (a TIFF structure: directories of tagged values)
-fn parse_exif(t: &[u8]) -> PhotoDetails {
-    let le = t.starts_with(b"II");
-    let u16_at = |o: usize| t.get(o..o + 2).map(|b| if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) });
+/// The details out of EXIF (a TIFF structure: directories of tagged values), whose
+/// bytes `read` gives (from where, how many)
+fn parse_exif(read: impl FnMut(usize, usize) -> Option<Vec<u8>>) -> PhotoDetails {
+    let read = RefCell::new(read);
+    let bytes = |at: usize, len: usize| (read.borrow_mut())(at, len);
+    let le = bytes(0, 2).is_some_and(|b| b == b"II");
+    let u16_at = |o: usize| bytes(o, 2).map(|b| if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) });
     let u32_at = |o: usize| {
-        t.get(o..o + 4).map(|b| {
+        bytes(o, 4).map(|b| {
             let b = [b[0], b[1], b[2], b[3]];
             if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) }
         })
@@ -1143,8 +1400,8 @@ fn parse_exif(t: &[u8]) -> PhotoDetails {
     let find = |d: &[(u16, u16, u32, usize)], tag: u16| d.iter().find(|e| e.0 == tag).copied();
     let text = |e: Option<(u16, u16, u32, usize)>| {
         let (_, _, count, at) = e?;
-        let raw = t.get(at..at + count as usize)?;
-        let s = String::from_utf8_lossy(raw).trim_matches(|c: char| c == '\0' || c.is_whitespace()).to_owned();
+        let raw = bytes(at, count as usize)?;
+        let s = String::from_utf8_lossy(&raw).trim_matches(|c: char| c == '\0' || c.is_whitespace()).to_owned();
         (!s.is_empty()).then_some(s)
     };
     let number = |e: Option<(u16, u16, u32, usize)>| -> Option<f64> {
@@ -1163,7 +1420,10 @@ fn parse_exif(t: &[u8]) -> PhotoDetails {
     let Some(first) = u32_at(4) else { return PhotoDetails::default() };
     let ifd0 = dir(first as usize);
     let exif = find(&ifd0, 0x8769).and_then(|e| u32_at(e.3)).map_or_else(Vec::new, |o| dir(o as usize));
-    let gps = find(&ifd0, 0x8825).and_then(|e| u32_at(e.3)).is_some_and(|o| !dir(o as usize).is_empty());
+    // (its latitude and longitude: many cameras write only this part's version number,
+    // and 0/0 for a place they don't know)
+    let place = find(&ifd0, 0x8825).and_then(|e| u32_at(e.3)).map_or_else(Vec::new, |o| dir(o as usize));
+    let gps = [2, 4].iter().all(|&tag| number(find(&place, tag)).is_some());
 
     // Camera: make and model ("Apple iPhone 15 Pro"; the make once, if the model has it)
     // ("NIKON CORPORATION" + "NIKON D850" → "NIKON D850")
@@ -1174,8 +1434,9 @@ fn parse_exif(t: &[u8]) -> PhotoDetails {
         }
         (make, model) => make.or(model),
     };
-    // Taken: "2024:05:01 14:03:22" → "1 May 2024, 14:03"
-    let taken = text(find(&exif, 0x9003)).or_else(|| text(find(&ifd0, 0x0132))).map(|s| {
+    // Taken: "2024:05:01 14:03:22" → "1 May 2024, 14:03". (Or scanned. Not the date 0x0132:
+    // that's when it was last saved, by a photo editor for one)
+    let taken = text(find(&exif, 0x9003)).or_else(|| text(find(&exif, 0x9004))).map(|s| {
         const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         let n: Vec<u32> = s.split([':', ' ']).filter_map(|p| p.parse().ok()).collect();
         match n.as_slice() {
@@ -1247,7 +1508,7 @@ mod tests {
         let may = |name: &str, bytes: &[u8]| {
             let file = std::env::temp_dir().join(format!("rmp-alpha-{}-{name}", std::process::id()));
             std::fs::write(&file, bytes).unwrap();
-            let may = may_have_alpha(&file.to_string_lossy());
+            let may = look_at(&file.to_string_lossy()).alpha;
             let _ = std::fs::remove_file(&file);
             may
         };
@@ -1324,6 +1585,38 @@ mod tests {
     }
 
 
+    /// A picture is what its first bytes say, whatever its name's ending
+    #[test]
+    fn a_picture_is_known_by_its_bytes() {
+        let dir = TempFolder::new("look");
+        let png = |kind: u8, more: &[u8]| [b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x01\0\0\0\x01\x08", &[kind][..], b"\0\0\0crc_\0\0\0\0", more, b"crc_\0\0\0\0IDAT"].concat();
+        let webp = |flags: u8| [&b"RIFF\x20\0\0\0WEBPVP8X\x0a\0\0\0"[..], &[flags], &[0; 40]].concat();
+        // (format, see-through, moves)
+        for (bytes, want) in [
+            (b"\xFF\xD8\xFF\xE0\0\0\0\0\0\0".to_vec(), (Format::Jpeg, false, false)),
+            (png(6, b"gAMA"), (Format::Png, true, false)),
+            (png(2, b"gAMA"), (Format::Png, false, false)),
+            (png(2, b"acTL"), (Format::Png, false, true)),
+            (webp(0x02), (Format::WebP, true, true)),
+            (b"GIF89a\0\0".to_vec(), (Format::Gif, true, false)),
+            (b"\xFF\x0A\x09\x41\x42\x71\x21\0\x12\x08\x01\0\x24\x04".to_vec(), (Format::Jxl, false, false)),
+        ] {
+            for name in ["a.jpg", "a.png", "a.webp", "a.gif", "a.heic", "a.tif"] {
+                let look = look_at(&dir.put(name, &bytes));
+                assert_eq!((look.format, look.alpha, look.moves, look.sure), (want.0, want.1, want.2, true), "{want:?} called {name}");
+            }
+        }
+        // (one that can't be read, or isn't known: its name, and in doubt it may be both)
+        let gone = |name: &str| { let l = look_at(name); (l.format, l.alpha, l.moves, l.sure) };
+        for name in ["gone", "archive://C%3A/a.zip|/a", "https://a.example/a"] {
+            assert_eq!(gone(&format!("{name}.jpg")), (Format::Jpeg, false, false, false));
+            assert_eq!(gone(&format!("{name}.png")), (Format::Png, true, true, false));
+            assert_eq!(gone(&format!("{name}.gif")), (Format::Gif, true, false, false));
+            assert_eq!(gone(&format!("{name}.heic")), (Format::Other, false, false, false));
+        }
+        assert_eq!(gone(&dir.put("a.png", "")), (Format::Png, true, true, false));
+    }
+
     /// What a dropped folder or an opened playlist plays
     #[test]
     fn what_a_folder_plays() {
@@ -1352,5 +1645,361 @@ mod tests {
         let first = &read_list(&list, SortBy::Name, false).1[0];
         assert_eq!((first.title.as_deref(), first.secs), (Some("A song"), Some(12.0)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder of its own for a test's files, emptied afterwards
+    struct TempFolder(PathBuf);
+    impl TempFolder {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("rmp-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            TempFolder(dir)
+        }
+        fn put(&self, name: &str, bytes: impl AsRef<[u8]>) -> String {
+            let p = self.0.join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, bytes).unwrap();
+            p.to_string_lossy().into_owned()
+        }
+        /// The names of what the playlist `text` plays
+        fn plays(&self, text: impl AsRef<[u8]>) -> Vec<String> {
+            let list = self.put("list.m3u", text);
+            read_playlist(Path::new(&list)).iter().map(|e| e.path.file_name().unwrap().to_string_lossy().into_owned()).collect()
+        }
+    }
+    impl Drop for TempFolder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A zip holding these (empty) files, stored as they are
+    fn zip_of(names: &[&str]) -> Vec<u8> {
+        let (mut files, mut list) = (Vec::new(), Vec::new());
+        for name in names {
+            // (version, flags, method, time, date, checksum, two sizes, name's length, extra)
+            let mut about = b"\x14\0\0\0\0\0\0\0\x21\0".to_vec();
+            about.extend([0; 12]);
+            about.extend((name.len() as u16).to_le_bytes());
+            about.extend([0; 2]);
+            list.extend(b"PK\x01\x02\x14\0");
+            list.extend(&about);
+            list.extend([0; 10]);
+            list.extend((files.len() as u32).to_le_bytes());
+            list.extend(name.as_bytes());
+            files.extend(b"PK\x03\x04");
+            files.extend(&about);
+            files.extend(name.as_bytes());
+        }
+        let (at, n) = (files.len() as u32, (names.len() as u16).to_le_bytes());
+        files.extend(&list);
+        files.extend(b"PK\x05\x06\0\0\0\0");
+        files.extend(n);
+        files.extend(n);
+        files.extend((list.len() as u32).to_le_bytes());
+        files.extend(at.to_le_bytes());
+        files.extend([0; 2]);
+        files
+    }
+
+    /// What a Mac leaves beside its files ("._Song.mp3", in a zip under __MACOSX) isn't
+    /// played: none of it opens
+    #[test]
+    fn a_macs_own_files_are_left_out() {
+        let dir = TempFolder::new("mac");
+        let zip = dir.put("a.zip", zip_of(&["Album/01.mp3", "__MACOSX/Album/._01.mp3", "Album/02.mp3", "Album/._02.mp3", "__MACOSX/03.mp3"]));
+        let Inside::Media(files) = archive_media(&zip, || true) else { panic!("not songs only") };
+        assert_eq!(files.iter().map(|f| inside_of(f)).collect::<Vec<_>>(), ["Album/01.mp3", "Album/02.mp3"]);
+        dir.put("f/._1.mp4", "");
+        dir.put("f/1.mp4", "");
+        dir.put("f/._list.m3u", "gone.mp4");
+        let (_, entries) = read_list(&dir.0.join("f"), SortBy::Name, false);
+        assert_eq!(entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>(), [dir.0.join("f").join("1.mp4")]);
+        assert_eq!(scan_folder(&dir.0.join("f").join("1.mp4"), SortBy::Name, false).len(), 1);
+    }
+
+    /// A poster among a folder's videos isn't played: a picture never ends, and the
+    /// videos after it never came. Many pictures are there to be looked at.
+    #[test]
+    fn a_folders_few_pictures_are_left_out() {
+        let dir = TempFolder::new("poster");
+        let count = || folder_files(&dir.0, SortBy::Name, false).len();
+        dir.put("poster.jpg", "");
+        dir.put("back.png", "");
+        assert_eq!(count(), 2, "only pictures: those");
+        dir.put("1.mp4", "");
+        dir.put("2.mp4", "");
+        assert_eq!(count(), 2, "the videos");
+        for i in 0..4 {
+            dir.put(&format!("{i}.jpg"), "");
+        }
+        assert_eq!(count(), 8, "six pictures: everything");
+    }
+
+    /// The ways programs write a playlist's entries
+    #[test]
+    fn how_playlists_name_their_files() {
+        let dir = TempFolder::new("names");
+        for name in ["My Song.mp3", "100%.mp3", "a%20b.mp3", "#41.mp3", "b.mp3", "sub/c.mp3"] {
+            dir.put(name, "");
+        }
+        assert_eq!(dir.plays("My%20Song.mp3\n100%.mp3\na%20b.mp3\nsub\\c.mp3\nsub/c.mp3\ngone.mp3\n"), ["My Song.mp3", "100%.mp3", "a%20b.mp3", "c.mp3", "c.mp3"]);
+        // (a song's own "#", and a comment)
+        assert_eq!(dir.plays("#EXTM3U\n#EXTINF:4,Number 41\n#41.mp3\n#b.mp3\n# My favourites\nb.mp3\n"), ["#41.mp3", "b.mp3"]);
+        // file:// addresses
+        let here = dir.0.to_string_lossy().replace('\\', "/").replace(' ', "%20");
+        for start in ["file:///", "FILE:///", "file://localhost/", "file://"] {
+            assert_eq!(dir.plays(format!("{start}{here}/My%20Song.mp3")), ["My Song.mp3"], "{start}");
+        }
+        for (line, want) in [
+            ("file://nas/music/a%20b.mp3", r"\\nas\music\a b.mp3"),
+            ("file:////nas/music/a.mp3", r"\\nas\music\a.mp3"),
+            ("file://///nas/music/a.mp3", r"\\nas\music\a.mp3"),
+            ("file:///C:/a.mp3", r"C:\a.mp3"),
+        ] {
+            assert_eq!(file_address(line).as_deref(), Some(want), "{line}");
+        }
+        assert_eq!((file_address("http://a/b.mp3"), file_address("a.mp3")), (None, None));
+    }
+
+    /// A playlist saved as "Unicode" (UTF-16)
+    #[test]
+    fn a_playlist_in_utf_16() {
+        let dir = TempFolder::new("utf16");
+        dir.put("a.mp3", "");
+        dir.put("Über.mp3", "");
+        let text = "\u{FEFF}#EXTM3U\r\na.mp3\r\nÜber.mp3\r\n";
+        let little: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let big: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for bytes in [little, big, text.as_bytes().to_vec()] {
+            assert_eq!(dir.plays(bytes), ["a.mp3", "Über.mp3"]);
+        }
+    }
+
+    /// An .m3u8 that is one video in pieces (HLS) is played as that, not as a playlist
+    /// of its pieces
+    #[test]
+    fn a_stream_in_pieces_is_one_video() {
+        let dir = TempFolder::new("hls");
+        for text in [
+            "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nhttps://a.example/0.ts\n#EXTINF:6.0,\nhttps://a.example/1.ts\n",
+            "#EXTM3U\r\n#EXT-X-STREAM-INF:BANDWIDTH=1\r\nhttps://a.example/low.m3u8\r\n#EXT-X-STREAM-INF:BANDWIDTH=2\r\nhttps://a.example/high.m3u8\r\n",
+        ] {
+            assert_eq!(dir.plays(text), ["list.m3u"]);
+        }
+        assert_eq!(dir.plays("#EXTM3U\n#EXTINF:6,A\nhttps://a.example/0.mp3\n"), ["0.mp3"]);
+    }
+
+    /// A camera's or TV channel's address isn't a file on this PC
+    #[test]
+    fn what_is_on_disk() {
+        for (path, want) in [
+            (r"C:\a.mp4", true),
+            (r"\\nas\a.mp4", true),
+            ("https://a.example/a.mp4", false),
+            ("rtsp://192.168.0.2/stream", false),
+            ("udp://239.0.0.1:1234", false),
+            ("archive://C%3A/a.zip|/a.mp4", false),
+        ] {
+            assert_eq!(on_disk(path), want, "{path}");
+        }
+    }
+
+    /// Pictures under the endings browsers and cameras also give them
+    #[test]
+    fn endings_of_pictures() {
+        for name in ["a.jfif", "a.JPE", "a.hif", "a.jpg"] {
+            assert_eq!(media_kind(name), Some(MediaKind::Image), "{name}");
+        }
+        for ending in IMAGE_EXTS {
+            assert!(taskbar::OPEN_FILTER.contains(&format!("*.{ending};")) || taskbar::OPEN_FILTER.contains(&format!("*.{ending}\0")), "{ending} isn't in the Open dialog");
+        }
+    }
+
+    /// Something left over from the file before (one that took too long, and didn't stop
+    /// in time) isn't taken for this one's
+    #[test]
+    fn a_length_is_the_files_own() {
+        let dir = TempFolder::new("late");
+        let wav = |secs: usize| {
+            let mut b = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1F\0\0\x40\x1F\0\0\x01\0\x08\0data".to_vec();
+            b.extend((secs as u32 * 8000).to_le_bytes());
+            b.resize(b.len() + secs * 8000, 0x80);
+            b
+        };
+        let (one, two, three) = (dir.put("1.wav", wav(1)), dir.put("2.wav", wav(2)), dir.put("3.wav", wav(3)));
+        let mpv = length_mpv().unwrap();
+        for _ in 0..5 {
+            // (opened, and nobody waited for it)
+            mpv.command("loadfile", &[&one]).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert_eq!(media_length(&mpv, &two, false).1, Some(2.0));
+            assert_eq!(media_length(&mpv, &three, false).1, Some(3.0));
+        }
+    }
+
+    /// The order Explorer shows names in: Windows' own comparison
+    #[test]
+    fn names_are_sorted_as_windows_does() {
+        let dir = TempFolder::new("order");
+        for name in ["Zoo.mp4", "Émile.mp4", "Eli.mp4", "Fox.mp4", "_intro.mp4", "10.mp4", "9.mp4", "[x] a.mp4", "a-b.mp4", "ab.mp4"] {
+            dir.put(name, "");
+        }
+        let names = |desc| -> Vec<String> {
+            scan_dir(&dir.0, None, SortBy::Name, desc).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect()
+        };
+        let up = names(false);
+        let place = |n: &str| up.iter().position(|x| x == n).unwrap();
+        assert!(place("9.mp4") < place("10.mp4"));
+        assert!(place("Eli.mp4") < place("Émile.mp4") && place("Émile.mp4") < place("Fox.mp4"), "{up:?}");
+        let mut down = names(true);
+        down.reverse();
+        assert_eq!(up, down);
+    }
+
+    /// Where the file that's open is among its folder's, also if it was opened by a name
+    /// in other capitals than its own
+    #[test]
+    fn a_file_is_found_whatever_its_capitals() {
+        let files = [r"C:\V\Ab.mp4", r"C:\V\ab.mkv", r"C:\V\É 2.mp4"].map(PathBuf::from);
+        for (path, want) in [
+            (r"C:\V\ab.mkv", Some(1)),
+            (r"c:\v\AB.MP4", Some(0)),
+            ("C:/V/É 2.MP4", Some(2)),
+            (r"C:\V\é 2.mp4", Some(2)),
+            (r"C:\V\gone.mp4", None),
+        ] {
+            assert_eq!(place_of(&files, path), want, "{path}");
+        }
+        // (the very same name first)
+        assert_eq!(place_of(&[PathBuf::from("A.mp4"), PathBuf::from("a.mp4")], "a.mp4"), Some(1));
+    }
+
+    /// A little TIFF: `main` tags in its first directory at `at`, more in its photo
+    /// (0x8769) and place (0x8825) ones. Each: tag, kind, count, value or its bytes.
+    fn tiff_with(at: usize, main: &[(u16, &str)], photo: &[(u16, &str)], place: &[(u16, u16, u32, &[u8])]) -> Vec<u8> {
+        let mut b = b"II*\0".to_vec();
+        b.extend((at as u32).to_le_bytes());
+        b.resize(at, 7);
+        let texts = |b: &mut Vec<u8>, tags: &[(u16, &str)], more: &[(u16, u32)]| -> Vec<usize> {
+            let n = tags.len() + more.len();
+            let mut data = b.len() + 2 + n * 12 + 4;
+            let mut tail = Vec::new();
+            b.extend((n as u16).to_le_bytes());
+            for (tag, text) in tags {
+                let len = text.len().max(5);
+                for part in [&tag.to_le_bytes()[..], &2u16.to_le_bytes(), &(len as u32).to_le_bytes(), &(data as u32).to_le_bytes()] {
+                    b.extend(part);
+                }
+                let mut t = text.as_bytes().to_vec();
+                t.resize(len, 0);
+                data += len;
+                tail.extend(t);
+            }
+            let mut places = Vec::new();
+            for (tag, value) in more {
+                for part in [&tag.to_le_bytes()[..], &4u16.to_le_bytes(), &1u32.to_le_bytes()] {
+                    b.extend(part);
+                }
+                places.push(b.len());
+                b.extend(value.to_le_bytes());
+            }
+            b.extend([0; 4]);
+            b.extend(tail);
+            places
+        };
+        let places = texts(&mut b, main, &[(0x8769, 0), (0x8825, 0)]);
+        let here = (b.len() as u32).to_le_bytes();
+        b[places[0]..places[0] + 4].copy_from_slice(&here);
+        texts(&mut b, photo, &[]);
+        let here = (b.len() as u32).to_le_bytes();
+        b[places[1]..places[1] + 4].copy_from_slice(&here);
+        b.extend((place.len() as u16).to_le_bytes());
+        let mut data = b.len() + place.len() * 12 + 4;
+        let mut tail: Vec<u8> = Vec::new();
+        for (tag, kind, count, bytes) in place {
+            for part in [&tag.to_le_bytes()[..], &kind.to_le_bytes(), &count.to_le_bytes()] {
+                b.extend(part);
+            }
+            if bytes.len() <= 4 {
+                b.extend(*bytes);
+            } else {
+                b.extend((data as u32).to_le_bytes());
+                data += bytes.len();
+                tail.extend(*bytes);
+            }
+        }
+        b.extend([0; 4]);
+        b.extend(tail);
+        b
+    }
+
+    fn boxed(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
+        let body = parts.concat();
+        let mut b = (body.len() as u32 + 8).to_be_bytes().to_vec();
+        b.extend(kind);
+        b.extend(body);
+        b
+    }
+
+    /// A photo's details, wherever its kind of file keeps them: a TIFF's own, often
+    /// after the picture; an AVIF's or HEIC's as an item of its own; a JPEG XL's in a box
+    #[test]
+    fn where_photo_details_are() {
+        let dir = TempFolder::new("exif");
+        let camera = |name: &str, bytes: &[u8]| photo_details(&dir.put(name, bytes)).and_then(|d| d.camera);
+        let cam = |at: usize| tiff_with(at, &[(0x0110, "Cam X1")], &[(0x9003, "2024:05:01 14:03:22")], &[]);
+        let want = Some("Cam X1".to_owned());
+        assert_eq!(camera("near.tif", &cam(8)), want);
+        assert_eq!(camera("far.tif", &cam(3_000_000)), want);
+        assert_eq!(camera("cut.tif", &cam(3_000_000)[..2_000_000]), None);
+        assert_eq!(camera("a.jpg", &[b"\xFF\xD8\xFF\xE1\x01\0Exif\0\0", &cam(8)[..]].concat()), want);
+
+        // (the item list, where items are, and the picture's data after them)
+        let heif = |version: u8, before: &[u8]| {
+            let exif = [before, &cam(8)[..]].concat();
+            let make = |at: u32| {
+                let entry = |id: u8, kind: &[u8; 4]| boxed(b"infe", &[&[2, 0, 0, 0, 0, id, 0, 0], kind, &[0]]);
+                let items = boxed(b"iinf", &[&[0, 0, 0, 0, 0, 2], &entry(1, b"av01"), &entry(2, b"Exif")]);
+                let one = |id: u8, at: u32, len: u32| {
+                    let method: &[u8] = if version == 0 { &[] } else { &[0, 0] };
+                    [&[0, id], method, &[0, 0, 0, 1], &at.to_be_bytes(), &len.to_be_bytes()].concat()
+                };
+                let places = boxed(b"iloc", &[&[version, 0, 0, 0, 0x44, 0, 0, 2], &one(1, 0, 4), &one(2, at, exif.len() as u32)]);
+                [boxed(b"ftyp", &[b"avif\0\0\0\0"]), boxed(b"meta", &[&[0; 4], &items, &places])].concat()
+            };
+            let at = make(0).len() + 8;
+            [make(at as u32), boxed(b"mdat", &[&exif])].concat()
+        };
+        assert_eq!(camera("a.avif", &heif(0, b"\0\0\0\0")), want, "as avifenc writes it");
+        assert_eq!(camera("b.avif", &heif(1, b"\0\0\0\0")), want);
+        assert_eq!(camera("a.heic", &heif(0, b"\0\0\0\x06Exif\0\0")), want, "as an iPhone does");
+
+        let jxl = |inside: &[u8]| [boxed(b"JXL ", &[b"\x0D\x0A\x87\x0A"]), boxed(b"ftyp", &[b"jxl \0\0\0\0"]), boxed(b"jxlc", &[&[7; 5000]]), boxed(b"Exif", &[inside])].concat();
+        assert_eq!(camera("a.jxl", &jxl(&[b"\0\0\0\0", &cam(8)[..]].concat())), want);
+        assert_eq!(camera("b.jxl", &jxl(&cam(8))), want, "without the 4 bytes, as some write it");
+        assert_eq!(camera("c.jxl", b"\xFF\x0A\0\0"), None);
+    }
+
+    /// "Taken" is when the photo was taken (or scanned), not when it was last saved; and
+    /// the place is saved in it only if there is one
+    #[test]
+    fn when_and_where_a_photo_was_taken() {
+        let dir = TempFolder::new("when");
+        let details = |main: &[(u16, &str)], photo: &[(u16, &str)], place: &[(u16, u16, u32, &[u8])]| {
+            photo_details(&dir.put("a.jpg", [b"\xFF\xD8\xFF\xE1\x01\0Exif\0\0", &tiff_with(8, main, photo, place)[..]].concat())).unwrap()
+        };
+        let saved = (0x0132, "2026:12:03 10:12:00");
+        assert_eq!(details(&[saved], &[], &[]).taken, None);
+        assert_eq!(details(&[saved], &[(0x9004, "2019:06:01 08:00:00")], &[]).taken.as_deref(), Some("1 Jun 2019, 08:00"));
+        assert_eq!(details(&[saved], &[(0x9004, "2019:06:01 08:00:00"), (0x9003, "2018:01:02 03:04:05")], &[]).taken.as_deref(), Some("2 Jan 2018, 03:04"));
+
+        let degrees = [51u32, 1, 30, 1, 0, 1].map(u32::to_le_bytes).concat();
+        let version = (0u16, 1u16, 4u32, &[2, 3, 0, 0][..]);
+        let (lat, long) = ((2, 5, 3, &degrees[..]), (4, 5, 3, &degrees[..]));
+        assert!(!details(&[], &[], &[version]).gps, "only a version number");
+        assert!(!details(&[], &[], &[version, lat]).gps);
+        assert!(!details(&[], &[], &[(2, 5, 3, &[0; 24]), (4, 5, 3, &[0; 24])]).gps, "0/0: not known");
+        assert!(details(&[], &[], &[version, lat, long]).gps);
     }
 }

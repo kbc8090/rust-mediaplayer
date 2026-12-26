@@ -1375,22 +1375,23 @@ pub fn open_file_dialog(owner: isize, initial_dir: Option<String>) {
     });
 }
 
+/// The kinds of files the Open dialog lists: each a name and its endings
+pub(crate) const OPEN_FILTER: &str = concat!(
+    "Media files\0",
+    "*.mp4;*.mkv;*.avi;*.mov;*.wmv;*.flv;*.webm;*.m4v;*.ts;*.m2ts;*.mts;*.mpg;*.mpeg;*.3gp;*.ogv;",
+    "*.mp3;*.flac;*.wav;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.alac;*.aiff;*.aif;*.ape;*.wv;*.mka;",
+    "*.jpg;*.jpeg;*.jfif;*.jpe;*.png;*.gif;*.webp;*.avif;*.bmp;*.tif;*.tiff;*.jxl;*.heic;*.heif;*.hif;*.m3u;*.m3u8;*.zip;*.rar;*.7z\0",
+    "Video\0*.mp4;*.mkv;*.avi;*.mov;*.wmv;*.flv;*.webm;*.m4v;*.ts;*.m2ts;*.mts;*.mpg;*.mpeg;*.3gp;*.ogv\0",
+    "Music\0*.mp3;*.flac;*.wav;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.alac;*.aiff;*.aif;*.ape;*.wv;*.mka\0",
+    "Pictures\0*.jpg;*.jpeg;*.jfif;*.jpe;*.png;*.gif;*.webp;*.avif;*.bmp;*.tif;*.tiff;*.jxl;*.heic;*.heif;*.hif\0",
+    "Playlists\0*.m3u;*.m3u8\0",
+    "Archives\0*.zip;*.rar;*.7z\0",
+    "All files\0*.*\0\0"
+);
+
 unsafe fn run_open_dialog(owner: isize, initial_dir: Option<String>) -> Vec<String> {
     CoInitializeEx(std::ptr::null_mut(), 0x2 /* COINIT_APARTMENTTHREADED */);
-    let filter: Vec<u16> = concat!(
-        "Media files\0",
-        "*.mp4;*.mkv;*.avi;*.mov;*.wmv;*.flv;*.webm;*.m4v;*.ts;*.m2ts;*.mts;*.mpg;*.mpeg;*.3gp;*.ogv;",
-        "*.mp3;*.flac;*.wav;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.alac;*.aiff;*.aif;*.ape;*.wv;*.mka;",
-        "*.jpg;*.jpeg;*.png;*.gif;*.webp;*.avif;*.bmp;*.tif;*.tiff;*.jxl;*.heic;*.heif;*.m3u;*.m3u8;*.zip;*.rar;*.7z\0",
-        "Video\0*.mp4;*.mkv;*.avi;*.mov;*.wmv;*.flv;*.webm;*.m4v;*.ts;*.m2ts;*.mts;*.mpg;*.mpeg;*.3gp;*.ogv\0",
-        "Music\0*.mp3;*.flac;*.wav;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wma;*.alac;*.aiff;*.aif;*.ape;*.wv;*.mka\0",
-        "Pictures\0*.jpg;*.jpeg;*.png;*.gif;*.webp;*.avif;*.bmp;*.tif;*.tiff;*.jxl;*.heic;*.heif\0",
-        "Playlists\0*.m3u;*.m3u8\0",
-        "Archives\0*.zip;*.rar;*.7z\0",
-        "All files\0*.*\0\0"
-    )
-        .encode_utf16()
-        .collect();
+    let filter: Vec<u16> = OPEN_FILTER.encode_utf16().collect();
     // (room for the names of some 50,000 picked files: with too little, Windows gives
     // none at all. 4 MB, of which only what's written is really used.)
     let mut file = vec![0u16; 1 << 21];

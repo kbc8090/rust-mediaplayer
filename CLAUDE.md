@@ -77,7 +77,7 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   FFmpeg's first look at a file is skipped (`demuxer-lavf-probe-info=no` in
   `picture_options`): it read each picture twice (open + decode, 12 MP: PNG 334 → 131
   ms, WebP 210 → 110, AVIF 108 → 47, JPEG XL 283 → 75, JPEG 82 → 67). Not for moving
-  WebP / PNG (`may_move`): without it mpv doesn't know their number of frames. And of
+  WebP / PNG (`Look::moves`): without it mpv doesn't know their number of frames. And of
   the three drawings per step only the one shown is made (`Renderer::take`). Measured,
   no gain: threads, `vd-lavc-fast`, direct rendering, reading the file in one go;
   JPEGs at half size (`lowres`): 5%. What's left is mpv's decoding itself. Timing
@@ -100,7 +100,7 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
 - **Pictures with transparency:** flattened onto the grey background by a
   video filter first. The AMD driver speckled RGBA pictures without it. It's slow (12 MP:
   0.14 s, more than opening a BMP), so since Dec 2026 only for files whose header says
-  they may have it (`may_have_alpha`: PNG, WebP, JPEG XL, TIFF, BMP; in doubt, yes), and
+  they may have it (`Look::alpha`: PNG, WebP, JPEG XL, TIFF, BMP; in doubt, yes), and
   in rgb24, not gbrp (0.05 s less, same look). BMP 217 → 77 ms, TIFF 264 → 108, JPEG XL
   265 → 122, RGBA PNG 319 → 265. JPEGs never had it.
 - **Grey background** for pictures: #2B2C30.
@@ -338,6 +338,20 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   name ("srt"), so its language or its own file name shows. Looked into, not a bug: a failed
   file's answer landing on the next one (90 tries with the gap widened to 20 ms; mpv isn't
   idle then).
+- **After a review of files.rs (Dec 2026; Kyle: nothing may slow the start from Explorer).**
+  A picture is what its first bytes say, not its name (`look_at`: one reading of the file
+  for everything, where there were up to three; web pictures often have the wrong ending).
+  Names are sorted by Windows' own `StrCmpLogicalW` (in `guarded`: Rust's sorting panics if
+  a comparison contradicts itself; then `natural_cmp`). Wine puts digits before signs,
+  Windows after: no test of that order here. A folder's few pictures beside videos are left
+  out, as an archive's are (`COVERS`). Archives are read for as long as they're wanted (no
+  20 s limit). Most password zips still list their files: only the note about one that
+  doesn't open says so. An .m3u8 with `#EXT-X-` lines is one video (HLS), mpv plays it as it
+  is. `is_url` is for yt-dlp's links; `is_address` also has rtsp:// and udp://.
+  Photo details of a JPEG XL made by cjxl from a JPEG are packed with Brotli ("brob"): not
+  read, it would take another library.
+  Launches timed in turns with the version before (start to picture, medians of 5-9): video
+  234 / 233 ms, JPEG 872 / 857, PNG 358 / 349, WebP 425 / 406, HEIC 292 / 268: no slower.
 - **Still pictures ignore steps and jumps** (`is_still`): with `frames=1` mpv lets go
   of a JPEG (black at the next drawing). H opens it again (`picture_again`).
 - **Holding a key repeats it** (Enter, M, H...): known, Kyle said to leave it.

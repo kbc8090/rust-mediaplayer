@@ -1496,7 +1496,7 @@ mod tests {
         std::fs::write(&file, bmp).unwrap();
         let path = file.to_string_lossy().into_owned();
         let m = test_mpv();
-        m.command("loadfile", &[&path, "replace", "-1", crate::picture_options(&path)]).unwrap();
+        m.command("loadfile", &[&path, "replace", "-1", crate::picture_options(&crate::files::look_at(&path))]).unwrap();
         wait_for(&|| matches!(m.wait_event(0.1), Some(Ok(libmpv2::events::Event::PlaybackRestart))));
         assert_eq!((m.get_property::<i64>("width"), m.get_property::<i64>("height")), (Ok(48), Ok(32)));
         let _ = std::fs::remove_file(&file);
@@ -1534,16 +1534,19 @@ mod tests {
         let m = test_mpv();
         m.set_property("image-display-duration", "inf").unwrap();
         let link = MpvLink::start(Arc::new(Mutex::new(m)));
-        for (name, moves, bytes) in files {
+        // (and under another kind's name, as pictures from the web can be)
+        let wrong = files.map(|(name, moves, bytes)| (format!("{name}.jpg"), moves, bytes));
+        for (name, moves, bytes) in files.map(|(name, moves, bytes)| (name.to_owned(), moves, bytes)).into_iter().chain(wrong) {
             let file = std::env::temp_dir().join(format!("rmp-moves-{}-{name}", std::process::id()));
             std::fs::write(&file, bytes).unwrap();
             let path = file.to_string_lossy().into_owned();
-            link.command("loadfile", &[&path, "replace", "-1", crate::picture_options(&path)]);
+            let look = crate::files::look_at(&path);
+            link.command("loadfile", &[&path, "replace", "-1", crate::picture_options(&look)]);
             wait_for(&|| link.snapshot().path == path && link.snapshot().dwidth == 2);
             // (what's read right after it shows)
             let shown = link.snapshot().taken;
             wait_for(&|| link.snapshot().taken != shown);
-            assert_eq!(crate::picture_moves(&path, &link.snapshot()), Some(moves), "{name}");
+            assert_eq!(crate::picture_moves(&look, &link.snapshot()), Some(moves), "{name}");
             let _ = std::fs::remove_file(&file);
         }
     }
@@ -1560,8 +1563,8 @@ mod tests {
         let m = test_mpv();
         m.set_property("keep-open", "yes").unwrap();
         m.set_property("image-display-duration", "inf").unwrap();
-        m.set_property("loop-file", if crate::wants_loop(&path, true, false) { "inf" } else { "no" }).unwrap();
-        m.command("loadfile", &[&path, "replace", "-1", crate::picture_options(&path)]).unwrap();
+        m.set_property("loop-file", if crate::wants_loop(&crate::files::look_at(&path), true, false) { "inf" } else { "no" }).unwrap();
+        m.command("loadfile", &[&path, "replace", "-1", crate::picture_options(&crate::files::look_at(&path))]).unwrap();
         let restarted = || matches!(m.wait_event(0.05), Some(Ok(libmpv2::events::Event::PlaybackRestart)));
         wait_for(&restarted);
         m.set_property("vf", "lavfi=[hqdn3d=2]").unwrap();
@@ -1600,7 +1603,7 @@ mod tests {
         for (times, file) in [(1, &video), (2, &gone), (3, &gone), (4, &photo), (5, &jpeg), (6, &song)] {
             let file = file.to_string_lossy().into_owned();
             let asked = Instant::now();
-            link.command("loadfile", &[&file, "replace", "-1", crate::picture_options(&file)]);
+            link.command("loadfile", &[&file, "replace", "-1", crate::picture_options(&crate::files::look_at(&file))]);
             wait_for(&|| link.snapshot().failed.0 == times);
             assert_eq!(link.snapshot().failed.1, file);
             assert!(asked.elapsed() < Duration::from_secs(3));
@@ -1695,7 +1698,7 @@ mod tests {
         let link = MpvLink::start(Arc::new(Mutex::new(m)));
         let open = |file: &str| {
             let picture = crate::files::media_kind(file) == Some(crate::files::MediaKind::Image);
-            link.command("loadfile", &[file, "replace", "-1", if picture { crate::picture_options(file) } else { "" }]);
+            link.command("loadfile", &[file, "replace", "-1", if picture { crate::picture_options(&crate::files::look_at(file)) } else { "" }]);
             link.set("pause", "no");
         };
         for (i, file) in bad.iter().enumerate() {
