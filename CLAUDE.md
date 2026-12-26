@@ -449,6 +449,25 @@ subtitles, and next / previous would come late), the shader folder's removal (0.
   file ends, so `mpv_link.rs` has a hook of its own (`on_load_fail`, priority 20,
   after the script's 10) that reads it first. Without it every private video set
   off a yt-dlp update. Its test runs the real mpv.
+- **YouTube's videos are looked up the quick way (`QuickLinks`, Dec 2026, Kyle's pick):** yt-dlp
+  asks YouTube twice, as a Samsung TV and as a headset. Only the TV's answer needs Deno, which
+  works through YouTube's whole player script each time. On Kyle's PC: 6.2 s with it, 2.9
+  without (1.4 of that is yt-dlp starting), the same stream picked both times (their 4K60 link:
+  2160p60; only 360p with sound and 720p at 30 fps are missing from the list). So a single video
+  is asked for with yt-dlp's own choice of devices minus that one (`default,-tv_samsung`: not
+  the headset by name, as yt-dlp changes its choice). If it doesn't open: once more as yt-dlp
+  does it by itself, before any yt-dlp update; should it open then, the quick way is off until
+  the player is closed. Not for playlist and channel links (mpv opens their videos by itself, so
+  nothing could try again), other sites, or Save video. **Deno stays** in the build: for that
+  second try, for videos for children or with an age limit (yt-dlp goes on to devices that
+  need it), and Save video. Not built, only talked about: starting yt-dlp while the link box
+  opens (1.4 s more).
+  This machine can't play YouTube (turned away as a bot): a stand-in yt-dlp.exe that fails
+  when it's told `-tv_samsung`.
+- **A link found by yt-dlp whose video the site then refuses** (403) sat there black, at its end:
+  mpv has the length from yt-dlp and opens the streams only once it plays. Now it counts as not
+  opened (`Snapshot::played`: some of it was decoded), so the second try, the yt-dlp update and
+  the note work for it too.
 - **A link isn't always what mpv plays:** a YouTube playlist's link turns into
   those of its videos. `Snapshot::plays` says whether mpv is on what was opened,
   `link_now` is the address it's on (what gets saved, and whose thumbnails show).

@@ -277,6 +277,92 @@ fn page_address(url: &str) -> &str {
     }
 }
 
+// ── YouTube's videos, looked up the quick way ─────────────────────────────────
+// yt-dlp asks YouTube about a video twice, as two devices. Only the first one's answer
+// (a Samsung TV's) needs Deno, which works through YouTube's whole player script for
+// it, every time: 6 s in all on Kyle's PC, 3 without that device, with the same streams.
+// So a video is asked for without it first, and as yt-dlp does by itself if it doesn't
+// open. (Deno is still used the quick way for videos that need it: yt-dlp goes on to
+// other devices by itself for those made for children or with an age limit.)
+
+/// What yt-dlp is told for that: its own choice of devices, without the one that needs
+/// Deno. (Not the other one by its name: yt-dlp changes its choice as YouTube does.)
+const QUICK_WAY: &str = "extractor-args=youtube:player_client=default,-tv_samsung";
+
+/// Which links are looked up the quick way
+#[derive(Default)]
+pub(crate) struct QuickLinks {
+    /// The last one that didn't open that way: it's opened as yt-dlp does by itself
+    not_this: Option<String>,
+    /// One that didn't did open the other way: YouTube may have changed something, so
+    /// it isn't tried again until the player is closed
+    off: bool,
+}
+
+impl QuickLinks {
+    /// Whether `url` is to be looked up the quick way now
+    fn suits(&self, url: &str) -> bool {
+        !self.off && self.not_this.as_deref() != Some(url) && youtube_video(url)
+    }
+
+    /// `url` plays
+    fn opened(&mut self, url: &str) {
+        if self.not_this.as_deref() == Some(url) {
+            self.off = true;
+        }
+    }
+
+    /// `url` didn't open (`error`: what yt-dlp said, if it did). Whether to open it once
+    /// more, now not the quick way.
+    fn try_without(&mut self, url: &str, error: Option<&str>) -> bool {
+        if !self.suits(url) || error.is_some_and(same_either_way) {
+            return false;
+        }
+        self.not_this = Some(url.to_owned());
+        true
+    }
+}
+
+/// yt-dlp's errors that would be the same whichever way it asks
+fn same_either_way(error: &str) -> bool {
+    const SAME: &[&str] = &[
+        "private video",
+        "video is private",
+        "has been removed",
+        "been terminated",
+        "no longer available",
+        "copyright",
+        "members-only",
+        "members only",
+        "join this channel",
+        "your country",
+        "premieres in",
+        "live event will begin",
+        "unable to resolve",
+        "getaddrinfo",
+        "name or service not known",
+    ];
+    let e = error.to_lowercase();
+    SAME.iter().any(|k| e.contains(k))
+}
+
+/// Whether `url` is one video on YouTube (not a playlist or channel: mpv opens their
+/// videos one after the other by itself, so none could be tried the other way)
+fn youtube_video(url: &str) -> bool {
+    let url = page_address(url);
+    let Some((_, rest)) = url.split_once("://") else { return false };
+    let (host, page) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = host.to_ascii_lowercase();
+    match ["www.", "m.", "music."].iter().find_map(|p| host.strip_prefix(p)).unwrap_or(&host) {
+        "youtu.be" => !page.is_empty(),
+        "youtube.com" | "youtube-nocookie.com" => {
+            page.split_once('?').is_some_and(|(at, asked)| at == "watch" && asked.split('&').any(|a| a.starts_with("v=")))
+                || ["shorts/", "live/", "embed/"].iter().any(|p| page.starts_with(p)) && !page.starts_with("embed/videoseries")
+        }
+        _ => false,
+    }
+}
+
 /// yt-dlp.exe beside the player, if it's there
 pub(crate) fn ytdlp_path() -> Option<PathBuf> {
     let p = std::env::current_exe().ok()?.parent()?.join("yt-dlp.exe");
@@ -878,6 +964,8 @@ pub(crate) struct UrlLoad {
     pub(crate) failures: u32,
     /// Its second try, after yt-dlp was updated
     pub(crate) again: bool,
+    /// How far into it to start (`start_at`), should it be opened once more
+    pub(crate) start: Option<f32>,
 }
 
 /// The qualities of the online video playing (the quality button and its menu)
@@ -953,48 +1041,61 @@ impl FluentMediaPlayer {
 
     /// A link is about to be handed to mpv: opened by itself, or from a playlist
     pub(crate) fn prepare_link(&mut self) {
-        self.apply_online();
+        self.apply_online(self.quick_links.suits(&self.current_file));
         // (mpv's copy of yt-dlp's answer is for the previous link: clear it, so
         // whatever is there after this one has loaded or failed is about this one)
         self.link.command("del", &[YTDL_RESULT]);
-        self.url_load = Some(UrlLoad { since: std::time::Instant::now(), failures: self.link.snapshot().failed.0, again: false });
+        self.url_load = Some(UrlLoad { since: std::time::Instant::now(), failures: self.link.snapshot().failed.0, again: false, start: self.start_at });
     }
 
     /// Hand the Online video choices to mpv's yt-dlp support (used for the next
-    /// link opened)
-    pub(crate) fn apply_online(&self) {
+    /// link opened; `quick`: see `QuickLinks`)
+    pub(crate) fn apply_online(&self, quick: bool) {
         self.link.set("ytdl-format", self.online.format());
         // (change-list "append" takes the value as it is: the sort string has commas,
         // which a plain set would split into separate options)
         self.link.command("change-list", &["ytdl-raw-options", "clr", ""]);
         self.link.command("change-list", &["ytdl-raw-options", "append", &format!("format-sort={}", self.online.sort())]);
+        if quick {
+            self.link.command("change-list", &["ytdl-raw-options", "append", QUICK_WAY]);
+        }
     }
 
-    /// Follow a link being opened: done once mpv is playing it, failed if mpv gave
-    /// up on it (yt-dlp couldn't find a video there, no internet, ...)
+    /// Follow a link being opened: done once some of it has played, failed if mpv gave
+    /// up on it (yt-dlp couldn't find a video there, the site refused it, no internet, ...)
     pub(crate) fn track_url_load(&mut self, ctx: &egui::Context, snap: &Snapshot) {
-        let Some(load) = &self.url_load else { return };
+        let Some(load) = self.url_load.as_ref().or(self.url_opened.as_ref()) else { return };
         // (the first moment can still show the previous file: the same link
         // opened again would look loaded already)
         if load.since.elapsed() < std::time::Duration::from_millis(150) {
             return;
         }
-        // (not the picture size: mpv keeps the previous video's while a link is
-        // still being looked up, which looked like the link had loaded)
-        if snap.plays(&self.current_file) && (snap.duration > 0.0 || snap.time_pos > 0.0 || snap.still) {
-            self.url_load = None;
-            self.dead_links = 0;
-            return;
-        }
         if snap.failed.0 == load.failures || snap.failed.1 != self.current_file {
+            if snap.plays(&self.current_file) && (snap.played || snap.still) {
+                self.dead_links = 0;
+                self.quick_links.opened(&self.current_file);
+                (self.url_load, self.url_opened) = (None, None);
+            } else if self.url_load.is_some() && snap.plays(&self.current_file) && (snap.duration > 0.0 || snap.time_pos > 0.0) {
+                // Open: it shows from here on. (Not the picture size: mpv keeps the
+                // previous video's while a link is still being looked up, which looked
+                // like the link had loaded.)
+                self.url_opened = self.url_load.take();
+            }
             return;
         }
-        let again = load.again;
-        self.url_load = None;
+        let (again, start) = (load.again, load.start);
+        (self.url_load, self.url_opened) = (None, None);
         let url = self.current_file.clone();
         let reason = snap.link_info.as_ref().filter(|i| i.url == url).and_then(|i| i.error.clone());
         if ytdlp_path().is_none() {
             self.link_failed("yt-dlp.exe isn't in the player's folder".to_owned());
+        } else if self.quick_links.try_without(&url, reason.as_deref()) {
+            // (the same entry still: how many were dead before it, and which way it was
+            // come to, stay as they are, or a playlist of dead links would never stop)
+            let (dead, way, by_itself) = (self.dead_links, self.step_way, self.by_itself);
+            self.start_at = start;
+            self.load_entry(&url);
+            (self.dead_links, self.step_way, self.by_itself) = (dead, way, by_itself);
         } else if reason.as_deref().is_some_and(update_wont_help) {
             // (private, removed, a bad link...: updating yt-dlp wouldn't change that)
             self.link_failed(reason.unwrap_or_default());
@@ -2193,6 +2294,77 @@ mod tests {
         // (1080p stays the one it opened with, whatever the settings say now)
         assert_eq!(ids(&Online { codec: VideoCodec::H264, ..o }), ["308", "303", "134"]);
         assert_eq!(ids(&Online { codec: VideoCodec::Av1, hdr: true, ..o }), ["336", "303", "396"]);
+    }
+
+    /// Which links are looked up the quick way: YouTube's videos one by one
+    #[test]
+    fn single_videos_are_looked_up_the_quick_way() {
+        for url in [
+            "https://www.youtube.com/watch?v=XWVIcRCHzHM",
+            "https://youtube.com/watch?app=desktop&v=abc&list=PL1&t=5s",
+            "HTTPS://WWW.YouTube.com/watch?v=abc",
+            "https://m.youtube.com/watch?v=abc",
+            "https://music.youtube.com/watch?v=abc",
+            "https://youtu.be/abc?t=5",
+            "https://www.youtube.com/shorts/abc",
+            "https://www.youtube.com/live/abc",
+            "ytdl://https://youtu.be/abc",
+        ] {
+            assert!(QuickLinks::default().suits(url), "{url}");
+        }
+        for url in [
+            "https://www.youtube.com/playlist?list=PL1",
+            "https://www.youtube.com/watch?list=PL1",
+            "https://www.youtube.com/embed/videoseries?list=PL1",
+            "https://www.youtube.com/@somebody",
+            "https://www.youtube.com/",
+            "https://youtu.be/",
+            "https://vimeo.com/123",
+            "https://notyoutube.com/watch?v=abc",
+            "https://x.example/?u=https://youtu.be/abc",
+            "ytdl://ytsearch:cats",
+        ] {
+            assert!(!QuickLinks::default().suits(url), "{url}");
+        }
+    }
+
+    /// One that doesn't open the quick way is opened once more as yt-dlp does by itself.
+    /// If it opens then, the quick way isn't tried again.
+    #[test]
+    fn a_link_gets_one_more_try_without_the_quick_way() {
+        let (a, b) = ("https://youtu.be/a", "https://youtu.be/b");
+        let mut q = QuickLinks::default();
+        q.opened(a);
+        assert!(q.suits(a) && q.suits(b));
+        // (dead either way: once more, and that's it; others are still quick)
+        assert!(q.try_without(a, Some("Video unavailable")));
+        assert!(!q.suits(a) && q.suits(b));
+        assert!(!q.try_without(a, Some("Video unavailable")));
+        q.opened(b);
+        assert!(q.suits(b));
+        // (yt-dlp found it, but it didn't play: no error to show)
+        assert!(q.try_without(b, None));
+        q.opened(b);
+        assert!(!q.suits(a) && !q.suits(b) && !q.suits("https://youtu.be/c"));
+        assert!(!q.try_without("https://youtu.be/c", None));
+        // (nothing another way of asking would change; and other sites have no quick way)
+        for error in ["Private video. Sign in if you've been granted access to this video", "<urlopen error [Errno 11001] getaddrinfo failed>"] {
+            assert!(!QuickLinks::default().try_without(a, Some(error)), "{error}");
+        }
+        assert!(!QuickLinks::default().try_without("https://vimeo.com/123", None));
+    }
+
+    /// What yt-dlp is told arrives in one piece, comma and all, beside the sorting. (The
+    /// real mpv.)
+    #[test]
+    fn mpv_takes_the_quick_way_whole() {
+        let m = libmpv2::Mpv::new().unwrap();
+        let sort = format!("format-sort={}", Online::default().sort());
+        for way in [&sort, QUICK_WAY] {
+            m.command("change-list", &["ytdl-raw-options", "append", way]).unwrap();
+        }
+        let told = m.get_property::<String>("ytdl-raw-options").unwrap();
+        assert!(told.contains("youtube:player_client=default,-tv_samsung") && told.contains("res:1080,fps"), "{told}");
     }
 
     #[test]

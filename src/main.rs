@@ -1118,12 +1118,16 @@ struct FluentMediaPlayer {
     url_box: Option<UrlBox>,
     /// A link being opened (spinner until it plays)
     url_load: Option<UrlLoad>,
+    /// One that's open, until some of it has played: the site can still refuse the video
+    url_opened: Option<UrlLoad>,
     /// A link's video title, once mpv has it (shown instead of the link)
     media_title: String,
     /// A link that couldn't be opened: when, and the message (heading, why)
     link_error: Option<(std::time::Instant, &'static str, String)>,
     /// A link that failed, being tried again once yt-dlp has updated
     link_retry: Option<LinkRetry>,
+    /// Which YouTube links are looked up the quick way
+    quick_links: QuickLinks,
     /// How many entries in a row a playlist has skipped because they didn't open
     dead_links: usize,
     /// The way the last step went (-1: to the one before), and whether it was taken
@@ -1629,9 +1633,11 @@ impl FluentMediaPlayer {
             online: st.online,
             url_box: None,
             url_load: None,
+            url_opened: None,
             media_title: String::new(),
             link_error: None,
             link_retry: None,
+            quick_links: QuickLinks::default(),
             dead_links: 0,
             step_way: 1,
             by_itself: false,
@@ -1764,7 +1770,7 @@ impl FluentMediaPlayer {
         if let Some(p) = ytdlp_path() {
             app.link.command("change-list", &["script-opts", "append", &format!("ytdl_hook-ytdl_path={}", p.display())]);
         }
-        app.apply_online();
+        app.apply_online(false);
         app
     }
 
@@ -2149,6 +2155,7 @@ impl FluentMediaPlayer {
         self.dead_links = 0;
         self.link_now.clear();
         self.url_load = None;
+        self.url_opened = None;
         if is_url(path) {
             self.prepare_link();
         }
@@ -5036,7 +5043,7 @@ impl FluentMediaPlayer {
         adjust::draw_online(ctx, &mut self.adjust_ui, &mut self.online, self.accent);
         self.draw_playlist(ctx);
         if self.online != online_before {
-            self.apply_online();
+            self.apply_online(false);
         }
         // Save clip as…: its panel at the top
         if let Some(c) = self.clip.as_mut() {

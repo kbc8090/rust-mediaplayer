@@ -46,6 +46,13 @@ itself). The small ffmpeg.exe is pinned on purpose (`FFMPEG_VERSION` in
 `.github/workflows/build.yaml`): it only copies and joins, so a newer FFmpeg
 changes nothing for it.
 
+One thing to look at for yt-dlp: which devices it asks YouTube as. The player leaves
+out the one that needs Deno (`QUICK_WAY` in `src/online.rs`: `default,-tv_samsung`),
+which makes links open in half the time. In the newest yt-dlp (PyPI),
+`yt_dlp/extractor/youtube/_video.py`: `_DEFAULT_CLIENTS` should still have that one
+and another that's also in `_DEFAULT_JSLESS_CLIENTS`. If the names changed, links
+still open, only slowly again: change the name.
+
 ## 2. What changed
 
 For each crate that changes, read what changed between the two versions:

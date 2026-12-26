@@ -36,6 +36,8 @@ pub struct Snapshot {
     /// It really plays: pictures (or sound) are moving on. Not while a file is still
     /// opening, though it isn't paused then either.
     pub moving: bool,
+    /// Some of what was opened last has been decoded: it's certain that it plays
+    pub played: bool,
     /// It's going on by one picture (`frame-step`), which mpv does by playing for a moment:
     /// "paused" and not "moving" for the player all the same
     pub stepping: bool,
@@ -642,6 +644,7 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
             duration: m.get_property::<f64>("duration").unwrap_or(0.0),
             volume: m.get_property::<f64>("volume").unwrap_or(0.0),
             paused: stepping.is_some() || m.get_property::<bool>("pause").unwrap_or(true) && !start.holds(),
+            played: false,
             moving: stepping.is_none() && !m.get_property::<bool>("core-idle").unwrap_or(true),
             muted: m.get_property::<bool>("mute").unwrap_or(false),
             eof: m.get_property::<bool>("eof-reached").unwrap_or(false),
@@ -814,16 +817,21 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
             }
         }
         // Damaged: mpv got it open, then found nothing in it to play, and is at its end. (It
-        // didn't open, then, rather than having ended. A link that has a length counts as
-        // opened.)
-        if on_it && s.eof && !played && (link.is_empty() || opening.is_some() || nothing) {
+        // didn't open, then, rather than having ended.) The same for a link when the site
+        // refuses the video that yt-dlp found there: mpv opens its streams only once it
+        // "plays" it, and has its length from yt-dlp.
+        if on_it && s.eof && !played && (link.is_empty() || !s.still) {
             // (a picture is given a moment)
             if !nothing && !(picture && opening.is_some_and(|t| t.elapsed() < Duration::from_millis(500))) {
                 failed = (failed.0 + 1, file.clone());
                 (nothing, opening) = (true, None);
+                if !link.is_empty() {
+                    let _ = m.command("stop", &[]);
+                }
             }
             s.eof = picture;
         }
+        s.played = played;
         s.failed.clone_from(&failed);
         s.link_info = link_info.clone();
         let w = wake.clone();
@@ -1648,6 +1656,54 @@ mod tests {
             assert_eq!(s.link_info.as_ref().and_then(|i| i.error.as_deref()), Some("Private video"));
         }
         let _ = std::fs::remove_file(&script);
+    }
+
+    /// A link whose video the site then refuses, though yt-dlp found it: mpv has its length
+    /// at once, opens the streams later, and is just at its end. It's reported as not
+    /// having opened; one that plays to its end isn't. (The real mpv, with a small script
+    /// that puts the streams together as mpv's own does for yt-dlp.)
+    #[test]
+    fn a_link_whose_streams_are_refused_did_not_open() {
+        let id = std::process::id();
+        let video = std::env::temp_dir().join(format!("rmp-test-streams-{id}.mp4"));
+        std::fs::write(&video, include_bytes!("../assets/test/4k60.mp4")).unwrap();
+        let video = video.to_string_lossy().into_owned();
+        let script = std::env::temp_dir().join(format!("rmp-test-streams-{id}.lua"));
+        let lua = r#"
+            mp.add_hook("on_load", 10, function()
+                local url = mp.get_property("stream-open-filename", "")
+                local at, length = "http://127.0.0.1:1/gone", 60
+                if url:find("/good") then at, length = [[VIDEO]], 0.3 end
+                mp.set_property("stream-open-filename", "edl://!no_clip;!delay_open,media_type=video,codec=h264,w=64,h=64,fps=60;%"
+                    .. #at .. "%" .. at .. ",length=" .. length)
+            end)
+            mp.set_property("user-data/ready", "yes")
+        "#;
+        std::fs::write(&script, lua.replace("VIDEO", &video)).unwrap();
+        let m = test_mpv();
+        m.set_property("keep-open", "yes").unwrap();
+        m.command("load-script", &[&script.to_string_lossy()]).unwrap();
+        wait_for(&|| m.get_property::<String>("user-data/ready").is_ok_and(|v| v.contains("yes")));
+        let link = MpvLink::start(Arc::new(Mutex::new(m)));
+        for times in 1..=2 {
+            let url = "https://www.youtube.com/watch?v=refused";
+            link.command("loadfile", &[url, "replace"]);
+            link.set("pause", "no");
+            wait_for(&|| link.snapshot().failed == (times, url.to_owned()));
+            // (nor has it ended, and mpv lets go of it)
+            assert!(!link.snapshot().ended(url) && !link.snapshot().played);
+            wait_for(&|| link.snapshot().idle);
+        }
+        let url = "https://www.youtube.com/watch?v=/good";
+        link.command("loadfile", &[url, "replace"]);
+        link.set("pause", "no");
+        wait_for(&|| link.snapshot().ended(url));
+        assert!(link.snapshot().played);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(link.snapshot().failed.0, 2);
+        for file in [std::path::PathBuf::from(video), script] {
+            let _ = std::fs::remove_file(file);
+        }
     }
 
     /// What's read just as mpv goes from one file to the next is never the old one's
