@@ -36,6 +36,9 @@ pub struct Snapshot {
     /// It really plays: pictures (or sound) are moving on. Not while a file is still
     /// opening, though it isn't paused then either.
     pub moving: bool,
+    /// It's going on by one picture (`frame-step`), which mpv does by playing for a moment:
+    /// "paused" and not "moving" for the player all the same
+    pub stepping: bool,
     pub muted: bool,
     pub eof: bool,
     /// Displayed video size (0 for audio-only / nothing loaded)
@@ -456,10 +459,13 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
     // been asked of mpv
     let mut resting = false;
     let mut last_job = Instant::now();
+    // Going on one picture (`Snapshot::stepping`), since when
+    let mut stepping: Option<Instant> = None;
     loop {
         // Wait for work, or refresh the snapshot every 100 ms (25 ms just after a
         // file was opened; twice a second is plenty while nothing moves)
-        let quick = quick_until.is_some_and(|t| Instant::now() < t);
+        // (and until a step to the next picture is done: the seek bar goes with it)
+        let quick = stepping.is_some() || quick_until.is_some_and(|t| Instant::now() < t);
         let rest = resting && last_job.elapsed() > REST_AFTER;
         let tick = Duration::from_millis(if quick { 25 } else if rest { 500 } else { 100 });
         let tick = quality_next.map_or(tick, |t| t.min(tick));
@@ -506,6 +512,9 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
                             let _ = m.set_property(&name, value.as_str());
                         }
                     }
+                    if name == "pause" {
+                        stepping = None;
+                    }
                     if name == "pause" && value == "no" {
                         // Until it moves (a moment later), for the seek bar
                         let soon = Instant::now() + Duration::from_millis(300);
@@ -545,6 +554,12 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
                     if name == "seek" || name == "frame-back-step" {
                         let to = args.first().filter(|_| args.get(1).is_some_and(|how| how.starts_with("absolute")));
                         quality.before_jump(&m, to.and_then(|t| t.parse().ok()));
+                    }
+                    match name.as_str() {
+                        // (not in a song: there's no next picture, it just plays on)
+                        "frame-step" if m.get_property::<bool>("current-tracks/video/albumart").is_ok_and(|cover| !cover) => stepping = Some(Instant::now()),
+                        "loadfile" | "frame-back-step" => stepping = None,
+                        _ => {}
                     }
                     let args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
                     if name == "loadfile" {
@@ -609,16 +624,21 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
         }
         // (before anything else is read: what follows is at least as new)
         let restarts = PLAYBACK_RESTARTS.load(Ordering::Relaxed);
+        // (the next picture is there once mpv has paused again. Should it not: it plays)
+        if stepping.is_some_and(|t| t.elapsed() > Duration::from_secs(1) || m.get_property::<bool>("pause").unwrap_or(true)) {
+            stepping = None;
+        }
         let on = m.get_property::<String>("path").unwrap_or_default();
         let mut s = Snapshot {
+            stepping: stepping.is_some(),
             valid: true,
             restarts,
             taken: Some(Instant::now()),
             time_pos: m.get_property::<f64>("time-pos").unwrap_or(0.0),
             duration: m.get_property::<f64>("duration").unwrap_or(0.0),
             volume: m.get_property::<f64>("volume").unwrap_or(0.0),
-            paused: m.get_property::<bool>("pause").unwrap_or(true) && !start.holds(),
-            moving: !m.get_property::<bool>("core-idle").unwrap_or(true),
+            paused: stepping.is_some() || m.get_property::<bool>("pause").unwrap_or(true) && !start.holds(),
+            moving: stepping.is_none() && !m.get_property::<bool>("core-idle").unwrap_or(true),
             muted: m.get_property::<bool>("mute").unwrap_or(false),
             eof: m.get_property::<bool>("eof-reached").unwrap_or(false),
             dwidth: m.get_property::<i64>("dwidth").unwrap_or(0),
@@ -1322,6 +1342,61 @@ mod tests {
                 let (at, took) = (link.snapshot().time_pos, asked.elapsed());
                 assert!((at - to).abs() < 0.3 && took < Duration::from_millis(500), "to {to}, pause {pause}: at {at} after {took:?}");
             }
+        }
+        let _ = std::fs::remove_file(&song);
+    }
+
+    /// Going on one picture (F), mpv plays for a moment and pauses again: that isn't playing
+    /// for the player (the seek bar ran on for up to 0.1 s and slipped back, 3 pictures in
+    /// a short clip). The time only goes forward, to the next picture's. (The real mpv.)
+    #[test]
+    fn a_step_is_not_playing() {
+        let video = format!("memory://YUV4MPEG2 W16 H16 F25:1 C420\n{}", format!("FRAME\n{}", "a".repeat(384)).repeat(100));
+        let m = test_mpv();
+        m.set_property("keep-open", "yes").unwrap();
+        let link = MpvLink::start(Arc::new(Mutex::new(m)));
+        link.command("loadfile", &[&video, "replace"]);
+        wait_for(&|| link.snapshot().moving);
+        link.set("pause", "yes");
+        wait_for(&|| link.snapshot().paused && !link.snapshot().moving);
+        for presses in [1, 1, 5] {
+            let (from, asked) = (link.snapshot().time_pos, Instant::now());
+            let mut last = from;
+            for i in 0..100 {
+                if i % 6 == 0 && i / 6 < presses {
+                    link.command("frame-step", &[]);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                let s = link.snapshot();
+                if s.taken.is_some_and(|t| t > asked) {
+                    assert!(s.paused && !s.moving, "it says it plays");
+                    assert!(s.time_pos >= last - 0.001, "{last} -> {}", s.time_pos);
+                    last = s.time_pos;
+                }
+            }
+            assert!((last - from - 0.04 * presses as f64).abs() < 0.001, "{presses} on from {from}: {last}");
+        }
+        // Playing on right after a step is playing, at once
+        link.command("frame-step", &[]);
+        link.set("pause", "no");
+        wait_for(&|| link.snapshot().moving && !link.snapshot().paused);
+        // Stepping from playing: it says so until mpv has paused
+        link.command("frame-step", &[]);
+        wait_for(&|| link.snapshot().stepping);
+        wait_for(&|| !link.snapshot().stepping && link.snapshot().paused);
+        // A song has no next picture: it just plays on
+        let song = std::env::temp_dir().join(format!("rmp-test-step-{}.wav", std::process::id()));
+        let mut wav = b"RIFF\x24\x7D\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1F\0\0\x40\x1F\0\0\x01\0\x08\0data\0\x7D\0\0".to_vec();
+        wav.resize(44 + 32000, 0x80);
+        std::fs::write(&song, wav).unwrap();
+        link.command("loadfile", &[&song.to_string_lossy(), "replace"]);
+        link.set("pause", "no");
+        wait_for(&|| link.snapshot().path.ends_with(".wav") && link.snapshot().moving);
+        link.command("frame-step", &[]);
+        for _ in 0..60 {
+            std::thread::sleep(Duration::from_millis(5));
+            let s = link.snapshot();
+            assert!(s.moving && !s.paused && !s.stepping, "the song stands still");
         }
         let _ = std::fs::remove_file(&song);
     }

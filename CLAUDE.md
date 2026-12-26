@@ -198,6 +198,11 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   that's up, so being up to one picture ahead of it is right: correcting that made it uneven
   (+-15%, now within 4%). By time, not by redraws (500 Hz screens). At the end it goes on to the
   full length if that's under 1 s away; on Repeat too, before starting over. No extra readings.
+- **F made the seek bar jump ahead and back (Dec 2026, short clips):** mpv's `frame-step` plays
+  for a moment and pauses again; the bar took that for playing (up to 3 pictures too far, then
+  back). Now `Snapshot::stepping`: paused for the player until mpv has paused again (a second at
+  most; not in songs, where F does nothing to mpv). D is a jump for mpv and was right. After
+  either the player redraws until the new place has been read (`Step`): paused, nothing else does.
 - **No raw mouse reports (Dec 2026):** winit asks Windows for every report a mouse sends
   (Kyle's: 1000 a second; he may get an 8000 Hz one), which only games need:
   `stop_raw_mouse` takes that back at startup. Moving the mouse still redraws (hover,

@@ -978,6 +978,8 @@ struct FluentMediaPlayer {
     /// the bar stays at the new place rather than jumping back to the old one in
     /// between (a file on a slow or sleeping drive can take a second or two)
     jump: Option<Jump>,
+    /// A step of one picture (F / D) whose new place hasn't been read yet
+    step: Option<Step>,
     /// mpv sits on the last frame of a finished video
     eof: bool,
     /// Decoder / video lines from the mpv thread for the info overlay
@@ -1549,6 +1551,7 @@ impl FluentMediaPlayer {
             hold_until: std::time::Instant::now(),
             time_kept: None,
             jump: None,
+            step: None,
             eof: false,
             mpv_info: Arc::default(),
             render_ctx_initialized: false,
@@ -2299,11 +2302,12 @@ impl FluentMediaPlayer {
         if !self.has_file || self.is_still() {
             return;
         }
+        let restarts = mpv_link::PLAYBACK_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        self.step = Some(Step { back_from: (!forward).then_some(restarts), since: std::time::Instant::now() });
         self.link.command(if forward { "frame-step" } else { "frame-back-step" }, &[]);
         self.is_playing = false;
-        // (no touch() here: it holds the displayed time still for a moment, and
-        // holding the key down kept renewing that, so the seek bar only caught up
-        // once the key was released)
+        // (no touch() here: it holds our own values for a moment, and holding the key
+        // down kept renewing that)
     }
 
     // ── Picture & sound adjustments ─────────────────────────────────────────
@@ -4107,6 +4111,13 @@ impl FluentMediaPlayer {
             if self.jump.is_some_and(|j| j.arrived(&snap, now, self.speed)) {
                 self.jump = None;
             }
+            // (after a step nothing else has the window redrawn once its place is known: the
+            // new picture can be drawn before that)
+            if self.step.is_some_and(|step| step.done(&snap, now)) {
+                self.step = None;
+            } else if self.step.is_some() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(25));
+            }
             let playing = !snap.paused && !snap.eof && snap.moves(&self.current_file) && self.jump.is_none();
             let went_on = playing && self.bar_on == snap.path;
             if !playing {
@@ -4123,6 +4134,7 @@ impl FluentMediaPlayer {
                     playing,
                     went_on,
                     paused: snap.paused,
+                    stepping: snap.stepping,
                     ended: snap.eof,
                     repeats: self.wants_loop(),
                     picture: if snap.fps > 0.0 { (1.0 / snap.fps).min(0.25) } else { 0.0 },
@@ -5313,6 +5325,8 @@ struct Playhead {
     /// It did at the last redraw as well
     went_on: bool,
     paused: bool,
+    /// Paused, but on its way to the next picture (F)
+    stepping: bool,
     /// It's at its end
     ended: bool,
     /// It starts over at its end
@@ -5351,6 +5365,10 @@ fn bar_time(shown: f64, step: f64, m: Playhead) -> f64 {
         let wait = !m.playing || left > 0.0 && m.at < 0.3;
         return if wait { (shown + step).min(m.length) } else { 0.0 };
     }
+    // (F while it plays: not back to the picture that's up first)
+    if m.stepping && m.at < shown && shown - m.at < near {
+        return shown;
+    }
     if m.paused || (m.at - shown).abs() > NEAR {
         return m.at;
     }
@@ -5388,6 +5406,28 @@ impl Jump {
         let waited = now.saturating_duration_since(self.since).as_secs_f64();
         let near = self.to.is_none_or(|to| (snap.time_pos - to).abs() < 1.5 + waited * speed);
         waited > 3.0 || waited >= self.least && snap.restarts > self.restarts && near
+    }
+}
+
+/// A step to the next or previous picture
+#[derive(Clone, Copy)]
+struct Step {
+    /// Back: how many times playback had (re)started by then. (Back is a jump for mpv, which
+    /// says when it's there; on is playing for a moment, see `Snapshot::stepping`.)
+    back_from: Option<u64>,
+    since: std::time::Instant,
+}
+
+impl Step {
+    /// `snap` is of the new place. (Or after 3 seconds: there's none before the first picture.)
+    fn done(&self, snap: &mpv_link::Snapshot, now: std::time::Instant) -> bool {
+        // (a reading being made just as the key was pressed can still miss it)
+        let settled = self.since + std::time::Duration::from_millis(50);
+        let there = match self.back_from {
+            Some(restarts) => snap.restarts > restarts,
+            None => now > settled && !snap.stepping && snap.taken.is_some_and(|t| t > self.since),
+        };
+        there || now.saturating_duration_since(self.since).as_secs_f64() > 3.0
     }
 }
 
@@ -5735,7 +5775,7 @@ pub(crate) static TEST_FOLDER: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 mod tests {
     use eframe::egui;
-    use super::{bar_time, denoise_suits, files_given, just_ended, next_wake, picture_options, read_ahead, still_wake, wants_loop, zoom_after, Latest, Playhead};
+    use super::{bar_time, denoise_suits, files_given, just_ended, next_wake, mpv_link, picture_options, read_ahead, still_wake, wants_loop, zoom_after, Latest, Playhead, Step};
 
     /// Each picture of a video playing has the window drawn once, not egui's usual twice
     /// (the second waits for the screen as well, and the next picture came too late); and
@@ -6093,11 +6133,33 @@ mod tests {
         assert!(dragged.arrived(&mpv(8, 60.0), after(0.5), 1.0));
     }
 
+    /// After F or D the player looks again until the new place has been read
+    #[test]
+    fn a_step_is_looked_out_for() {
+        let since = std::time::Instant::now();
+        let after = |ms: u64| since + std::time::Duration::from_millis(ms);
+        let read = |ms: u64, stepping: bool, restarts: u64| mpv_link::Snapshot { taken: Some(after(ms)), stepping, restarts, ..Default::default() };
+        let on = Step { back_from: None, since };
+        assert!(!on.done(&read(0, false, 7), after(60)), "read before the key was pressed");
+        assert!(!on.done(&read(2, false, 7), after(5)), "read as it was pressed");
+        assert!(!on.done(&read(60, true, 7), after(70)), "still on its way");
+        assert!(on.done(&read(60, false, 7), after(70)));
+        let back = Step { back_from: Some(7), since };
+        assert!(!back.done(&read(60, false, 7), after(70)));
+        assert!(back.done(&read(60, false, 8), after(70)));
+        assert!(back.done(&read(2900, false, 7), after(3100)), "for ever, at the first picture");
+    }
+
     #[test]
     fn the_seek_bar_is_where_mpv_is() {
         // Paused: exactly at the picture that's up
         let paused = Playhead { at: 1.5, paused: true, length: 4.0, picture: 0.033, ..Playhead::default() };
         assert_eq!(bar_time(1.53, 0.007, paused), 1.5);
+        // F while it plays: not back to the picture that's up, only on to the next one
+        let step = Playhead { stepping: true, ..paused };
+        assert_eq!(bar_time(1.53, 0.007, step), 1.53);
+        assert_eq!(bar_time(1.53, 0.007, Playhead { at: 1.533, ..step }), 1.533);
+        assert_eq!(bar_time(3.9, 0.007, Playhead { at: 0.0, ..step }), 0.0); // (round to the start)
         // Not paused, but not playing yet: it waits
         assert_eq!(bar_time(0.0, 0.25, Playhead { at: 0.114, length: 4.0, ..Playhead::default() }), 0.0);
         // Somewhere else altogether: straight there
