@@ -119,13 +119,6 @@ impl Snapshot {
         self.eof && self.plays(file)
     }
 
-    /// It's at its end without having played: a song or video mpv can't decode. (Not a
-    /// picture, which has no time; nor a sound so short that its end is its start.)
-    fn nothing_played(&self) -> bool {
-        let picture = crate::files::media_kind(&self.path) == Some(crate::files::MediaKind::Image);
-        self.eof && !picture && self.time_pos < 0.1 && !(self.duration > 0.0 && self.duration < 0.5)
-    }
-
     /// `file` really plays (see `moving`)
     pub fn moves(&self, file: &str) -> bool {
         self.moving && self.plays(file)
@@ -420,6 +413,9 @@ impl MpvLink {
 /// (height / shrink ratio) into mpv's shaders, forcing a recompile per new size.
 const RESIZE_SETTINGS: [(&str, &str); 2] = [("dither-depth", "no"), ("correct-downscaling", "no")];
 
+/// A JPEG XL picture that hasn't shown this long after it opened never will
+const ENDLESS: Duration = Duration::from_secs(10);
+
 /// How long after the last thing asked of mpv its state is still read as often as
 /// while playing (a jump while paused takes a moment to show)
 const REST_AFTER: Duration = Duration::from_millis(1500);
@@ -433,6 +429,8 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
     let mut chapters: Arc<Vec<(f64, String)>> = Arc::new(Vec::new());
     let mut subs_key: (String, i64) = (String::new(), -1);
     let mut subs: Arc<Vec<(i64, String)>> = Arc::new(Vec::new());
+    // (and, read with those, its first sound track)
+    let mut sound: Option<i64> = None;
     // Just after a file is opened, the snapshot is refreshed more often, so its
     // length, chapters and picture size reach the UI without waiting a full tick
     let mut quick_until: Option<Instant> = None;
@@ -446,7 +444,7 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
     let mut file = String::new();
     let mut opening: Option<Instant> = None;
     let mut starts = 0;
-    // Whether any of that file has played, and whether it was found to have nothing in
+    // Whether any of that file has been decoded, and whether it was found to have nothing in
     // it that can
     let (mut played, mut nothing) = (false, false);
     let mut link_info: Option<Arc<crate::online::LinkInfo>> = None;
@@ -461,6 +459,8 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
     let mut last_job = Instant::now();
     // Going on one picture (`Snapshot::stepping`), since when
     let mut stepping: Option<Instant> = None;
+    // mpv went on to another file during the last reading: read it all again
+    let mut again = false;
     loop {
         // Wait for work, or refresh the snapshot every 100 ms (25 ms just after a
         // file was opened; twice a second is plenty while nothing moves)
@@ -470,6 +470,7 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
         let tick = Duration::from_millis(if quick { 25 } else if rest { 500 } else { 100 });
         let tick = quality_next.map_or(tick, |t| t.min(tick));
         let tick = if held { Duration::from_millis(4) } else { tick };
+        let tick = if std::mem::take(&mut again) { Duration::ZERO } else { tick };
         let mut jobs = Vec::new();
         match rx.recv_timeout(tick) {
             Ok(job) => jobs.push(job),
@@ -506,7 +507,7 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
                             quality.before_jump(&m, value.parse().ok());
                         }
                         if name == "hwdec" {
-                            crate::heavy::room_for(&m, &value);
+                            start.decoding_method(&m, &value);
                         }
                         if !(name == "pause" && start.pause(value == "yes")) {
                             let _ = m.set_property(&name, value.as_str());
@@ -554,6 +555,9 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
                     if name == "seek" || name == "frame-back-step" {
                         let to = args.first().filter(|_| args.get(1).is_some_and(|how| how.starts_with("absolute")));
                         quality.before_jump(&m, to.and_then(|t| t.parse().ok()));
+                    }
+                    if name == "frame-step" || name == "frame-back-step" {
+                        start.step();
                     }
                     match name.as_str() {
                         // (not in a song: there's no next picture, it just plays on)
@@ -689,31 +693,27 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
             image: m.get_property::<bool>("current-tracks/video/image").ok(),
             audio_devices: Arc::new(Vec::new()),
         };
+        // (mpv went on to another file in between: some of it is about the one before, its
+        // position or length, say, and none of it can be told apart)
+        let path = m.get_property::<String>("path").unwrap_or_default();
+        if path != on {
+            again = true;
+            continue;
+        }
+        s.path.clone_from(&path);
         // The sound devices: listed while the Sound tab shows them (twice a
         // second), and checked every 3 s while one is chosen (unplugged:
-        // the Windows default; plugged back in: that device again)
+        // the Windows default; plugged back in: that device again) or while
+        // none could play the file's sound
         let showing = want_devices.load(Ordering::Relaxed);
         // (every 3 s while just watched for: the list is read holding mpv, so a
         // seek or pause pressed meanwhile waits for it)
         let every = Duration::from_millis(if showing { 500 } else { 3000 });
-        if (showing || !dev.preferred.is_empty()) && dev.read_at.is_none_or(|t| t.elapsed() >= every) {
+        if (showing || !dev.preferred.is_empty() || dev.silent.is_some()) && dev.read_at.is_none_or(|t| t.elapsed() >= every) {
             dev.check(&m, true);
         }
-        let key = (
-            m.get_property::<String>("path").unwrap_or_default(),
-            m.get_property::<i64>("chapter-list/count").unwrap_or(0),
-        );
-        dev.keep_audio_track(&m, &key.0);
         s.audio_devices = dev.list.clone();
-        let path = key.0.clone();
-        s.path = path.clone();
-        // (mpv went on to another file in between: what was read about the one before
-        // isn't about this one)
-        let same = on == path;
-        (s.eof, s.moving) = (s.eof && same, s.moving && same);
-        if !same {
-            (s.frames, s.image) = (0, None);
-        }
+        let key = (path.clone(), m.get_property::<i64>("chapter-list/count").unwrap_or(0));
         s.still = s.video_kind == VideoKind::Video && s.duration <= 0.0 && s.image == Some(true);
         // (-1: mpv is still closing what was open before)
         if !link.is_empty() && m.get_property::<i64>("playlist-playing-pos").is_ok_and(|p| p >= 0) {
@@ -739,27 +739,28 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
         let sk = (path.clone(), m.get_property::<i64>("track-list/count").unwrap_or(0));
         if sk != subs_key {
             let mut list = Vec::new();
+            sound = None;
             for i in 0..sk.1 {
                 let get = |k: &str| m.get_property::<String>(&format!("track-list/{i}/{k}")).unwrap_or_default();
-                if get("type") != "sub" {
+                let kind = get("type");
+                if kind != "sub" && (kind != "audio" || sound.is_some()) {
                     continue;
                 }
                 let Ok(id) = m.get_property::<i64>(&format!("track-list/{i}/id")) else { continue };
+                if kind == "audio" {
+                    sound = Some(id);
+                    continue;
+                }
                 let flag = |k: &str| m.get_property::<bool>(&format!("track-list/{i}/{k}")).unwrap_or(false);
-                let label = sub_label(list.len() + 1, &get("lang"), &get("title"), flag("forced"), flag("external"));
+                let label = sub_label(list.len() + 1, &get("lang"), &get("title"), flag("forced"), &get("external-filename"));
                 list.push((id, label));
             }
-            // (two tracks with the same name: "English", "English (2)")
-            for i in 1..list.len() {
-                let same = list[..i].iter().filter(|(_, l)| *l == list[i].1).count();
-                if same > 0 {
-                    list[i].1 = format!("{} ({})", list[i].1, same + 1);
-                }
-            }
+            number_the_same(&mut list);
             subs = Arc::new(list);
             s.subs = subs.clone();
             subs_key = sk;
         }
+        dev.keep_audio_track(&m, &path, sound);
         // A link: once it plays (or mpv gives up on it), read what yt-dlp said
         // about it, once. (The app clears mpv's copy before opening each link.)
         if !s.path.is_empty() && link_info.as_ref().is_some_and(|i| i.url != s.path) {
@@ -767,8 +768,14 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
             link_info = None;
             quality.reset();
         }
-        if crate::online::is_url(&s.path) && s.path != link_read && (s.duration > 0.0 || s.time_pos > 0.0) {
-            // (playing: it has a length or a position. Not the picture size, which
+        // Whether anything in the file has been decoded: a picture shown, or sound. (Not its
+        // position: mpv puts a damaged video at its end at once. Nor its size and length:
+        // they're at the start of the file, which may be all of it that's right.)
+        let on_it = if link.is_empty() { s.path == file } else { !s.link.is_empty() };
+        played = played || on_it && (s.audio_rate > 0 || m.get_property::<f64>("estimated-vf-fps").is_ok());
+        let picture = link.is_empty() && crate::files::media_kind(&file) == Some(crate::files::MediaKind::Image);
+        if crate::online::is_url(&s.path) && s.path != link_read && (s.duration > 0.0 || s.time_pos > 0.0 || s.still) {
+            // (playing: it has a length or a position, or it's a picture. Not the picture size, which
             // is still the previous video's while a link is being looked up.)
             opening = None;
             let text = m.get_property::<String>(crate::online::YTDL_RESULT).unwrap_or_default();
@@ -776,7 +783,7 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
             // Nothing there yet: try again next time. (Unless it has been playing a
             // while: a direct link to a media file never goes through yt-dlp, so
             // there's nothing to wait for.)
-            if parsed.is_some() || s.time_pos > 5.0 {
+            if parsed.is_some() || s.time_pos > 5.0 || s.still {
                 link_info = parsed.map(|info| Arc::new(crate::online::LinkInfo { url: s.path.clone(), ..info }));
                 link_read.clone_from(&s.path);
             }
@@ -791,35 +798,31 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
                 failed = (failed.0 + 1, file.clone());
                 opening = None;
             }
-        } else if let (Some(since), true) = (opening, link.is_empty() && start.starts().0 > starts) {
+        } else if let (Some(since), true) = (opening, link.is_empty()) {
             // A file: it's playing. (Not once its length is known: mpv can still give
-            // up on it then, when it can't decode anything in it.) A damaged picture
-            // "plays" too, but has no size, and is at its end at once.
-            let (path, width) = {
-                let (_, path, width) = start.starts();
-                (path == file, width.max(s.width))
-            };
-            let picture = crate::files::media_kind(&file) == Some(crate::files::MediaKind::Image);
-            if path && picture && width <= 0 && since.elapsed() < Duration::from_secs(3) {
-                if s.eof && since.elapsed() > Duration::from_millis(500) {
-                    failed = (failed.0 + 1, file.clone());
-                    opening = None;
-                }
-            } else if path {
+            // up on it then, when it can't decode anything in it.) mpv says so of a
+            // damaged picture too: that has to show.
+            let (times, path, _) = start.starts();
+            if times > starts && path == file && (!picture || played || since.elapsed() > Duration::from_secs(3)) {
+                opening = None;
+            } else if picture && !played && start.open_for(&file).is_some_and(|t| t > ENDLESS) && m.get_property::<String>("current-tracks/video/codec").is_ok_and(|c| c == "jpegxl") {
+                // (a JPEG XL that's cut short: mpv goes on trying to decode it for good,
+                // with a whole core, and answers nothing for seconds meanwhile)
+                let _ = m.command("stop", &[]);
+                failed = (failed.0 + 1, file.clone());
                 opening = None;
             }
         }
-        // A damaged song or video: mpv got it open, then found nothing in it to play. (It
-        // didn't open, then, rather than having ended.)
-        if link.is_empty() && s.path == file {
-            played |= s.time_pos > 0.1;
-            if !played && s.nothing_played() {
-                if !nothing {
-                    failed = (failed.0 + 1, file.clone());
-                }
+        // Damaged: mpv got it open, then found nothing in it to play, and is at its end. (It
+        // didn't open, then, rather than having ended. A link that has a length counts as
+        // opened.)
+        if on_it && s.eof && !played && (link.is_empty() || opening.is_some() || nothing) {
+            // (a picture is given a moment)
+            if !nothing && !(picture && opening.is_some_and(|t| t.elapsed() < Duration::from_millis(500))) {
+                failed = (failed.0 + 1, file.clone());
                 (nothing, opening) = (true, None);
-                s.eof = false;
             }
+            s.eof = picture;
         }
         s.failed.clone_from(&failed);
         s.link_info = link_info.clone();
@@ -1065,16 +1068,23 @@ fn short_num(v: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
-/// The first plausible year (1000-2999) written in a date tag
 /// A subtitle track's name in the subtitles menu: its language ("German", from
 /// "ger" / "de"), with the track's own name where it adds something ("English
-/// (SDH)", "Spanish (Latin America)"); a separate subtitle file by its file name;
-/// "Track 3" when the file says nothing about it
-fn sub_label(n: usize, lang: &str, title: &str, forced: bool, external: bool) -> String {
-    let title = title.trim();
+/// (SDH)", "Spanish (Latin America)"); a separate subtitle file (`file`: where it is) without a
+/// language by its file name; "Track 3" when nothing is known about it
+fn sub_label(n: usize, lang: &str, title: &str, forced: bool, file: &str) -> String {
+    // (mpv's title for a file beside the video is what's left of its name without the
+    // video's: "en.sdh.srt", or just "srt")
+    let (beside, online) = (!file.is_empty(), crate::online::is_url(file));
+    let title = match (beside && !online, language_name(lang)) {
+        (false, _) => title.trim(),
+        (true, None) => file.rsplit(['/', '\\']).next().unwrap_or(file),
+        (true, Some(_)) if title.split('.').any(|t| t.eq_ignore_ascii_case("sdh")) => "SDH",
+        (true, Some(_)) => "",
+    };
     let has = |a: &str, b: &str| a.to_lowercase().contains(&b.to_lowercase());
     let mut s = match (language_name(lang), title.is_empty()) {
-        (_, false) if external => title.to_owned(),
+        (_, false) if online => title.to_owned(),
         (Some(l), true) => l,
         (None, true) => format!("Track {n}"),
         (None, false) => title.to_owned(),
@@ -1086,11 +1096,26 @@ fn sub_label(n: usize, lang: &str, title: &str, forced: bool, external: bool) ->
     if forced && !has(&s, "forced") {
         s.push_str(" (Forced)");
     }
-    // (a long file name: cut short, the menu stays a sensible width)
-    if s.chars().count() > 46 {
+    // (a long file name: cut short, the menu stays a sensible width. A file's keeps its
+    // end: beside a video they all start with that one's name)
+    let long = s.chars().count();
+    if long > 46 && beside && !online {
+        s = ['\u{2026}'].into_iter().chain(s.chars().skip(long - 45)).collect();
+    } else if long > 46 {
         s = s.chars().take(45).chain(['\u{2026}']).collect();
     }
     s
+}
+
+/// Tracks with the same name: "English", "English (2)", "English (3)"
+fn number_the_same(list: &mut [(i64, String)]) {
+    let names: Vec<String> = list.iter().map(|(_, name)| name.clone()).collect();
+    for (i, (_, name)) in list.iter_mut().enumerate() {
+        let before = names[..i].iter().filter(|n| *n == name).count();
+        if before > 0 {
+            *name = format!("{name} ({})", before + 1);
+        }
+    }
 }
 
 /// A language's English name from its code: "en", "eng", "pt-BR", "zh-Hans",
@@ -1151,6 +1176,7 @@ fn language_name(code: &str) -> Option<String> {
     Some(name)
 }
 
+/// The first plausible year (1000-2999) written in a date tag
 fn year_in(date: &str) -> Option<String> {
     let b = date.as_bytes();
     (0..b.len().saturating_sub(3)).find_map(|i| {
@@ -1181,6 +1207,17 @@ struct DeviceState {
     track: Option<(String, i64)>,
     /// The device was just switched away from one that went missing
     lost: bool,
+    /// The file playing has sound, but it's off: no device could play it
+    silent: Option<Silent>,
+}
+
+/// See `DeviceState::silent`
+struct Silent {
+    since: Instant,
+    /// The last try to have it back, how long until the next one, and the devices then
+    tried: Instant,
+    wait: Duration,
+    devices: Arc<Vec<(String, String)>>,
 }
 
 impl DeviceState {
@@ -1203,31 +1240,37 @@ impl DeviceState {
         }
     }
 
-    /// A device that goes away while it plays makes mpv drop the sound track
-    /// (it can't open the device again). Once switched to the Windows default,
-    /// the track is selected again.
-    fn keep_audio_track(&mut self, m: &Mpv, path: &str) {
-        match m.get_property::<i64>("current-tracks/audio/id") {
-            Ok(id) => {
-                // (copied only when it changes, not every tick)
-                if self.track.as_ref().is_none_or(|(p, i)| p != path || *i != id) {
-                    self.track = Some((path.to_owned(), id));
-                }
-                self.lost = false;
+    /// A device that goes away while it plays makes mpv drop the sound track (it can't
+    /// open the device again), and mpv doesn't select it again by itself. So that's done
+    /// here: at once after switching to the Windows default, else when the devices
+    /// change, or after 3 s, 6 s, 12 s... (`first`: the file's first sound track, for one
+    /// whose sound was never on.)
+    fn keep_audio_track(&mut self, m: &Mpv, path: &str, first: Option<i64>) {
+        if let Ok(id) = m.get_property::<i64>("current-tracks/audio/id") {
+            // (copied only when it changes, not every tick)
+            if self.track.as_ref().is_none_or(|(p, i)| p != path || *i != id) {
+                self.track = Some((path.to_owned(), id));
             }
-            Err(_) => {
-                if let Some((p, id)) = &self.track {
-                    if self.lost && *p == path {
-                        let _ = m.set_property("aid", *id);
-                        // (once: if even the Windows default can't play, not again
-                        // and again)
-                        self.lost = false;
-                    }
-                }
-                if self.track.as_ref().is_some_and(|(p, _)| *p != path) {
-                    self.track = None;
-                }
-            }
+            (self.lost, self.silent) = (false, None);
+            return;
+        }
+        if self.track.as_ref().is_some_and(|(p, _)| p != path) {
+            (self.track, self.silent) = (None, None);
+        }
+        let Some(id) = first.map(|f| self.track.as_ref().map_or(f, |(_, id)| *id)) else {
+            self.silent = None;
+            return;
+        };
+        let now = Instant::now();
+        let s = self.silent.get_or_insert_with(|| Silent { since: now, tried: now, wait: Duration::from_secs(3), devices: self.list.clone() });
+        let changed = s.devices != self.list;
+        // (not in the first second: mpv may just be opening the file)
+        if self.lost && self.track.is_some() || s.since.elapsed() > Duration::from_secs(1) && (changed || s.tried.elapsed() > s.wait) {
+            // (for this file only: mpv would keep the number for the files after it)
+            let _ = m.set_property("file-local-options/aid", id);
+            let _ = m.set_property("aid", id);
+            s.wait = if changed { Duration::from_secs(3) } else { s.wait * 2 };
+            (s.tried, s.devices, self.lost) = (now, self.list.clone(), false);
         }
     }
 }
@@ -1602,5 +1645,178 @@ mod tests {
             assert_eq!(s.link_info.as_ref().and_then(|i| i.error.as_deref()), Some("Private video"));
         }
         let _ = std::fs::remove_file(&script);
+    }
+
+    /// What's read just as mpv goes from one file to the next is never the old one's
+    /// under the new one's name. (The real mpv.)
+    #[test]
+    fn no_reading_is_of_two_files() {
+        let y4m = |n: usize, c: &str| format!("memory://YUV4MPEG2 W16 H16 F25:1 C420\n{}", format!("FRAME\n{}", c.repeat(384)).repeat(n));
+        let (long, short) = (y4m(500, "a"), y4m(50, "b"));
+        let link = MpvLink::start(Arc::new(Mutex::new(test_mpv())));
+        for _ in 0..40 {
+            link.command("loadfile", &[&long, "replace", "-1", "start=15"]);
+            wait_for(&|| link.snapshot().path == long && link.snapshot().time_pos > 14.0);
+            link.command("loadfile", &[&short, "replace"]);
+            wait_for(&|| {
+                let s = link.snapshot();
+                assert!(s.path != short || (s.time_pos < 10.0 && s.duration < 10.0), "at {} of {}", s.time_pos, s.duration);
+                s.path == short && s.duration > 0.0
+            });
+        }
+    }
+
+    /// A picture or video whose start is fine and the rest isn't: mpv knows its size and
+    /// length, puts it at its end at once, and there's nothing to see. A picture that's cut
+    /// short can also keep mpv busy for good (JPEG XL). All are reported, and good ones, a
+    /// single picture long too, aren't. (The real mpv.)
+    #[test]
+    fn damaged_after_a_good_start_is_reported() {
+        let dir = std::env::temp_dir();
+        let write = |name: &str, bytes: &[u8]| {
+            let file = dir.join(format!("rmp-test-start-{}-{name}", std::process::id()));
+            std::fs::write(&file, bytes).unwrap();
+            file.to_string_lossy().into_owned()
+        };
+        let noise = |n: usize| (0..n as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect::<Vec<_>>();
+        let video = include_bytes!("../assets/test/4k60.mp4");
+        let data = video.windows(4).position(|w| w == b"mdat").unwrap() + 4;
+        let gif = b"GIF89a\x40\0\x40\0\xF0\0\0\xFF\0\0\0\0\0,\0\0\0\0\x40\0\x40\0\0\x02";
+        let jxl = include_bytes!("../assets/test/still.jxl");
+        let bad = [
+            write("a.gif", gif),
+            write("b.mp4", &[&video[..data], &noise(video.len() - data)].concat()),
+            write("c.mp4", &[&video[..data], &vec![0; video.len() - data]].concat()),
+            write("d.jxl", &jxl[..jxl.len() / 2]),
+        ];
+        let m = test_mpv();
+        m.set_property("keep-open", "yes").unwrap();
+        m.set_property("image-display-duration", "inf").unwrap();
+        let link = MpvLink::start(Arc::new(Mutex::new(m)));
+        let open = |file: &str| {
+            let picture = crate::files::media_kind(file) == Some(crate::files::MediaKind::Image);
+            link.command("loadfile", &[file, "replace", "-1", if picture { crate::picture_options(file) } else { "" }]);
+            link.set("pause", "no");
+        };
+        for (i, file) in bad.iter().enumerate() {
+            open(file);
+            let since = Instant::now();
+            wait_for(&|| {
+                assert!(since.elapsed() < ENDLESS + Duration::from_secs(6));
+                assert!(!link.snapshot().ended(file) || crate::files::media_kind(file) == Some(crate::files::MediaKind::Image), "{file} has ended");
+                link.snapshot().failed.0 == i as u32 + 1
+            });
+            assert_eq!(&link.snapshot().failed.1, file);
+        }
+        let good = [write("e.jxl", jxl), write("f.mp4", video)];
+        for file in &good {
+            open(file);
+            wait_for(&|| link.snapshot().path == *file && link.snapshot().width > 0);
+            std::thread::sleep(Duration::from_millis(900));
+            assert_eq!(link.snapshot().failed.0, bad.len() as u32, "{file}");
+        }
+        for file in bad.iter().chain(&good) {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+
+    /// A link to a file with nothing in it that plays is reported as well, and one to a
+    /// still picture has opened: it's read no more often than one on disk. (The real mpv.)
+    #[test]
+    fn a_link_without_a_length() {
+        let serve = |name: &str, bytes: Vec<u8>| {
+            use std::io::{Read, Write};
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = format!("http://{}/{name}", server.local_addr().unwrap());
+            std::thread::spawn(move || {
+                for asked in server.incoming() {
+                    let Ok(mut s) = asked else { return };
+                    let _ = s.read(&mut [0; 4096]);
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
+                    let _ = s.write_all(&bytes);
+                }
+            });
+            address
+        };
+        // (a song that starts well, without saying how long it is, and is noise from there)
+        let mut flac = b"fLaC\x80\0\0\x22\x10\0\x10\0\0\0\0\0\0\0\x0A\xC4\x40\xF0\0\0\0\0".to_vec();
+        flac.resize(42, 0);
+        flac.extend((0..200_000_u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8));
+        let mut bmp = b"BM\x36\x12\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0\x30\0\0\0\x20\0\0\0\x01\0\x18\0".to_vec();
+        bmp.resize(54, 0);
+        bmp.resize(54 + 48 * 3 * 32, 0x80);
+        let (song, picture) = (serve("a.flac", flac), serve("a.bmp", bmp));
+        let m = test_mpv();
+        m.set_property("keep-open", "yes").unwrap();
+        m.set_property("image-display-duration", "inf").unwrap();
+        let link = MpvLink::start(Arc::new(Mutex::new(m)));
+        link.command("loadfile", &[&song, "replace"]);
+        wait_for(&|| link.snapshot().failed.0 == 1);
+        assert_eq!(link.snapshot().failed.1, song);
+        link.command("loadfile", &[&picture, "replace"]);
+        link.set("pause", "no");
+        wait_for(&|| link.snapshot().path == picture && link.snapshot().still);
+        std::thread::sleep(Duration::from_millis(1800));
+        let (since, mut last, mut n) = (Instant::now(), link.snapshot().taken, 0);
+        while since.elapsed() < Duration::from_millis(1500) {
+            std::thread::sleep(Duration::from_millis(5));
+            let taken = link.snapshot().taken;
+            n += u32::from(taken != last);
+            last = taken;
+        }
+        assert!(n <= 4, "{n} times in 1.5 s");
+        assert_eq!(link.snapshot().failed.0, 1);
+    }
+
+    /// The sound device can't play for a while (switched off with the TV): the sound comes
+    /// back by itself, on the same track, and the next file has its own. (The real mpv.)
+    #[test]
+    fn the_sound_comes_back() {
+        let m = test_mpv();
+        m.set_property("ao-pcm-file", "Z:\\no\\such\\folder\\sound.wav").unwrap();
+        let m = Arc::new(Mutex::new(m));
+        let link = MpvLink::start(m.clone());
+        let track = || m.lock().unwrap().get_property::<i64>("current-tracks/audio/id").ok();
+        let two = "av://lavfi:testsrc=s=64x64:r=25[out0];sine=300[out1];sine=600[out2]";
+        link.command("loadfile", &[two, "replace", "-1", "aid=2"]);
+        wait_for(&|| link.snapshot().path == two && track() == Some(2));
+        std::thread::sleep(Duration::from_millis(100));
+        link.set("ao", "pcm");
+        wait_for(&|| track().is_none());
+        link.set("ao", "null");
+        wait_for(&|| track() == Some(2));
+        let one = "av://lavfi:testsrc=s=64x64:r=25[out0];sine=300[out1]";
+        link.command("loadfile", &[one, "replace"]);
+        wait_for(&|| link.snapshot().path == one && link.snapshot().moving);
+        assert_eq!(track(), Some(1));
+        // (switched off already as the video opens)
+        link.set("ao", "pcm");
+        link.command("loadfile", &[two, "replace"]);
+        wait_for(&|| link.snapshot().path == two && link.snapshot().moving);
+        assert_eq!(track(), None);
+        link.set("ao", "null");
+        wait_for(&|| track() == Some(1));
+    }
+
+    #[test]
+    fn subtitle_names() {
+        let file = |lang: &str, title: &str, forced: bool, name: &str| sub_label(1, lang, title, forced, name);
+        assert_eq!(file("", "srt", false, r"C:\Films\Film (2019).srt"), "Film (2019).srt");
+        let long = file("", "b.srt", false, &format!(r"C:\Films\{}.b.srt", "A.Long.Name".repeat(8)));
+        assert!(long.chars().count() == 46 && long.ends_with("Name.b.srt"), "{long}");
+        assert_eq!(file("en", "en.srt", false, r"C:\Films\Film.en.srt"), "English");
+        assert_eq!(file("en", "en.forced.srt", true, r"C:\Films\Film.en.forced.srt"), "English (Forced)");
+        assert_eq!(file("en", "en.sdh.srt", false, r"C:\Films\Film.en.sdh.srt"), "English (SDH)");
+        assert_eq!(file("en", "Film.en.srt", false, r"C:\Films\Film.en.srt"), "English");
+        // (a link's: yt-dlp gives them their names)
+        assert_eq!(file("de", "German (auto)", false, "https://a.b/c.vtt"), "German (auto)");
+        // (in the file itself)
+        assert_eq!(file("ger", "", false, ""), "German");
+        assert_eq!(file("eng", "SDH", false, ""), "English (SDH)");
+        assert_eq!(file("", "", false, ""), "Track 1");
+        let mut list: Vec<(i64, String)> = ["English", "German", "English", "English"].iter().map(|n| (0, n.to_string())).collect();
+        number_the_same(&mut list);
+        let names: Vec<&str> = list.iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(names, ["English", "German", "English (2)", "English (3)"]);
     }
 }

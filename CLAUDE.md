@@ -322,10 +322,22 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   Timing versions with one target folder: cargo takes an unpacked old version for built
   already (its files' dates are older), so `touch` them and look that the .exe differs.
 - **A file that doesn't open** is reported like a link (`Snapshot::failed`): a note
-  names it, and a playlist (or a folder playing on by itself) goes on. mpv never says
-  `eof` for one, except a song that starts well and is noise after (at its end at 0:00,
-  `nothing_played`). A damaged picture does "play": no size, at its end at once; mpv is
-  paused then, so `next_wake` keeps the player looking until a picture has shown.
+  names it, and a playlist (or a folder playing on by itself) goes on. mpv never says so
+  of a damaged one: it's just "at its end", a video at its full length, a GIF / AVIF with
+  its size known. So what counts is whether anything was *decoded* (`played`: sound, or
+  `estimated-vf-fps`), never the time or size. mpv is paused then, so `next_wake` keeps
+  the player looking until a picture has shown. A JPEG XL that's cut short keeps mpv
+  decoding for good, a whole core busy: stopped after 10 s (`ENDLESS`).
+- **After a review of mpv_link.rs (Dec 2026).** A reading during which mpv went on to another
+  file is thrown away and done again (it had the old one's place under the new one's
+  name). F / D also count while a heavy video is still opening (`Start::step`). H: the
+  stock of ready pictures is worked out afresh (`decoding_method`). Sound whose device
+  went away is selected again when the devices change, or after 3, 6, 12 s...
+  (`keep_audio_track`), for that file only (`file-local-options/aid`: mpv keeps a track number
+  for the files after it). A subtitle file beside a video: mpv's title is only what's left of its
+  name ("srt"), so its language or its own file name shows. Looked into, not a bug: a failed
+  file's answer landing on the next one (90 tries with the gap widened to 20 ms; mpv isn't
+  idle then).
 - **Still pictures ignore steps and jumps** (`is_still`): with `frames=1` mpv lets go
   of a JPEG (black at the next drawing). H opens it again (`picture_again`).
 - **Holding a key repeats it** (Enter, M, H...): known, Kyle said to leave it.

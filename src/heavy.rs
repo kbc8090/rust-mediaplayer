@@ -379,6 +379,8 @@ fn draws_quickly(ms: f64, fps: f64) -> bool {
 /// Shared by the thread that talks to mpv and the one that gets its events
 #[derive(Default)]
 pub struct Start {
+    /// Gone on or back by one picture since it was asked for (it may not even be open yet)
+    stepped: AtomicBool,
     held: Mutex<Option<Held>>,
     /// `DRAWN` as a video opened that isn't held, until it starts: held then if its sound
     /// turns out to start late
@@ -444,7 +446,7 @@ impl Start {
         if heavy {
             set_ahead(m);
         }
-        let paused = m.get_property::<bool>("pause").unwrap_or(false);
+        let paused = m.get_property::<bool>("pause").unwrap_or(false) || self.stepped.load(Ordering::SeqCst);
         let _ = m.set_property("pause", "yes");
         *held = Some(Held { since: Instant::now(), ready: None, drawn, reserve, play: !paused });
     }
@@ -486,7 +488,7 @@ impl Start {
             return;
         }
         let Some(drawn) = self.watched.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-        let paused = m.get_property::<bool>("pause").unwrap_or(true);
+        let paused = m.get_property::<bool>("pause").unwrap_or(true) || self.stepped.load(Ordering::SeqCst);
         if DRAWN.load(Ordering::SeqCst) == drawn && !paused && sound_is_late(m) {
             let _ = m.set_property("pause", "yes");
             let now = Instant::now();
@@ -503,6 +505,7 @@ impl Start {
     /// Paused or played by the player. True: nothing to tell mpv, which is held.
     pub fn pause(&self, on: bool) -> bool {
         let mut held = self.lock();
+        self.stepped.store(false, Ordering::SeqCst);
         let Some(h) = held.as_mut() else { return false };
         if on {
             Self::forget(&mut held);
@@ -512,19 +515,42 @@ impl Start {
         true
     }
 
+    /// Going on or back by one picture, which pauses: it isn't to play by itself any more
+    pub fn step(&self) {
+        let mut held = self.lock();
+        self.stepped.store(true, Ordering::SeqCst);
+        self.let_go(&mut held);
+    }
+
+    /// The decoding method is being changed: what may be ready is worked out afresh
+    pub fn decoding_method(&self, m: &Mpv, method: &str) {
+        self.pace.lock().unwrap_or_else(|e| e.into_inner()).ready = None;
+        room_for(m, method);
+    }
+
+    /// How long ago mpv had `path` open, its decoder about to start
+    pub fn open_for(&self, path: &str) -> Option<Duration> {
+        self.opened.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(p, ..)| p == path).map(|(_, at, _)| at.elapsed())
+    }
+
     /// Have mpv open something (`open`): what was held isn't any more
     pub fn replace(&self, m: &Mpv, open: impl FnOnce()) {
         let mut held = self.lock();
+        self.stepped.store(false, Ordering::SeqCst);
         *self.opened.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.unhurried.lock().unwrap_or_else(|e| e.into_inner()) = None;
         open();
         if held.as_ref().is_some_and(|h| h.play) {
             let _ = m.set_property("pause", "no");
         }
+        self.let_go(&mut held);
+    }
+
+    fn let_go(&self, held: &mut Option<Held>) {
         // (only if it was this mpv's: the thumbnails' one opens things too)
         let watched = self.watched.lock().unwrap_or_else(|e| e.into_inner()).take();
         if held.is_some() || watched.is_some() {
-            Self::forget(&mut held);
+            Self::forget(held);
         }
     }
 
@@ -700,7 +726,7 @@ fn set_ahead(m: &Mpv) {
 
 /// How many pictures may be ready with this decoding method, where they are at all: 12,
 /// or just one where they stay in the graphics card, which has only so many to fill
-pub fn room_for(m: &Mpv, method: &str) {
+fn room_for(m: &Mpv, method: &str) {
     let pictures = if method == "nvdec" { 1 } else { AHEAD_PICTURES as i64 };
     let _ = m.set_property("file-local-options/vd-queue-max-bytes", AHEAD_BYTES as i64);
     let _ = m.set_property("file-local-options/vd-queue-max-samples", pictures);
@@ -981,6 +1007,20 @@ mod tests {
         assert!(link.snapshot().paused && !moves());
         link.set("pause", "no");
         wait_for(&moves);
+
+        // Gone on (or back) by one picture meanwhile: that pauses too
+        for (step, open_yet) in [("frame-step", true), ("frame-back-step", true), ("frame-step", false)] {
+            open(SMALL);
+            wait_for(&|| get("path") == SMALL);
+            open(BIG);
+            wait_for(&|| !open_yet || get("path") == BIG && get("dwidth") == "3840");
+            link.command(step, &[]);
+            wait_for(&|| get("path") == BIG && get("dwidth") == "3840");
+            std::thread::sleep(Duration::from_millis(50));
+            drop(drawing());
+            std::thread::sleep(UNDRAWN + Duration::from_millis(300));
+            assert!(link.snapshot().paused && !moves(), "it plays on after a {step}");
+        }
 
         // Nothing drawn at all (minimized): it plays anyway
         open_big();
@@ -1443,6 +1483,26 @@ mod tests {
             std::thread::sleep(Duration::from_millis(400));
             // (this PC has no card for it: software all along)
             assert_eq!(samples(), 12, "{how}");
+        }
+    }
+
+    /// H pressed while a heavy video plays that the graphics card doesn't know: its reserve
+    /// still gets the memory there is. (The real mpv; no card for it here either.)
+    #[test]
+    fn another_decoding_method_keeps_the_stock() {
+        let _one = DRAWS.lock().unwrap_or_else(|e| e.into_inner());
+        let mpv = test_mpv();
+        let link = MpvLink::start(mpv.clone());
+        link.command("loadfile", &[BIG_WITH_SOUND, "replace"]);
+        link.set("pause", "no");
+        let get = |name: &str| mpv.lock().unwrap().get_property::<i64>(name).unwrap();
+        let stocked = || get("vd-queue-max-bytes") > AHEAD_BYTES as i64;
+        wait_for(stocked);
+        for how in ["auto-copy", "no", "auto-copy", "no"] {
+            link.set("hwdec", how);
+            wait_for(|| mpv.lock().unwrap().get_property::<String>("hwdec").unwrap() == how);
+            std::thread::sleep(Duration::from_millis(600));
+            assert!(stocked(), "{how}: {} bytes", get("vd-queue-max-bytes"));
         }
     }
 
