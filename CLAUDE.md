@@ -187,9 +187,17 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
 - **Asking mpv for its state (Dec 2026, Kyle: not more often than needed):** ten times
   a second while playing (0.2 ms each, 0.2% of a core), twice a second while paused,
   on a still picture or with nothing open; a click, key or mpv's "playing again" is
-  read at once. The seek bar glides on in between, but only once mpv really plays
-  (`Snapshot::moving`): counting while a file was still opening put it 0.3 s ahead,
-  a visible jump in short clips.
+  read at once. The seek bar runs on by itself in between (next entry).
+- **The seek bar in clips of 2-4 s (Dec 2026, Kyle sent two):** 0.1 s is 30-45 px there. It
+  jumped 26-73 px after setting off (for 0.4 s after opening it counted by itself, a leftover of
+  the rule that keeps the volume slider still, then was put where mpv is), and stopped at 96%
+  (the last picture's time; the file's length is a bit longer). Now `bar_time` (main.rs): after
+  opening or jumping it waits until mpv says it plays from there (`Jump`: mpv's restart event,
+  which comes for every jump, also paused; tested), then only ever *runs*: up to twice as fast
+  while behind, half as fast while ahead, evenly in between. mpv's time is that of the picture
+  that's up, so being up to one picture ahead of it is right: correcting that made it uneven
+  (+-15%, now within 4%). By time, not by redraws (500 Hz screens). At the end it goes on to the
+  full length if that's under 1 s away; on Repeat too, before starting over. No extra readings.
 - **No raw mouse reports (Dec 2026):** winit asks Windows for every report a mouse sends
   (Kyle's: 1000 a second; he may get an 8000 Hz one), which only games need:
   `stop_raw_mouse` takes that back at startup. Moving the mouse still redraws (hover,

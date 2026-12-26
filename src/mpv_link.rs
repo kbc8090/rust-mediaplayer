@@ -27,6 +27,8 @@ pub struct Snapshot {
     pub valid: bool,
     /// When `time_pos` was read (the UI moves the seek bar on smoothly from there)
     pub taken: Option<Instant>,
+    /// How many times playback had (re)started when it was read, see PLAYBACK_RESTARTS
+    pub restarts: u64,
     pub time_pos: f64,
     pub duration: f64,
     pub volume: f64,
@@ -605,9 +607,12 @@ fn run(mpv: Arc<Mutex<Mpv>>, rx: mpsc::Receiver<Job>, wake: mpsc::Sender<Job>, s
             }
             continue;
         }
+        // (before anything else is read: what follows is at least as new)
+        let restarts = PLAYBACK_RESTARTS.load(Ordering::Relaxed);
         let on = m.get_property::<String>("path").unwrap_or_default();
         let mut s = Snapshot {
             valid: true,
+            restarts,
             taken: Some(Instant::now()),
             time_pos: m.get_property::<f64>("time-pos").unwrap_or(0.0),
             duration: m.get_property::<f64>("duration").unwrap_or(0.0),
@@ -1289,6 +1294,36 @@ mod tests {
             assert!(since.elapsed() < Duration::from_secs(20), "waited too long");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// mpv says that playback has started again after every jump, also while paused, to
+    /// the end and back from it, in a song as well: the seek bar waits for that word, and
+    /// the reading that comes with it is of the new place. (The real mpv.)
+    #[test]
+    fn every_jump_is_told() {
+        let video = format!("memory://YUV4MPEG2 W16 H16 F25:1 C420\n{}", format!("FRAME\n{}", "a".repeat(384)).repeat(100));
+        // (4 seconds of nothing, 8000 bytes a second)
+        let song = std::env::temp_dir().join(format!("rmp-test-jumps-{}.wav", std::process::id()));
+        let mut wav = b"RIFF\x24\x7D\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1F\0\0\x40\x1F\0\0\x01\0\x08\0data\0\x7D\0\0".to_vec();
+        wav.resize(44 + 32000, 0x80);
+        std::fs::write(&song, wav).unwrap();
+        for file in [video, song.to_string_lossy().into_owned()] {
+            let m = test_mpv();
+            m.set_property("keep-open", "yes").unwrap();
+            let link = MpvLink::start(Arc::new(Mutex::new(m)));
+            link.command("loadfile", &[&file, "replace"]);
+            wait_for(&|| link.snapshot().moving);
+            for (pause, to) in [("no", 1.0), ("yes", 2.0), ("yes", 4.0), ("yes", 0.5), ("no", 4.0), ("no", 1.5)] {
+                link.set("pause", pause);
+                let told = PLAYBACK_RESTARTS.load(Ordering::Relaxed);
+                let asked = Instant::now();
+                link.set("time-pos", to);
+                wait_for(&|| link.snapshot().restarts > told);
+                let (at, took) = (link.snapshot().time_pos, asked.elapsed());
+                assert!((at - to).abs() < 0.3 && took < Duration::from_millis(500), "to {to}, pause {pause}: at {at} after {took:?}");
+            }
+        }
+        let _ = std::fs::remove_file(&song);
     }
 
     /// mpv's state is read ten times a second only while something moves, and an

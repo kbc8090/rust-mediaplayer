@@ -966,18 +966,18 @@ struct FluentMediaPlayer {
     mpv: Arc<Mutex<Mpv>>,
     link: MpvLink,
     /// After a user action, keep our own values for a moment instead of the
-    /// (slightly older) snapshot, so buttons and the seek bar don't flicker back
+    /// (slightly older) snapshot, so the buttons don't flicker back (the seek bar has
+    /// `jump` for that)
     hold_until: std::time::Instant,
     /// Going from one video or song to the next: the time and length the bar
     /// still shows (and since when) until mpv knows the new one's length, so
     /// it changes once, to "0:00 / its length" (mpv drops the old length at
     /// once, and the new one comes a moment later: it went old, 0:00, new)
     pub(crate) time_kept: Option<(f64, f64, std::time::Instant)>,
-    /// A seek mpv may not have finished yet (where to, when asked): until mpv
-    /// reports a position there, the bar stays at the new place rather than
-    /// jumping back to the old one in between (a file on a slow or sleeping
-    /// drive can take a second or two)
-    seek_target: Option<(f64, std::time::Instant)>,
+    /// A seek mpv may not have finished yet, or a file it's still opening: until it has,
+    /// the bar stays at the new place rather than jumping back to the old one in
+    /// between (a file on a slow or sleeping drive can take a second or two)
+    jump: Option<Jump>,
     /// mpv sits on the last frame of a finished video
     eof: bool,
     /// Decoder / video lines from the mpv thread for the info overlay
@@ -1010,7 +1010,7 @@ struct FluentMediaPlayer {
     pub(crate) folder_peek: Option<(String, std::time::Instant, std::sync::mpsc::Receiver<controls::DropPreview>)>,
     pub(crate) drop_anim: Option<(controls::DropPreview, std::time::Instant)>,
     /// What the time shown is running on for between mpv's readings (its path; "":
-    /// nothing moves), see glide
+    /// nothing moves), see bar_time
     bar_on: String,
     /// The drag along the seek bar has seeked to keyframes only (an exact seek
     /// follows when it ends)
@@ -1548,7 +1548,7 @@ impl FluentMediaPlayer {
             link,
             hold_until: std::time::Instant::now(),
             time_kept: None,
-            seek_target: None,
+            jump: None,
             eof: false,
             mpv_info: Arc::default(),
             render_ctx_initialized: false,
@@ -2165,7 +2165,7 @@ impl FluentMediaPlayer {
         self.time_kept = (bar_showed_time && !picture && !is_url(path))
             .then(|| (self.time_pos, self.duration, std::time::Instant::now()));
         self.time_pos = 0.0;
-        self.seek_target = None;
+        self.jump = Some(Jump::new(None));
         self.end_seek_drag();
         self.song_kbps_live = None;
         self.song_meta_ready = false;
@@ -2534,6 +2534,11 @@ impl FluentMediaPlayer {
     /// file's while the next one opens (see time_kept)
     pub(crate) fn shown_time(&self) -> (f64, f64) {
         self.time_kept.map_or((self.time_pos, self.duration), |(t, d, _)| (t, d))
+    }
+
+    /// The seek bar moves by itself: something plays, or it has the last bit to go
+    pub(crate) fn bar_moves(&self) -> bool {
+        self.duration > 0.0 && !self.live && if self.eof { nearly_through(self.duration - self.time_pos) } else { self.is_playing }
     }
 
     pub(crate) fn is_picture(&self) -> bool {
@@ -2939,6 +2944,7 @@ impl FluentMediaPlayer {
         if self.has_file && self.eof && !self.is_still() {
             self.link.command("seek", &["0", "absolute"]);
             self.link.set("pause", "no");
+            self.jump = Some(Jump::new(Some(0.0)));
             self.time_pos = 0.0;
             self.is_playing = true;
             self.eof = false;
@@ -3227,6 +3233,7 @@ impl FluentMediaPlayer {
         if self.is_still() {
             return;
         }
+        self.jump = Some(Jump::new(Some(secs)));
         self.link.set("time-pos", secs);
         self.time_pos = secs;
         // (sent back from the end: no longer finished, so Space plays on from
@@ -3234,17 +3241,16 @@ impl FluentMediaPlayer {
         if secs < self.duration - 0.05 {
             self.eof = false;
         }
-        self.seek_target = Some((secs, std::time::Instant::now()));
         self.touch();
     }
 
     /// A quick seek to the keyframe nearest `secs` (while dragging along the seek
     /// bar; an exact seek follows when the drag ends)
     pub(crate) fn seek_keyframe(&mut self, secs: f64) {
+        // (it lands on a keyframe, not exactly there: the drag's own time for a moment)
+        self.jump = Some(Jump { least: 0.4, ..Jump::new(None) });
         self.link.command("seek", &[&format!("{secs:.3}"), "absolute+keyframes"]);
         self.time_pos = secs;
-        // (it lands on a keyframe, not exactly there: nothing to wait for)
-        self.seek_target = None;
         self.touch();
     }
 
@@ -4002,7 +4008,7 @@ impl FluentMediaPlayer {
             if self.link_now != on {
                 // (a playlist's link moves on to its next video by itself)
                 self.end_seek_drag();
-                self.seek_target = None;
+                self.jump = None;
                 on.clone_into(&mut self.link_now);
             }
             // What yt-dlp said about it (not a failed answer: opening the same link
@@ -4096,66 +4102,44 @@ impl FluentMediaPlayer {
                 self.apply_vf();
             }
             self.adjust_ui.denoise_skipped = self.adjust.denoise > 0 && pixels > 1920 * 1088 && !self.is_picture();
-            // Still waiting on a seek? Done once mpv reports a position near
-            // where it was sent (in a reading taken after the seek was asked
-            // for), or after 3 seconds whatever happens, or on another file
-            let seek_waiting = match self.seek_target {
-                Some((to, since)) => {
-                    let waited = now.saturating_duration_since(since).as_secs_f64();
-                    let fresh = snap.taken.is_some_and(|t| t > since);
-                    let arrived = fresh && (snap.time_pos - to).abs() < 1.5 + waited * self.speed;
-                    if arrived || waited > 3.0 || !same_file {
-                        self.seek_target = None;
-                        false
-                    } else {
-                        true
-                    }
-                }
-                None => false,
-            };
-            if now >= self.hold_until && seek_waiting {
-                // (mpv still on the old position: carry on from the new one)
-                if self.is_playing {
-                    self.time_pos += dt * self.speed;
-                }
+            // The time: mpv's thread reads it only ~10x a second, and in between the seek
+            // bar runs on by itself (see bar_time), once mpv plays from where it was sent
+            if self.jump.is_some_and(|j| j.arrived(&snap, now, self.speed)) {
+                self.jump = None;
+            }
+            let playing = !snap.paused && !snap.eof && snap.moves(&self.current_file) && self.jump.is_none();
+            let went_on = playing && self.bar_on == snap.path;
+            if !playing {
+                self.bar_on.clear();
+            } else if !went_on {
+                self.bar_on.clone_from(&snap.path);
+            }
+            if !self.has_file {
+                self.time_pos = 0.0;
+            } else if self.jump.is_none() && same_file {
+                let age = snap.taken.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
+                let mpv = Playhead {
+                    at: if playing { snap.time_pos + age * self.speed } else { snap.time_pos },
+                    playing,
+                    went_on,
+                    paused: snap.paused,
+                    ended: snap.eof,
+                    repeats: self.wants_loop(),
+                    picture: if snap.fps > 0.0 { (1.0 / snap.fps).min(0.25) } else { 0.0 },
+                    length: if self.live { 0.0 } else { self.duration },
+                };
+                self.time_pos = bar_time(self.time_pos, dt * self.speed, mpv);
+            }
+            // (a live stream's "duration" is only what's buffered so far, and
+            // moves: the time isn't held to it)
+            if self.duration > 0.0 && !self.live {
+                self.time_pos = self.time_pos.clamp(0.0, self.duration);
             }
             if now >= self.hold_until {
-                // The mpv thread reads the time only ~10x a second: in between, the
-                // seek bar glides on. Not before the video really moves: counting
-                // while it was still opening, the bar was up to 0.3 s ahead when it
-                // started, and stood still or slipped back (seen in short clips).
-                let playing = !snap.paused && !snap.eof && snap.moving;
-                let gliding = playing && self.bar_on == snap.path;
-                if !playing {
-                    self.bar_on.clear();
-                } else if !gliding {
-                    self.bar_on.clone_from(&snap.path);
-                }
-                let age = snap.taken.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
-                let target = if playing { snap.time_pos + age * self.speed } else { snap.time_pos };
-                if seek_waiting {
-                    // (moved on above)
-                } else {
-                    self.time_pos = glide(self.time_pos, target, dt * self.speed, gliding);
-                }
-                // (a live stream's "duration" is only what's buffered so far, and
-                // moves: the time isn't held to it)
-                if self.duration > 0.0 && !self.live {
-                    self.time_pos = self.time_pos.clamp(0.0, self.duration);
-                }
                 self.volume = snap.volume;
                 self.is_playing = !snap.paused;
                 self.muted = snap.muted;
                 self.eof = snap.eof;
-            } else if self.is_playing && self.has_file && !self.eof && (seek_waiting || snap.moves(&self.current_file)) {
-                // (held, e.g. while the volume is dragged: move on by the clock,
-                // only while a file plays: with none open, or at its end, mpv
-                // isn't paused either, and the time crept up from nothing; nor
-                // while it's still opening: the bar ran ahead and slipped back)
-                self.time_pos += dt * self.speed;
-                if self.duration > 0.0 && !self.live {
-                    self.time_pos = self.time_pos.min(self.duration);
-                }
             }
             self.mpv_info = snap.info.clone();
             self.chapters = snap.chapters.clone();
@@ -5319,14 +5303,91 @@ struct Startup {
     asking: Option<(String, taskbar::Asking)>,
 }
 
-/// Where the time shown goes in `step` seconds of playing, `target` being where mpv
-/// is: gliding on with a little of what's between them, or straight there
-fn glide(shown: f64, target: f64, step: f64, gliding: bool) -> f64 {
-    if gliding && (target - shown).abs() < 0.5 {
-        let on = shown + step;
-        on + (target - on) * 0.15
-    } else {
-        target
+/// Where mpv is, for the seek bar to follow (see `bar_time`)
+#[derive(Clone, Copy, Default)]
+struct Playhead {
+    /// The time now: mpv's last word on it, and what has gone by since, while it plays
+    at: f64,
+    /// It really plays
+    playing: bool,
+    /// It did at the last redraw as well
+    went_on: bool,
+    paused: bool,
+    /// It's at its end
+    ended: bool,
+    /// It starts over at its end
+    repeats: bool,
+    /// How long each picture is up (0: a song). mpv's time is that of the picture that's
+    /// up, so the real one is up to this much further on.
+    picture: f64,
+    /// The file's length (0: not known, or a live stream)
+    length: f64,
+}
+
+/// The seek bar still has the last bit to go: its file is at its end, `left` seconds
+/// before the length it gives (sound and picture hardly ever fill that to the last
+/// moment). Not with more than a second to go: then the length was wrong.
+fn nearly_through(left: f64) -> bool {
+    left > 0.0 && left < 1.0
+}
+
+/// The time the seek bar shows, `step` seconds of playing after it was `shown`. In a clip
+/// of three seconds a tenth of a second is a visible stretch of the bar, so it only ever
+/// runs: up to twice as fast while it's behind mpv (it always is at the start: a clip's
+/// first picture is often a little way in, and it's a moment until mpv says it plays),
+/// half as fast while it's ahead, evenly while it's where mpv can be; and at the end it
+/// goes on to the file's full length. (By time, not by redraws: the same on any screen.)
+fn bar_time(shown: f64, step: f64, m: Playhead) -> f64 {
+    const NEAR: f64 = 0.5;
+    const CATCHES_UP_IN: f64 = 0.2;
+    let left = m.length - shown;
+    if m.ended {
+        return if nearly_through(left) { (shown + step).min(m.length) } else if left == 0.0 { shown } else { m.at };
+    }
+    // (starting over: to the end first, unless mpv is well on its way by then, and then on
+    // from the very start)
+    let near = NEAR.min(m.length / 2.0);
+    if m.repeats && !m.paused && m.at < near && shown > m.at + near && left < 1.0 {
+        let wait = !m.playing || left > 0.0 && m.at < 0.3;
+        return if wait { (shown + step).min(m.length) } else { 0.0 };
+    }
+    if m.paused || (m.at - shown).abs() > NEAR {
+        return m.at;
+    }
+    // (only just noticed that it plays: the time since the last redraw wasn't playing)
+    if !m.went_on {
+        return shown;
+    }
+    let on = shown + step;
+    let off = if on < m.at { m.at - on } else { (m.at + m.picture - on).min(0.0) };
+    on + (off * (step / CATCHES_UP_IN).min(1.0)).clamp(-step / 2.0, step)
+}
+
+/// The player was sent to another place, or another file: the seek bar waits there until
+/// mpv plays (or, paused, shows the picture) from there
+#[derive(Clone, Copy)]
+struct Jump {
+    /// Where to (None: a file being opened, or roughly there while dragging)
+    to: Option<f64>,
+    since: std::time::Instant,
+    /// How many times playback had (re)started by then (see PLAYBACK_RESTARTS)
+    restarts: u64,
+    /// For so long at least (seconds)
+    least: f64,
+}
+
+impl Jump {
+    fn new(to: Option<f64>) -> Self {
+        let restarts = mpv_link::PLAYBACK_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        Jump { to, since: std::time::Instant::now(), restarts, least: 0.0 }
+    }
+
+    /// mpv is there: playback has started again since, near where it was sent. (Or after
+    /// 3 seconds, whatever happens.)
+    fn arrived(&self, snap: &mpv_link::Snapshot, now: std::time::Instant, speed: f64) -> bool {
+        let waited = now.saturating_duration_since(self.since).as_secs_f64();
+        let near = self.to.is_none_or(|to| (snap.time_pos - to).abs() < 1.5 + waited * speed);
+        waited > 3.0 || waited >= self.least && snap.restarts > self.restarts && near
     }
 }
 
@@ -5674,7 +5735,7 @@ pub(crate) static TEST_FOLDER: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 mod tests {
     use eframe::egui;
-    use super::{denoise_suits, files_given, glide, just_ended, next_wake, picture_options, read_ahead, still_wake, wants_loop, zoom_after, Latest};
+    use super::{bar_time, denoise_suits, files_given, just_ended, next_wake, picture_options, read_ahead, still_wake, wants_loop, zoom_after, Latest, Playhead};
 
     /// Each picture of a video playing has the window drawn once, not egui's usual twice
     /// (the second waits for the screen as well, and the next picture came too late); and
@@ -5899,14 +5960,154 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The seek bar drawn `hz` times a second for a clip of `fps` pictures a second, the
+    /// first of them at `first`: mpv plays from `late` seconds after the first redraw on
+    /// until it's at `stops` (its own idea of the end), and is asked ten times a second.
+    /// Gives the time shown at each redraw, and mpv's real one.
+    fn a_clip_played(hz: f64, fps: f64, first: f64, late: f64, stops: f64, length: f64, repeats: bool) -> Vec<(f64, f64)> {
+        let dt = 1.0 / hz;
+        let (mut shown, mut on, mut out) = (0.0, false, Vec::new());
+        // (what mpv last said, when)
+        let (mut said, mut said_at) = (Playhead::default(), -1.0);
+        let round = stops - first + 0.1; // (a tenth of a second to start over)
+        for i in 0..(hz * 6.0) as usize {
+            let t = i as f64 * dt;
+            let real = |t: f64| {
+                let mut run = t - late;
+                if repeats && run > 0.0 {
+                    run %= round;
+                }
+                (run >= 0.0, first + run.max(0.0))
+            };
+            let (going, now) = real(t);
+            if t - said_at >= 0.1 {
+                let up = first + ((now - first) * fps + 1e-6).floor() / fps; // (the picture that's up)
+                said = match (going, now < stops) {
+                    (true, true) => Playhead { at: up, playing: true, ..Playhead::default() },
+                    (true, false) if repeats => Playhead::default(),
+                    (true, false) => Playhead { at: stops, ended: true, ..Playhead::default() },
+                    _ => Playhead::default(),
+                };
+                said_at = t;
+            }
+            let at = if said.playing { said.at + t - said_at } else { said.at };
+            let went_on = said.playing && on;
+            on = said.playing;
+            // (held to the file's length, as the player does)
+            shown = bar_time(shown, dt, Playhead { at, went_on, repeats, picture: 1.0 / fps, length, ..said }).min(length);
+            out.push((shown, now));
+        }
+        out
+    }
+
+    /// A clip of a few seconds: every bit of time is a stretch of the bar one can see. It
+    /// sets off from the start and catches up with mpv, with no jump, on any screen
     #[test]
-    fn the_time_shown_starts_where_the_video_is() {
-        // The file took 0.44 s to open, and mpv is at 0.23 s: not 0.4
-        assert_eq!(glide(0.2, 0.23, 0.25, false), 0.23);
-        // Playing: on by the time that went by, and a little nearer to mpv's
-        let next = glide(10.0, 10.05, 0.007, true);
-        assert!(next > 10.007 && next < 10.05, "{next}");
-        // (a jump: straight there)
-        assert_eq!(glide(10.0, 60.0, 0.007, true), 60.0);
+    fn the_seek_bar_sets_off_without_a_jump() {
+        // (Kyle's: the first picture at 0.11 s, and noticed a little late)
+        for (hz, first) in [(60.0, 0.114), (144.0, 0.114), (500.0, 0.114), (144.0, 0.0), (144.0, 0.3)] {
+            let bar = a_clip_played(hz, 30.0, first, 0.15, 3.9, 4.0, false);
+            for (i, w) in bar.windows(2).enumerate() {
+                let went = (w[1].0 - w[0].0) * hz;
+                assert!((-1e-9..=2.01).contains(&went), "{hz} Hz, redraw {i}: {went} times as fast");
+            }
+            for (shown, real) in &bar[hz as usize..(hz * 3.0) as usize] {
+                assert!((shown - real).abs() < 0.04, "{hz} Hz: {shown} while at {real}");
+            }
+        }
+    }
+
+    /// mpv's time goes in steps, a picture at a time: the bar runs evenly all the same
+    /// (it went up to three times as fast for a moment, at 500 Hz)
+    #[test]
+    fn the_seek_bar_runs_evenly() {
+        for hz in [60.0, 144.0, 500.0] {
+            for fps in [23.976, 25.0, 30.0, 59.94] {
+                let bar = a_clip_played(hz, fps, 0.0, 0.05, 3.9, 4.0, false);
+                for w in bar[(hz * 1.5) as usize..(hz * 3.5) as usize].windows(2) {
+                    let went = (w[1].0 - w[0].0) * hz;
+                    assert!((went - 1.0).abs() < 0.15, "{hz} Hz, {fps} fps: {went} times as fast");
+                }
+            }
+        }
+    }
+
+    /// The sound goes on after the last picture, and the file's own length is a little
+    /// longer still: the bar goes on to its very end, at the same pace
+    #[test]
+    fn the_seek_bar_gets_to_the_end() {
+        let bar = a_clip_played(144.0, 30.0, 0.0, 0.05, 2.467, 2.621, false);
+        assert_eq!(bar.last().unwrap().0, 2.621);
+        for w in bar[200..].windows(2) {
+            let went = (w[1].0 - w[0].0) * 144.0;
+            assert!((-1e-9..=1.1).contains(&went), "{went} times as fast");
+        }
+        // (a file that stops long before the end it was to have: where it stopped)
+        let bar = a_clip_played(144.0, 30.0, 0.0, 0.05, 2.0, 60.0, false);
+        assert_eq!(bar.last().unwrap().0, 2.0);
+    }
+
+    /// On repeat: to the very end, though mpv has started over by then, and on from the
+    /// very start
+    #[test]
+    fn the_seek_bar_goes_round() {
+        // (6 seconds of it; also a clip of half a second)
+        for (first, stops, length, times) in [(0.114, 3.9, 4.0, 1), (0.0, 3.8, 4.0, 1), (0.0, 0.45, 0.5, 10)] {
+            let bar = a_clip_played(144.0, 30.0, first, 0.05, stops, length, true);
+            let mut rounds = 0;
+            for w in bar.windows(2) {
+                let went = (w[1].0 - w[0].0) * 144.0;
+                if went < -1e-9 {
+                    rounds += 1;
+                    assert_eq!((w[0].0, w[1].0), (length, 0.0));
+                } else {
+                    assert!(went <= 2.01, "{went} times as fast");
+                }
+            }
+            assert_eq!(rounds, times);
+        }
+    }
+
+    /// Sent somewhere, the bar waits there until mpv plays from there, and not on the
+    /// word of a reading from before (a short clip's old place is never far from the new)
+    #[test]
+    fn the_seek_bar_waits_for_a_jump() {
+        use super::{mpv_link::Snapshot, Jump};
+        let start = std::time::Instant::now();
+        let after = |secs: f64| start + std::time::Duration::from_secs_f64(secs);
+        let mpv = |restarts, time_pos| Snapshot { restarts, time_pos, ..Default::default() };
+        let jump = Jump { to: Some(1.0), since: start, restarts: 7, least: 0.0 };
+        assert!(!jump.arrived(&mpv(7, 2.0), after(0.1), 1.0));
+        assert!(jump.arrived(&mpv(8, 1.0), after(0.1), 1.0));
+        // (started again for something else: not there yet)
+        assert!(!jump.arrived(&mpv(8, 60.0), after(0.1), 1.0));
+        // (it never gets there: not for ever)
+        assert!(jump.arrived(&mpv(7, 60.0), after(3.1), 1.0));
+        // A file being opened: wherever it starts
+        let opened = Jump { to: None, ..jump };
+        assert!(!opened.arrived(&mpv(7, 0.0), after(0.1), 1.0));
+        assert!(opened.arrived(&mpv(8, 60.0), after(0.1), 1.0));
+        // Dragging along the bar: the drag's own time for a moment
+        let dragged = Jump { least: 0.4, ..opened };
+        assert!(!dragged.arrived(&mpv(8, 60.0), after(0.1), 1.0));
+        assert!(dragged.arrived(&mpv(8, 60.0), after(0.5), 1.0));
+    }
+
+    #[test]
+    fn the_seek_bar_is_where_mpv_is() {
+        // Paused: exactly at the picture that's up
+        let paused = Playhead { at: 1.5, paused: true, length: 4.0, picture: 0.033, ..Playhead::default() };
+        assert_eq!(bar_time(1.53, 0.007, paused), 1.5);
+        // Not paused, but not playing yet: it waits
+        assert_eq!(bar_time(0.0, 0.25, Playhead { at: 0.114, length: 4.0, ..Playhead::default() }), 0.0);
+        // Somewhere else altogether: straight there
+        let far = Playhead { at: 60.0, playing: true, went_on: true, length: 90.0, ..Playhead::default() };
+        assert_eq!(bar_time(10.0, 0.007, far), 60.0);
+        assert_eq!(bar_time(10.0, 0.007, Playhead { playing: false, ..far }), 60.0);
+        // Hardly ever drawn (the bar hidden): not past it
+        let near = Playhead { at: 10.3, ..far };
+        assert!((bar_time(10.0, 0.25, near) - 10.3).abs() < 0.01);
+        // A live stream has no end to go to
+        assert_eq!(bar_time(9.9, 0.007, Playhead { at: 10.0, ended: true, ..Playhead::default() }), 10.0);
     }
 }

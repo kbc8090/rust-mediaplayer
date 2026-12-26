@@ -1162,7 +1162,7 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
                     }
                 }
             } else if !live {
-                let gliding = app.is_playing && !app.eof && !dragging;
+                let gliding = app.bar_moves() && !dragging;
                 draw_knob(&p, ctx.pixels_per_point(), pos2(fill_x, seek_y), hot, accent, t, gliding);
             }
 
@@ -1174,7 +1174,7 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
             // Vsync holds it to the screen's rate; the 7 ms is a cap in case a
             // driver ignores vsync. Not for a heavy video (4K60): its own pictures move
             // the bar, and the next one may have to wait for a redraw in between.)
-            if app.is_playing && !app.eof && duration > 0.0 && !live && t > 0.0 && !app.video_heavy {
+            if app.bar_moves() && t > 0.0 && (app.eof || !app.video_heavy) {
                 ctx.request_repaint_after(std::time::Duration::from_millis(7));
             }
 
