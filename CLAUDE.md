@@ -203,6 +203,11 @@ eframe/egui 0.38 (OpenGL, "glow"; winit 0.30) for the window and controls, libmp
   back). Now `Snapshot::stepping`: paused for the player until mpv has paused again (a second at
   most; not in songs, where F does nothing to mpv). D is a jump for mpv and was right. After
   either the player redraws until the new place has been read (`Step`): paused, nothing else does.
+- **"+15" in the seek bar's knob (Dec 2026, Kyle, after YouTube's new one):** the arrow keys turn
+  the knob into a pill with the seconds for 1.5 s (`draw_skip`; presses that quick add up), and
+  the pop-up in the top left has only "1:02 / 3:21" now, 2 px bigger. Kyle: nothing about when the
+  controls show or hide was to change (I'd begun on a seek bar by itself for when they're hidden).
+  In a window any key brings them up; in full screen the arrows don't, so there only the time shows.
 - **No raw mouse reports (Dec 2026):** winit asks Windows for every report a mouse sends
   (Kyle's: 1000 a second; he may get an 8000 Hz one), which only games need:
   `stop_raw_mouse` takes that back at startup. Moving the mouse still redraws (hover,

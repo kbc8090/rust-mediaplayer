@@ -651,13 +651,9 @@ const MENU_Y: f32 = 7.0 + BTN_BOX / 2.0;
 /// Where the filename starts (right of the menu button)
 const TITLE_X: f32 = MENU_X + BTN_BOX / 2.0 + 8.0;
 
-/// The pop-up in the top left after seeking with the arrow keys (the amount,
-/// adding up quick repeats). Seeking with the mouse doesn't show it: the seek bar's
-/// time preview and thumbnail already show where you are.
-#[derive(Clone, Copy)]
-enum SeekOsd {
-    Step(f64),
-}
+/// How long the seek bar's knob shows how far a skip with the arrow keys went, and
+/// presses in the same direction add up, in seconds
+const SKIP_SECS: f32 = 1.5;
 /// Controls hide this long after the mouse stops (while playing), in seconds
 const HIDE_AFTER: f32 = 2.5;
 /// … and the mouse pointer, where they're hidden already
@@ -1206,8 +1202,12 @@ struct FluentMediaPlayer {
     shadow_off: bool,
     win_saved: WinState,
     win_changed: std::time::Instant,
-    /// Seek pop-up (top left), and when it was last refreshed
-    seek_osd: Option<(std::time::Instant, SeekOsd)>,
+    /// When the arrow keys last skipped: the time in the top left, and how far in the
+    /// seek bar's knob. (Seeking with the mouse doesn't show them: the seek bar's time
+    /// preview and thumbnail already show where you are.)
+    seek_osd: Option<std::time::Instant>,
+    /// How far, in seconds (quick repeats added up)
+    skipped: f64,
     /// Chapters of the current file (start time, title)
     chapters: Arc<Vec<(f64, String)>>,
     /// Seek-bar thumbnails (a second, hidden mpv)
@@ -1676,6 +1676,7 @@ impl FluentMediaPlayer {
             win_saved: saved,
             win_changed: std::time::Instant::now(),
             seek_osd: None,
+            skipped: 0.0,
             chapters: Arc::new(Vec::new()),
             thumbs: thumbs::Thumbs::new(),
             autoplay: st.autoplay,
@@ -3634,7 +3635,7 @@ impl FluentMediaPlayer {
         self.link.command("loadfile", &[path, "replace", "-1", picture_options(&self.look)]);
     }
 
-    /// Skip with the keys / taskbar buttons, and show "+5 sec" (adding up quick repeats
+    /// Skip with the keys / taskbar buttons, and show "+5" (adding up quick repeats
     /// in the same direction)
     fn step(&mut self, secs: f64) {
         if !self.has_file || self.is_still() {
@@ -3657,17 +3658,15 @@ impl FluentMediaPlayer {
             if moved.abs() >= 0.05 {
                 self.seek_to(to);
             }
-            if let Some((t0, _)) = self.seek_osd.as_mut() {
+            if let Some(t0) = self.seek_osd.as_mut() {
                 *t0 = std::time::Instant::now(); // keep the pop-up up a moment longer
             }
             return;
         }
         self.seek_to(to);
-        let total = match self.seek_osd {
-            Some((t0, SeekOsd::Step(prev))) if t0.elapsed().as_secs_f32() < 1.5 && prev.signum() == moved.signum() => prev + moved,
-            _ => moved,
-        };
-        self.seek_osd = Some((std::time::Instant::now(), SeekOsd::Step(total)));
+        let more = self.seek_osd.is_some_and(|t0| t0.elapsed().as_secs_f32() < SKIP_SECS) && self.skipped.signum() == moved.signum();
+        self.skipped = if more { self.skipped + moved } else { moved };
+        self.seek_osd = Some(std::time::Instant::now());
         self.volume_osd = None;
     }
 
@@ -5114,12 +5113,12 @@ impl FluentMediaPlayer {
                 self.volume_osd = None;
             }
         }
-        if let Some((t0, kind)) = self.seek_osd {
+        if let Some(t0) = self.seek_osd {
             if let Some(alpha) = osd_alpha(t0) {
                 let target = self.drag_frac.map_or(self.time_pos, |f| f as f64 * self.duration);
                 // (a live stream's "length" is only what's been buffered: none shown)
                 let length = if self.live { 0.0 } else { self.duration };
-                draw_seek_osd(ctx, kind, target, length, self.accent, alpha);
+                draw_seek_osd(ctx, target, length, alpha);
                 ctx.request_repaint_after(std::time::Duration::from_millis(30));
             } else {
                 self.seek_osd = None;

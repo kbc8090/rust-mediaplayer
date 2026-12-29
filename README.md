@@ -59,8 +59,8 @@ No clutter, no history, no telemetry.
 - **Subtitles button**: a list of the file's subtitle tracks, named by language, with Off
 - Hardware decoding when you want it (`H`). It's off by default: software decoding starts files
   faster and avoids some graphics drivers' glitches
-- Skipping with `←` / `→` shows how far you jumped, where you are and how long the video is
-  (`+5 sec | 1:02 / 3:21`)
+- Skipping with `←` / `→` shows how far you jumped right on the seek bar (`+15`), and where
+  you are in the top left (`1:02 / 3:21`)
 - **Save clip as**: mark a start and end on the seek bar and save just that part of any video,
   local or online
 

@@ -615,6 +615,44 @@ pub(crate) fn draw_knob(p: &egui::Painter, ppp: f32, centre: Pos2, hot: bool, ac
     adjust::disc(p, c, dot, accent);
 }
 
+/// Height of the pill the seek bar's knob grows into (just clear of the buttons' highlights)
+const SKIP_H: f32 = 22.0;
+
+/// How far a skip went, for that pill: "+15", "−5", "+1:05"
+fn skip_label(secs: f64) -> String {
+    let sign = if secs < 0.0 { "\u{2212}" } else { "+" };
+    let a = secs.abs().round();
+    if a < 60.0 { format!("{sign}{a}") } else { format!("{sign}{}", fmt_time(a)) }
+}
+
+/// That pill round the knob's place `at`, `k` of the way from the knob's dot (0) to its
+/// full size (1), room for `text_w` in it. Always between the bar's `ends`.
+fn skip_pill(at: Pos2, ends: (f32, f32), text_w: f32, k: f32) -> Rect {
+    const DOT: f32 = 7.8;
+    let full = vec2((text_w + 18.0).max(SKIP_H * 1.3), SKIP_H);
+    let size = vec2(DOT, DOT) + (full - vec2(DOT, DOT)) * k;
+    let x = at.x.clamp(ends.0 + size.x / 2.0, ends.1 - size.x / 2.0);
+    Rect::from_center_size(pos2(x, at.y), size)
+}
+
+/// After skipping with the arrow keys the seek bar's knob becomes a pill with the seconds
+/// in it, like YouTube's (`k`: 0 = the knob, 1 = the pill)
+fn draw_skip(p: &egui::Painter, at: Pos2, ends: (f32, f32), secs: f64, k: f32, accent: Color32, t: f32) {
+    let ppp = p.ctx().pixels_per_point();
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let font = FontId::new(12.5, FontFamily::Name("semibold".into()));
+    // (its colour, as it fades, comes with the drawing below)
+    let text = p.layout_no_wrap(skip_label(secs), font, Color32::PLACEHOLDER);
+    // (on whole pixels, as text always is, or the two would shift against each other)
+    let r = skip_pill(pos2(snap(at.x), snap(at.y)), ends, text.size().x, k);
+    pill(p, r.expand(0.8).translate(vec2(0.0, 1.0)), Color32::from_black_alpha((80.0 * t) as u8));
+    pill(p, r, accent.gamma_multiply(t));
+    let shown = ((k - 0.6) / 0.4).clamp(0.0, 1.0) * t;
+    if shown > 0.0 {
+        p.galley(ink_centred(&text, r.center()), text, Color32::WHITE.gamma_multiply(shown));
+    }
+}
+
 /// Height of the "most replayed" hill at its highest
 const HEAT_H: f32 = 30.0;
 
@@ -1165,6 +1203,12 @@ pub(crate) fn draw_bottom_bar(app: &mut FluentMediaPlayer, ctx: &egui::Context, 
                 let gliding = app.bar_moves() && !dragging;
                 draw_knob(&p, ctx.pixels_per_point(), pos2(fill_x, seek_y), hot, accent, t, gliding);
             }
+            // Just skipped with the arrow keys: how far, in the knob
+            let skipped = !dragging && app.seek_osd.is_some_and(|t0| t0.elapsed().as_secs_f32() < SKIP_SECS);
+            let k = ctx.animate_bool_with_time(ui.scope_id().with("skipped"), skipped, 0.15);
+            if k > 0.0 && (app.clip.is_none() || (v0..=v1).contains(&app.time_pos)) {
+                draw_skip(&p, pos2(fill_x, seek_y), (sr.left(), sr.right()), app.skipped, k * k * (3.0 - 2.0 * k), app.accent, t);
+            }
 
             // While it plays, redraw at the screen's refresh rate so the bar glides.
             // (Otherwise the window is only redrawn when mpv has a new video frame:
@@ -1617,70 +1661,25 @@ pub(crate) fn draw_volume_osd(ctx: &egui::Context, volume: f64, muted: bool, acc
     draw_osd(ctx, &|p, c, col| icon_volume(p, c, col, big, icon), &label, frac, accent, alpha);
 }
 
-/// "⏩ +5 sec | 1:02 / 3:21" after the arrow keys: the amount, a divider, where
-/// it now is and the whole length; the bar under them shows that position too
-pub(crate) fn draw_seek_osd(ctx: &egui::Context, kind: SeekOsd, target: f64, duration: f64, accent: Color32, alpha: f32) {
-    let (forward, label) = match kind {
-        SeekOsd::Step(secs) => {
-            let sign = if secs < 0.0 { "\u{2212}" } else { "+" };
-            let a = secs.abs();
-            (secs >= 0.0, if a < 60.0 { format!("{sign}{} sec", a.round()) } else { format!("{sign}{}", fmt_time(a)) })
-        }
-    };
-    // (no length, a live stream: full, like the seek bar's then)
-    let frac = if duration > 0.0 { (target / duration) as f32 } else { 1.0 };
+/// "1:02 / 3:21" after skipping with the arrow keys: where it now is, and the whole
+/// length (how far it went stands in the seek bar's knob)
+pub(crate) fn draw_seek_osd(ctx: &egui::Context, target: f64, duration: f64, alpha: f32) {
     let screen = ctx.viewport_rect();
     let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("osd")));
     let white = Color32::WHITE.gamma_multiply(alpha);
     let grey = Color32::from_rgb(168, 168, 168).gamma_multiply(alpha);
-    let amount_font = FontId::new(17.0, FontFamily::Name("semibold".into()));
-    let time_font = FontId::proportional(16.0);
-    let amount = p.layout_no_wrap(label, amount_font, white);
+    let font = FontId::proportional(18.0);
     let now = fmt_time(target.max(0.0));
-    let now_w = steady_time(&p, &now, &time_font, white, None);
+    let now_w = steady_time(&p, &now, &font, white, None);
     // (no length known, e.g. a live stream: just the time)
-    let total = (duration > 0.0).then(|| p.layout_no_wrap(format!(" / {}", fmt_time(duration)), time_font.clone(), grey));
-
-    // Left to right: 13 padding, icon, 12, amount, 14, divider, 14, time, 15 padding.
-    // Top to bottom: 7 padding, a 24 px row, 6, the 4 px bar, 7 padding.
-    const ICON_W: f32 = 15.0 * K;
-    const SEP_GAP: f32 = 14.0;
-    let time_w = now_w + total.as_ref().map_or(0.0, |g| g.size().x);
-    let w = 13.0 + ICON_W + 12.0 + amount.size().x + SEP_GAP * 2.0 + 1.0 + time_w + 15.0;
-    let rect = Rect::from_min_size(pos2(screen.left() + OSD_LEFT, screen.top() + OSD_TOP), vec2(w.round(), 48.0));
+    let total = (duration > 0.0).then(|| p.layout_no_wrap(format!(" / {}", fmt_time(duration)), font.clone(), grey));
+    let w = 15.0 + now_w + total.as_ref().map_or(0.0, |g| g.size().x) + 15.0;
+    let rect = Rect::from_min_size(pos2(screen.left() + OSD_LEFT, screen.top() + OSD_TOP), vec2(w.round(), 38.0));
     osd_frame(&p, rect, alpha);
-    let cy = rect.top() + 7.0 + 12.0;
-    let mut x = rect.left() + 13.0;
-    icon_seek(&p, pos2(x + ICON_W / 2.0, cy), white, forward);
-    x += ICON_W + 12.0;
-    let amount_w = amount.size().x;
-    p.galley(pos2(x, cy - amount.size().y / 2.0), amount, white);
-    x += amount_w + SEP_GAP;
-    // (the divider: the row's height less 2 px at each end, on a whole pixel, in
-    // the menus' separator grey)
-    let sx = x.round() + 0.5;
-    p.line_segment([pos2(sx, cy - 10.0), pos2(sx, cy + 10.0)], Stroke::new(1.0_f32, glass::BORDER.gamma_multiply(alpha)));
-    x += 1.0 + SEP_GAP;
-    steady_time(&p, &now, &time_font, white, Some(pos2(x, cy)));
+    let (x, cy) = (rect.left() + 15.0, rect.center().y);
+    steady_time(&p, &now, &font, white, Some(pos2(x, cy)));
     if let Some(total) = total {
         p.galley(pos2(x + now_w, cy - total.size().y / 2.0), total, grey);
-    }
-    osd_bar(ctx, &p, rect.left() + 13.0, rect.right() - 15.0, rect.bottom() - 7.0 - 4.0, frac, accent, alpha);
-}
-
-/// Fast-forward (two triangles), mirrored for rewind
-pub(crate) fn icon_seek(p: &egui::Painter, c: Pos2, col: Color32, forward: bool) {
-    let d = if forward { 1.0 } else { -1.0 };
-    for x0 in [-7.5_f32, 0.0] {
-        p.add(egui::Shape::convex_polygon(
-            vec![
-                pos2(c.x + d * x0 * K, c.y - 6.0 * K),
-                pos2(c.x + d * (x0 + 7.5) * K, c.y),
-                pos2(c.x + d * x0 * K, c.y + 6.0 * K),
-            ],
-            col,
-            Stroke::NONE,
-        ));
     }
 }
 
@@ -2532,6 +2531,36 @@ mod tests {
         }
         assert!(on(true, false, 1000.0, 20.0), "the window is moved by the whole strip");
         assert!(!on(true, true, 1000.0, 20.0), "in full screen there's none to move");
+    }
+
+    /// The seconds skipped, as they stand in the seek bar's knob
+    #[test]
+    fn how_far_a_skip_went() {
+        let said: Vec<String> = [5.0, 15.0, -5.0, -15.0, 59.8, 4.6, -3.2, 60.0, 65.0, -605.0].map(skip_label).into();
+        assert_eq!(said, ["+5", "+15", "\u{2212}5", "\u{2212}15", "+1:00", "+5", "\u{2212}3", "+1:00", "+1:05", "\u{2212}10:05"]);
+    }
+
+    /// The knob grows into the pill round its own place, and at the bar's ends the
+    /// pill stays inside them. It never reaches the buttons under the bar.
+    #[test]
+    fn the_knob_grows_into_the_skip() {
+        let ends = (20.0, 1000.0);
+        for x in [27.5, 40.0, 500.0, 992.5] {
+            assert_eq!(skip_pill(pos2(x, 600.0), ends, 23.0, 0.0).center(), pos2(x, 600.0));
+            let mut width = 0.0;
+            for i in 0..=20 {
+                let r = skip_pill(pos2(x, 600.0), ends, 23.0, i as f32 / 20.0);
+                // (but for the last digit of the numbers)
+                assert!(r.left() > ends.0 - 0.001 && r.right() < ends.1 + 0.001 && r.contains(pos2(x, 600.0)), "{x}: {r:?}");
+                assert!(r.width() > width && r.center().y == 600.0, "{x}: {r:?}");
+                assert!(r.bottom() <= 600.0 + SEEK_FROM_BOTTOM - ROW_FROM_BOTTOM - BTN_BOX / 2.0, "{r:?}");
+                width = r.width();
+            }
+            assert!(width >= 23.0 + 16.0, "room beside the text");
+        }
+        // (a short one is still a pill, not a circle)
+        let r = skip_pill(pos2(500.0, 600.0), ends, 10.0, 1.0);
+        assert!(r.width() > r.height() * 1.2, "{r:?}");
     }
 
     /// At every window width: nothing in the row overlaps, and the quality button
